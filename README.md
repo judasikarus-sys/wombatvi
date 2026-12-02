@@ -263,48 +263,106 @@ No performance claims are made without supporting measurements.
 
 ### Phase A — Foundation
 
-- [ ] Audit inherited source and dependencies.
-- [ ] Consolidate redundant files.
-- [ ] Preserve native FOXHOUNDC implementations.
-- [ ] Establish reproducible release builds.
-- [ ] Generate fresh baseline benchmarks.
-- [ ] Introduce CMake-based native engine infrastructure.
+- [x] Audit inherited source and dependencies.
+- [x] Consolidate redundant files.
+- [x] Preserve native FOXHOUNDC implementations.
+- [x] Generate fresh baseline benchmarks.
+- [x] Introduce CMake-based native engine infrastructure.
+- [x] Establish functional CMake/Ninja and Cargo integration.
+- [x] Implement native DLL packaging and binary verification.
+- [ ] Establish fully reproducible release builds.
 
 ### Phase B — Native resource engine
 
-- [ ] Consolidate C/C++ resource processing.
-- [ ] Integrate proven SIMD kernels where beneficial.
-- [ ] Improve CPU memory transfer efficiency.
-- [ ] Investigate parallel cache architecture.
+- [x] Integrate proven SIMD kernels where beneficial.
+- [x] Implement native C/C++ BC7 decoding.
+- [x] Implement native C++ BC7 workspace management.
+- [x] Implement AVX2 endpoint reconstruction.
+- [x] Implement native texture detiling.
+- [x] Expand dynamic memory management.
+- [x] Implement adaptive 16 GiB RAM-cache budgeting.
+- [x] Implement experimental C++ and Fortran RAM-cache backends.
+- [x] Implement native Windows memory availability sampling.
+- [x] Achieve 30.1% higher native BC7 decoding throughput.
+- [x] Reproduce the native BC7 throughput advantage at 29.9%.
+- [x] Complete 10/10 PLÅN J.1 BC7 regression benchmark runs.
+- [x] Validate DirectStorage configuration with 20 workers.
+- [ ] Consolidate remaining C/C++ resource processing.
+- [ ] Further improve CPU memory transfer efficiency.
+- [ ] Optimise parallel cache architecture.
 - [ ] Reduce resource preparation and submission overhead.
-- [ ] Expand dynamic memory management.
+- [ ] Improve effective RAM-cache utilisation.
+- [ ] Integrate dedicated NVMe cold-cache offloading.
+- [ ] Achieve 40% higher native BC7 decoding throughput.
 
 ### Phase C — Graphics infrastructure
 
-- [ ] Migrate selected graphics subsystems to C++.
+- [x] Begin migration of selected graphics subsystems to C++.
+- [x] Implement native texture admission calculations (PLÅN J.1).
+- [x] Integrate native admission into the compatibility host.
+- [x] Implement experimental native residency backend switching.
+- [x] Investigate inherited system-memory texture allocation.
+- [x] Investigate inherited texture promotion infrastructure.
+- [x] Identify unnecessary mip-level memory allocations.
+- [x] Identify inherited on-demand tiled texture infrastructure.
+- [x] Execute 4K DLSS Quality stress testing.
+- [x] Identify texture admission and VRAM pressure problems.
+- [ ] Complete native/reference residency differential validation.
+- [ ] Validate on-demand mip allocation (PLÅN J.2).
 - [ ] Develop native descriptor management.
 - [ ] Improve graphics and copy queue scheduling.
-- [ ] Implement fence-safe resource residency.
+- [ ] Implement enhanced fence-safe resource residency.
+- [ ] Implement adaptive DLSS memory headroom.
+- [ ] Implement native texture coherence management.
+- [ ] Improve guest memory alias tracking and invalidation.
+- [ ] Reduce redundant texture uploads.
+- [ ] Eliminate texture flickering and stale texture contents.
+- [ ] Eliminate DLSS out-of-VRAM failures.
+- [ ] Coordinate VRAM, system RAM and NVMe resource management.
 - [ ] Validate rendering against inherited reference implementations.
+- [ ] Remove redundant Rust implementations after native validation.
 
 ### Phase D — RTX and DXR
 
-- [ ] Implement standalone DXR capability tests.
-- [ ] Render a native ray-traced test scene.
-- [ ] Implement acceleration structure management.
-- [ ] Investigate guest BVH translation.
-- [ ] Integrate experimental hardware ray tracing.
+- [x] Implement standalone DXR capability tests.
+- [x] Validate hardware DXR support on the NVIDIA RTX 4070.
+- [x] Render a native ray-traced test scene.
+- [x] Implement standalone BLAS and TLAS creation.
+- [x] Validate acceleration structure updates.
+- [x] Validate hardware ray dispatch.
+- [x] Validate hit and miss shader execution.
+- [x] Validate GPU readback results.
+- [x] Implement GPU timestamp instrumentation.
+- [x] Measure standalone ray-tracing performance.
+- [ ] Implement integrated acceleration structure management.
+- [ ] Investigate guest BVH representation and translation.
+- [ ] Develop native ray-tracing shader translation.
+- [ ] Implement acceleration structure residency and reuse.
+- [ ] Integrate experimental hardware ray tracing into the compatibility renderer.
 - [ ] Validate lighting, shadows and reflections.
-- [ ] Measure ray-tracing performance.
+- [ ] Measure integrated gameplay ray-tracing performance.
 
 ### Phase E — Stabilisation
 
+- [x] Establish synthetic native/reference performance benchmarks.
+- [x] Establish repeatable headless benchmark procedures.
+- [x] Validate native BC7 regression benchmarks.
+- [x] Compile and validate the experimental compatibility host.
+- [x] Establish SHA-256 binary verification.
+- [x] Establish GPU and system memory diagnostic reporting.
+- [x] Establish experimental 1440p and 4K gameplay testing.
+- [x] Investigate initial driver and runtime compatibility issues.
+- [x] Establish experimental release packaging infrastructure.
 - [ ] Resolve outstanding shader translation failures.
-- [ ] Validate texture and geometry correctness.
-- [ ] Investigate driver and runtime compatibility.
-- [ ] Complete reproducible performance comparisons.
-- [ ] Prepare documented release packages.
-
+- [ ] Validate complete texture and geometry correctness.
+- [ ] Resolve texture streaming and residency problems.
+- [ ] Resolve DLSS memory exhaustion under sustained GPU pressure.
+- [ ] Expand driver and hardware compatibility testing.
+- [ ] Complete reproducible native/reference gameplay comparisons.
+- [ ] Validate sustained performance and memory stability.
+- [ ] Achieve 40% higher sustained gameplay performance.
+- [ ] Publish consolidated benchmark reports and raw measurements.
+- [ ] Prepare documented public release packages.
 ## Known limitations
 
 WOMBATVI inherits limitations from its predecessor projects.
