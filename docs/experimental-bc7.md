@@ -13,8 +13,8 @@ The launcher defaults to Series X, 1440p and DLSS off. It also accepts -SeriesS,
 
 The launcher uses %LOCALAPPDATA%\FoxhoundExperimental for saves, caches, logs and capture files by default. To use a separate cache drive, pass -CacheDir with a dedicated directory outside the Foxhound checkout and outside the title folder. Experimental saves start separately from the regular Foxhound saves. The -Check switch verifies that launch files are present and prints the backend and runtime location without running the application.
 
-To rebuild from the isolated checkout with the installed Rust and MSYS2 x64 UCRT64 compilers:
+To rebuild from the isolated checkout, put CMake 3.20 or later and Ninja on PATH and use the installed Rust and MSYS2 x64 UCRT64 compilers:
 
     .\scripts\build-foxhound-experimental.ps1 -AgilityDir .\target\diag\D3D12
 
-The build script accepts -GccBin to locate GCC. It writes into target\experimental-build and target\foxhound-experimental. The standalone decoder checks are in crates\experimental-memory\tests\compare-reference.ps1.
+The build script accepts `-GccBin`, `-CMake`, and `-Ninja` to locate tools. It builds the native DLL through CMake/Ninja, then builds the Windows host through Cargo. It writes into `target\experimental-build` and `target\foxhound-experimental`. Use the DLL that was bundled with the executable so its versioned BC7 and RAM-budget imports are available. The standalone decoder checks are in `crates\experimental-memory\tests\compare-reference.ps1`.

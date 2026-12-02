@@ -1,31 +1,56 @@
 # ---------------------------------------------------------------------------
-# RULE #1: nothing from the game (or any other proprietary source) is ever
-# committed.
-# Everything is built from files the user supplies at runtime.
-# This file is the first line of defence; `cargo xtask policy` (also run by
-# the pre-commit hook in .githooks/) is the second and is authoritative.
+# WOMBATVI — Repository asset policy
+#
+# Nothing from commercial games or other unauthorised proprietary sources
+# may be committed.
+#
+# Everything is built from legally obtained, user-supplied files at runtime.
+# This file is the first line of defence.
+# `cargo xtask policy` and the pre-commit hook in .githooks/ are authoritative.
+#
 # See docs/asset-policy.md.
 # ---------------------------------------------------------------------------
 
 # Build output
 /target/
+/build/
+/dist/
+/out/
+/cmake-build-*/
+/CMakeCache.txt
+/CMakeFiles/
 /tests/fixtures/*/target/
 
-# Local configuration (contains paths to YOUR files)
+# Local configuration
 /victory.toml
 
-# Places people tend to drop data into. Keep data outside the repo instead.
+# Local game data and extracted assets
 /game/
 /games/
 /assets/
+/assets-private/
+/game-assets/
 /data/
 /dump/
 /dumps/
 /extracted/
-/cache/
-/out/
 
-# Executables, libraries, symbols
+# Local caches
+/cache/
+/FoxhoundExperimentalCache/
+/WOMBATVIExperimentalCache/
+/WOMBATVICache/
+
+# External SDK installations
+/agility/
+/nvidia-sdk/
+/Streamline/
+/SDK/
+/sdk/
+/D3D12/
+/D3D12SDK/
+
+# Generated executables, libraries and symbols
 *.exe
 *.dll
 *.pdb
@@ -34,22 +59,29 @@
 *.obj
 *.exp
 *.ilk
+*.o
+*.a
+*.mod
 
-# Console packages and containers
+# Commercial game packages and containers
 *.xvd
 *.xvc
 *.msixvc
 *.xsp
 *.cab
 *.msi
+*.rpf
+*.xex
+*.xci
+*.nsp
+*.iso
+*.xcp
+*.pkg
 
-# Typical game data (non-exhaustive on purpose; the policy check is an allowlist)
+# Game data and compiled shaders
 *.bin
-# The one exception (docs/asset-policy.md): the BCPack format's constant tables.
-!/crates/victory-formats/src/bcpack-tables.bin
 *.dat
 *.pak
-*.rpf
 *.dds
 *.ktx
 *.ktx2
@@ -57,6 +89,11 @@
 *.dxil
 *.cso
 *.spv
+
+# Permitted BCPack format constant tables
+!/crates/victory-formats/src/bcpack-tables.bin
+
+# Audio and video assets
 *.wav
 *.xma
 *.ogg
@@ -66,15 +103,44 @@
 *.bik
 *.bk2
 *.awc
+
+# Archives
 *.zip
 *.7z
 *.rar
 
-# Editor / OS noise
+# Runtime logs and crash diagnostics
+*.log
+*.log.*
+*.dmp
+*.stackdump
+/logs/
+/crashdumps/
+/docs/benchmarks/gameplay/
+/Pasted text*.txt
+/repo_structure*.txt
+
+# Private credentials and environment configuration
+.env
+.env.*
+!.env.example
+*.pem
+*.pfx
+*.key
+*.secrets.json
+
+# Editor and operating system clutter
 .vs/
 .idea/
 *.swp
+*.user
+*.suo
 Thumbs.db
+Desktop.ini
 .DS_Store
-# The D3D12 Agility SDK runtime scripts\get-d3d12.ps1 fetches (Microsoft's, not part of this repository)
-/agility/
+
+# Temporary and backup files
+*.bak
+*.tmp
+*.old
+*.orig

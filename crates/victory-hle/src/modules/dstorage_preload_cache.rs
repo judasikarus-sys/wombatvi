@@ -18,12 +18,17 @@ static EFFECTIVE_BUDGET: AtomicU64 = AtomicU64::new(0);
 
 fn ram() -> Option<&'static (victory_formats::preload::TextureRam, u64)> {
     RAM.get_or_init(|| {
-        let enabled = std::env::var("VICTORY_RAM_OFFLOAD").is_ok_and(|v| v.eq_ignore_ascii_case("TILL"));
+        let enabled = std::env::var_os("WOMBATVI_RAM_OFFLOAD")
+            .or_else(|| std::env::var_os("VICTORY_RAM_OFFLOAD"))
+            .is_some_and(|v| v.to_str().is_some_and(|v| v.eq_ignore_ascii_case("TILL")));
         if !enabled {
             return None;
         }
-        let gib = std::env::var("VICTORY_RAM_CACHE_GB").ok()
-            .and_then(|value| value.parse::<u64>().ok()).unwrap_or(16).min(16);
+        let gib = std::env::var_os("WOMBATVI_RAM_CACHE_GB")
+            .or_else(|| std::env::var_os("VICTORY_RAM_CACHE_GB"))
+            .and_then(|value| value.to_str()?.parse::<u64>().ok())
+            .unwrap_or(16)
+            .min(16);
         Some((victory_formats::preload::TextureRam::new()?, gib << 30))
     }).as_ref()
 }

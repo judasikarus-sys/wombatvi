@@ -339,7 +339,7 @@ extern "C" fox_texture_ram *fox_texture_ram_create_v1()
 #endif
         std::fprintf(
             stderr,
-            "[FOXHOUNDC] Active texture RAM backend: %s\n",
+            "[WOMBATVI] Active texture RAM backend: %s\n",
             fox_texture_ram_backend_v1(cache.get())
                 ? "FORTRAN"
                 : "REFERENCE"

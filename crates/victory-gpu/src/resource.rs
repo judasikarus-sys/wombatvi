@@ -1864,11 +1864,82 @@ pub(crate) fn host_made<'a>(
     Some(unsafe { &*std::ptr::from_ref(&host.texture) })
 }
 
+// PLÅN J.1: native scalar policy only; resource ownership stays here.
+#[cfg(all(windows, feature = "hybrid-preload"))]
+mod native_admission {
+    #[link(name = "fox_bc7_entropy", kind = "raw-dylib")]
+    unsafe extern "C" {
+        fn wombatvi_texture_floor_v1(budget: u64, known: u32) -> u64;
+        fn wombatvi_texture_line_v1(budget: u64) -> u64;
+        fn wombatvi_texture_credited_v1(
+            used: u64, blocks: u64, buffers: u64, targets: u64, line: u64,
+        ) -> u32;
+        fn wombatvi_texture_pc_room_v1(budget: u64, used: u64) -> u32;
+    }
+
+    pub(super) fn enabled() -> bool {
+        static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+        *ON.get_or_init(|| {
+            let on = std::env::var("VICTORY_NATIVE_RESIDENCY")
+                .is_ok_and(|v| v.eq_ignore_ascii_case("TILL"));
+            tracing::info!(enabled = on, "WOMBATVI native texture admission v1");
+            on
+        })
+    }
+
+    // SAFETY: these ABI functions accept only scalar values and own no resources.
+    pub(super) fn floor(budget: Option<u64>) -> u64 {
+        unsafe { wombatvi_texture_floor_v1(budget.unwrap_or(0), u32::from(budget.is_some())) }
+    }
+    pub(super) fn line(budget: u64) -> u64 {
+        unsafe { wombatvi_texture_line_v1(budget) }
+    }
+    pub(super) fn credited(used: u64, blocks: u64, buffers: u64, targets: u64, line: u64) -> bool {
+        unsafe { wombatvi_texture_credited_v1(used, blocks, buffers, targets, line) != 0 }
+    }
+    pub(super) fn pc_room(budget: u64, used: u64) -> bool {
+        unsafe { wombatvi_texture_pc_room_v1(budget, used) != 0 }
+    }
+
+    #[cfg(test)]
+    #[test]
+    fn native_admission_matches_reference() {
+        const MIB: u64 = 1 << 20;
+        assert_eq!(floor(None), 2 << 30);
+        for budget in [0, 1, 3, 4, 99, 100, 4096*MIB, 6144*MIB, 8192*MIB,
+                       9728*MIB, 11242*MIB, 12288*MIB, 24000*MIB, 65536*MIB] {
+            assert_eq!(floor(Some(budget)), (2u64 << 30).min(budget / 4));
+            let expected = budget.saturating_sub((768u64 << 20).max(budget / 20))
+                .max(budget / 100 * 90);
+            assert_eq!(line(budget), expected);
+            let shared_line = budget / 4 * 3;
+            for used in [0, shared_line.saturating_sub(1), shared_line,
+                         shared_line + 1, budget, budget + MIB] {
+                assert_eq!(pc_room(budget, used), budget > 0 && used < shared_line);
+                for blocks in [0, 256*MIB, 1536*MIB, used + 1] {
+                    for buffers in [0, 512*MIB] {
+                        for targets in [0, 3072*MIB] {
+                            assert_eq!(credited(used, blocks, buffers, targets, expected),
+                                used.saturating_sub(blocks) + buffers + targets < expected);
+                        }
+                    }
+                }
+            }
+        }
+        assert!(!credited(100, 0, 0, 0, 100));
+        assert!(credited(99, 0, 0, 0, 100));
+    }
+}
+
 /// Unconditional host-texture floor for a given local VRAM budget (`None` when
 /// the adapter does not report one): up to 2 GiB, capped at a quarter of the
 /// reported budget so 4–6 GiB cards do not bypass the budget check early.
 #[cfg(any(windows, test))]
 fn texture_floor_bytes(vram_budget: Option<u64>) -> u64 {
+    #[cfg(all(windows, feature = "hybrid-preload"))]
+    if native_admission::enabled() {
+        return native_admission::floor(vram_budget);
+    }
     const MAX_FLOOR: u64 = 2 << 30;
     match vram_budget {
         Some(budget) => MAX_FLOOR.min(budget / 4),
@@ -1908,8 +1979,18 @@ pub(crate) fn room(memory: Option<[u64; 4]>) -> bool {
         // world makes in its first frame ([`targets_room_kept`]) counts as
         // used.
         Some([budget, used, ..]) => {
-            let credited = used.saturating_sub(crate::pool::texture_room()) + crate::shadow::card_room_kept() + targets_room_kept()
-                < room_line(budget);
+            let blocks = crate::pool::texture_room();
+            let buffers = crate::shadow::card_room_kept();
+            let targets = targets_room_kept();
+            let line = room_line(budget);
+            #[cfg(feature = "hybrid-preload")]
+            let credited = if native_admission::enabled() {
+                native_admission::credited(used, blocks, buffers, targets, line)
+            } else {
+                used.saturating_sub(blocks) + buffers + targets < line
+            };
+            #[cfg(not(feature = "hybrid-preload"))]
+            let credited = used.saturating_sub(blocks) + buffers + targets < line;
             // The card's memory in use as the system counts it, with what
             // lies free in texture blocks (`VICTORY_ROOM_REAL`, on by default;
             // `=0` as before). The room above takes that free space for room,
@@ -2130,6 +2211,10 @@ pub(crate) fn room_line(budget: u64) -> u64 {
 /// to textures there, and keeps 90 % on cards of 7.5 GB or less.
 #[cfg(any(windows, test))]
 fn line_for(budget: u64) -> u64 {
+    #[cfg(all(windows, feature = "hybrid-preload"))]
+    if native_admission::enabled() {
+        return native_admission::line(budget);
+    }
     budget.saturating_sub((768u64 << 20).max(budget / 20)).max(budget / 100 * 90)
 }
 
@@ -2901,7 +2986,13 @@ pub(crate) fn textures_in_pc() -> bool {
 /// `memory` as [`crate::host::Host::video_memory`] gives it.
 #[cfg(windows)]
 pub(crate) fn pc_room(memory: Option<[u64; 4]>) -> bool {
-    textures_in_pc() && memory.is_some_and(|[_, _, budget, used]| budget > 0 && used < budget / 4 * 3)
+    textures_in_pc() && memory.is_some_and(|[_, _, budget, used]| {
+        #[cfg(feature = "hybrid-preload")]
+        if native_admission::enabled() {
+            return native_admission::pc_room(budget, used);
+        }
+        budget > 0 && used < budget / 4 * 3
+    })
 }
 
 #[cfg(windows)]

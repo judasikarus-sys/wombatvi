@@ -18,24 +18,26 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
 /// Caps optional CPU texture storage before active staging and I/O charges.
 #[cfg(feature = "hybrid-preload")]
 pub fn texture_ram_budget(configured: u64, io_in_flight: u64) -> u64 {
-    static NEXT: AtomicU64 = AtomicU64::new(0);
-    static ROOM: AtomicU64 = AtomicU64::new(0);
-    let now = crate::host::coarse_ms();
-    let next = NEXT.load(Ordering::Relaxed);
-    if now >= next
-        && NEXT.compare_exchange(next, now.saturating_add(250), Ordering::Relaxed, Ordering::Relaxed).is_ok()
-    {
-        let room = memory_status().map_or(0, |s| {
-            s.ullAvailPhys.min(s.ullAvailPageFile).saturating_sub(8 * GIB) / 2
-        });
-        ROOM.store(room, Ordering::Relaxed);
+    #[link(name = "fox_bc7_entropy", kind = "raw-dylib")]
+    unsafe extern "C" {
+        fn wombatvi_texture_ram_budget_v1(
+            now_ms: u64,
+            configured: u64,
+            staging: u64,
+            io_in_flight: u64,
+            pressured: u32,
+        ) -> u64;
     }
-    if pressured() {
-        return 0;
+    // SAFETY: the native budget takes only scalar snapshots and owns its state.
+    unsafe {
+        wombatvi_texture_ram_budget_v1(
+            crate::host::coarse_ms(),
+            configured,
+            crate::texture::live_staging_bytes(),
+            io_in_flight,
+            u32::from(pressured()),
+        )
     }
-    configured.min(ROOM.load(Ordering::Relaxed))
-        .saturating_sub(crate::texture::live_staging_bytes())
-        .saturating_sub(io_in_flight)
 }
 
 #[cfg(feature = "hybrid-preload")]

@@ -1,5 +1,4 @@
 use std::{
-    cell::RefCell,
     sync::{
         OnceLock,
         atomic::{AtomicU64, Ordering::Relaxed},
@@ -42,7 +41,9 @@ pub(super) fn counts() -> [u64; 2] {
 
 pub(super) fn requested() -> bool {
     static REQUESTED: OnceLock<bool> = OnceLock::new();
-    *REQUESTED.get_or_init(experimental_memory::native_bc7_requested)
+    *REQUESTED.get_or_init(|| {
+        std::env::var("VICTORY_BC7_NATIVE").is_ok_and(|v| v.eq_ignore_ascii_case("TILL"))
+    })
 }
 
 pub(super) fn compare_enabled() -> bool {
@@ -126,33 +127,29 @@ pub(super) fn decode(src: &[u8], dst: &mut [u8], tables: &super::Tables) -> Resu
     decode_counted(7, src, dst, tables)
 }
 
-fn try_decode(src: &[u8], dst: &mut [u8], tables: &super::Tables) -> Result<(), Error> {
-    thread_local! {
-        static SCRATCH: RefCell<Vec<u8>> = const { RefCell::new(Vec::new()) };
-    }
-
-    let size = dst
-        .len()
-        .checked_mul(2)
-        .ok_or(Error("native BC7 scratch overflow"))?;
-    SCRATCH.with_borrow_mut(|scratch| {
-        if scratch.len() < size {
-            scratch
-                .try_reserve_exact(size - scratch.len())
-                .map_err(|_| Error("native BC7 scratch allocation failed"))?;
-            scratch.resize(size, 0);
-        }
-        experimental_memory::decode_bc7(
-            true,
-            src,
-            experimental_memory::Tables {
-                frequencies: &tables.native.frequencies,
-                controls: &tables.native.controls,
-                dictionary: &tables.native.dictionary,
-            },
-            scratch,
-            dst,
-            |_, _| Err(Error("native BC7 rejected the request")),
+pub(super) fn try_decode(src: &[u8], dst: &mut [u8], tables: &super::Tables) -> Result<(), Error> {
+    let t = &tables.native;
+    // SAFETY: all inputs and the disjoint output remain valid for this call.
+    // The DLL owns and reuses scratch for the calling thread.
+    let status = unsafe {
+        fox_bc7_decode_v1(
+            src.as_ptr(), src.len() as u64,
+            t.frequencies.as_ptr(), t.frequencies.len() as u64,
+            t.controls.as_ptr(), t.controls.len() as u64,
+            t.dictionary.as_ptr(), t.dictionary.len() as u64,
+            dst.as_mut_ptr(), dst.len() as u64,
         )
-    })
+    };
+    (status == 0).then_some(()).ok_or(Error("native BC7 rejected the request"))
+}
+
+#[link(name = "fox_bc7_entropy", kind = "raw-dylib")]
+unsafe extern "C" {
+    fn fox_bc7_decode_v1(
+        input: *const u8, input_size: u64,
+        frequencies: *const u16, frequency_count: u64,
+        controls: *const u8, control_size: u64,
+        dictionary: *const u8, dictionary_size: u64,
+        output: *mut u8, output_size: u64,
+    ) -> i32;
 }

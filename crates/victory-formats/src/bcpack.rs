@@ -1736,6 +1736,31 @@ mod tests {
         }
     }
 
+    #[cfg(all(windows, feature = "native-bc7"))]
+    #[test]
+    fn native_bc7_workspace_matches_reference() {
+        const WIDTHS: [u8; 16] = [3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4];
+        let t = Tables::parse(&tables()).unwrap();
+        std::thread::scope(|scope| {
+            for order in [[1, 17, 1000, 2], [1000, 2, 1, 17]] {
+                let t = &t;
+                scope.spawn(move || {
+                    for blocks in order {
+                        let src = stream(t, &WIDTHS, 2, &random_records(&WIDTHS, 2, blocks, true));
+                        let mut expected = vec![0; blocks * 16];
+                        let mut actual = vec![0; expected.len()];
+                        decode_counted(7, &src, &mut expected, t).unwrap();
+                        native::try_decode(&src, &mut actual, t).unwrap();
+                        assert_eq!(actual, expected);
+                        assert!(native::try_decode(&[], &mut actual, t).is_err());
+                        native::try_decode(&src, &mut actual, t).unwrap();
+                        assert_eq!(actual, expected);
+                    }
+                });
+            }
+        });
+    }
+
     /// Decode throughput on synthetic streams (no game data):
     /// `cargo test --release -p victory-formats bcpack_throughput -- --ignored --nocapture`.
     #[test]
