@@ -144,3 +144,5 @@ Desktop.ini
 *.tmp
 *.old
 *.orig
+# Local binary benchmark reports
+/docs/benchmarks/*.xlsx

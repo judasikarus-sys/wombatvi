@@ -2,6 +2,7 @@
 
 #include <array>
 #include <optional>
+#include <cstring>
 
 namespace {
 constexpr uint32_t normalization = 1u << 24;
@@ -104,7 +105,24 @@ extern "C" int32_t fox_bc7_entropy(const uint8_t *input, size_t input_size,
         !records || !records_size || records_size % record_size != 0) {
         return 1;
     }
-    std::array<Model, 128> models{};
+    // Reuse immutable probability models on the calling thread.
+    // Compare table contents, not addresses.
+    struct PreparedModels {
+        std::array<Model, 128> models{};
+        std::array<uint16_t, 128 * 9> key{};
+        bool valid = false;
+    };
+
+    thread_local PreparedModels prepared;
+    auto& models = prepared.models;
+
+    if (!prepared.valid ||
+        std::memcmp(prepared.key.data(), frequencies,
+                    frequency_count * sizeof(uint16_t)) != 0) {
+
+        prepared.valid = false;
+        models = {};
+
     for (size_t index = 0; index < models.size(); ++index) {
         auto& model = models[index];
         model.boundary.fill(65536);
@@ -129,6 +147,11 @@ extern "C" int32_t fox_bc7_entropy(const uint8_t *input, size_t input_size,
             }
             model.window[window] = static_cast<uint8_t>(bucket);
         }
+    }
+
+        std::memcpy(prepared.key.data(), frequencies,
+                    frequency_count * sizeof(uint16_t));
+        prepared.valid = true;
     }
 
     std::array<Lane, widths.size()> lanes{};

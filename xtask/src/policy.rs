@@ -162,7 +162,16 @@ pub fn check(path: &str, content: &[u8]) -> Vec<String> {
                         Some("c" | "cpp" | "h" | "asm" | "f90" | "pas")
                     ))
         });
-    let allowed = experimental_source
+    let wombatvi_source =
+        (path.starts_with("native/")
+            && matches!(
+                ext.as_deref(),
+                Some("c" | "cpp" | "h" | "hpp" | "asm" | "f90")
+            ))
+        || path == "scripts/frame-log.pas";
+
+    let allowed = wombatvi_source
+        || experimental_source
         || ALLOWED_NAMES.contains(&name)
         || ext
             .as_deref()

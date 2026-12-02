@@ -2,6 +2,8 @@
 
 #include <algorithm>
 #include <array>
+#include <bit>
+#include <cstring>
 
 namespace {
 constexpr size_t entry_size = 116;
@@ -119,6 +121,33 @@ void pack(const Block& block, unsigned control, const std::array<unsigned, 4>& p
 {
     const unsigned mode = control & 7u;
     const unsigned part = (control >> 8) & 63u;
+    // BC7 mode 6: fixed 128-bit output layout.
+    if (mode == 6) {
+        static_assert(std::endian::native == std::endian::little);
+
+        const auto& ep = block.endpoints[0];
+        const auto& ix = block.indices[0];
+
+        uint64_t lo = 64u;
+        uint64_t hi = 0;
+
+        for (unsigned k = 0; k < 8; ++k) {
+            lo |= uint64_t{(ep[k] >> 9) & 127u} << (7 + k * 7);
+        }
+
+        lo |= uint64_t{(ep[0] >> 8) & 1u} << 63;
+        hi |= uint64_t{(ep[1] >> 8) & 1u};
+        hi |= uint64_t{ix[0] & 7u} << 1;
+
+        for (unsigned k = 1; k < 16; ++k) {
+            hi |= uint64_t{ix[k] & 15u} << (k * 4);
+        }
+
+        std::memcpy(output, &lo, sizeof(lo));
+        std::memcpy(output + 8, &hi, sizeof(hi));
+        return;
+    }
+
     BitWriter writer;
     writer.put(1u << mode, mode + 1);
     if (mode == 4 || mode == 5) {
@@ -183,7 +212,7 @@ extern "C" int32_t fox_bc7_blocks(const uint8_t *records, size_t record_size,
         control_size != 512 * 2 || dictionary_size != 255 * entry_size) {
         return 1;
     }
-    std::array<Block, 256> history{};
+    thread_local std::array<Block, 256> history{};
     const auto reference = [&](size_t block, unsigned distance) -> Block {
         if (!distance) {
             return {};
