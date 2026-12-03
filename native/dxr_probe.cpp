@@ -2,6 +2,7 @@
 #include <d3d12.h>
 #include <dxgi1_2.h>
 #include <wrl/client.h>
+#include "dxr_backend.h"
 
 #include <cstdlib>
 #include <cstdio>
@@ -46,12 +47,10 @@ int main()
                                     IID_PPV_ARGS(device.GetAddressOf())))) {
             continue;
         }
-        D3D12_FEATURE_DATA_D3D12_OPTIONS5 options{};
-        if (SUCCEEDED(device->CheckFeatureSupport(D3D12_FEATURE_D3D12_OPTIONS5,
-                                                 &options, sizeof(options)))
-            && options.RaytracingTier >= D3D12_RAYTRACING_TIER_1_0) {
-            std::printf("%ls supports DXR tier %u.\n", desc.Description,
-                         static_cast<unsigned>(options.RaytracingTier));
+        UINT tier = 0;
+        if (SUCCEEDED(wombatvi_dxr_tier_v1(device.Get(), &tier))
+            && tier >= D3D12_RAYTRACING_TIER_1_0) {
+            std::printf("%ls supports DXR tier %u.\n", desc.Description, tier);
             return validate_dxr_scene(device.Get()) ? EXIT_SUCCESS : EXIT_FAILURE;
         }
     }

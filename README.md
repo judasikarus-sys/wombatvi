@@ -158,13 +158,13 @@ The Rust toolchain remains necessary until the relevant inherited components hav
 The inherited experimental build script is currently located at:
 
 ```powershell
-.\scripts\build-foxhound-experimental.ps1
+.\scripts\build-wombatvi-experimental.ps1
 ```
 
 Example:
 
 ```powershell
-.\scripts\build-foxhound-experimental.ps1 `
+.\scripts\build-wombatvi-experimental.ps1 `
     -AgilityDir 'D:\SDK\D3D12' `
     -FortranRam `
     -CheckNumerics `

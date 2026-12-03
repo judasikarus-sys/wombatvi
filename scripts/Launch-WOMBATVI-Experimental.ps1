@@ -23,10 +23,26 @@ param(
 )
 
 $ErrorActionPreference = 'Stop'
-$binary = Join-Path $PSScriptRoot 'target/release/victory.exe'
-$dll = Join-Path $PSScriptRoot 'target/release/fox_bc7_entropy.dll'
-$agility = Join-Path $PSScriptRoot 'target/release/D3D12/D3D12Core.dll'
-$play = Join-Path $PSScriptRoot 'scripts/play-foxhound.ps1'
+# Support both source-tree and packaged WOMBATVI layouts.
+$root = if ((Split-Path -Leaf $PSScriptRoot) -ieq 'scripts') {
+    Split-Path -Parent $PSScriptRoot
+} else {
+    $PSScriptRoot
+}
+
+$binary = Join-Path $root 'target/release/victory.exe'
+$dll = Join-Path $root 'target/release/fox_bc7_entropy.dll'
+$agility = Join-Path $root 'target/release/D3D12/D3D12Core.dll'
+$play = Join-Path $root 'scripts/play-foxhound.ps1'
+
+Write-Host '========================================'
+Write-Host ' WOMBATVI | Native Experimental'
+Write-Host '========================================'
+Write-Host "Installation: $root"
+Write-Host "Executable:   $binary"
+Write-Host "Native DLL:   $dll"
+Write-Host "Play script:  $play"
+Write-Host '========================================'
 foreach ($path in $binary, $dll, $agility, $play) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing bundle file $path" }
 }

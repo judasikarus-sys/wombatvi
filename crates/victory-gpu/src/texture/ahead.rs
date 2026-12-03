@@ -12,6 +12,9 @@
 //! (a copy queue's copies leave it there), from which the card's shaders read
 //! it as any texture.
 
+#[cfg(feature = "native-texture-scheduler")]
+#[path = "scheduler_shadow.rs"]
+mod scheduler_shadow;
 use std::collections::VecDeque;
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
@@ -149,6 +152,10 @@ static COPY_FENCE_US: AtomicU64 = AtomicU64::new(0);
 static LIST_WAIT_US: AtomicU64 = AtomicU64::new(0);
 static LIST_HANDOFFS: AtomicU64 = AtomicU64::new(0);
 static GPU_REJECTED: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "native-texture-scheduler")]
+static K7_KNOWN_REQUESTS: AtomicU64 = AtomicU64::new(0);
+#[cfg(feature = "native-texture-scheduler")]
+static K7_LATE_CLAIM_LOSSES: AtomicU64 = AtomicU64::new(0);
 /// Completed jobs, uploaded bytes, total and maximum job latency, refused
 /// requests, and list waits.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -168,7 +175,10 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     let copy = crate::resource::host_copy(resource)?;
     if copy.ahead.load(Relaxed) == PENDING {
         let way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
-        return way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+        let known = way.iter().find(|(serial, _)| *serial == copy.serial).map(|(_, job)| Taken::Known(job.clone()));
+        #[cfg(feature = "native-texture-scheduler")]
+        if known.is_some() { K7_KNOWN_REQUESTS.fetch_add(1, Relaxed); }
+        return known;
     }
     let mut most = if crate::residency::limited_host_ram() { 32 << 20 } else { MOST };
     let hybrid = victory_formats::preload::enabled();
@@ -222,6 +232,8 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     });
     let mut way = ON_THEIR_WAY.lock().unwrap_or_else(|e| e.into_inner());
     if copy.ahead.compare_exchange(NONE, PENDING, Relaxed, Relaxed).is_err() {
+        #[cfg(feature = "native-texture-scheduler")]
+        K7_LATE_CLAIM_LOSSES.fetch_add(1, Relaxed);
         BYTES.fetch_sub(reserved, Relaxed);
         return turned_down();
     }
@@ -444,11 +456,15 @@ impl Worker {
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
+            #[cfg(feature = "native-texture-scheduler")]
+            let shadow;
             {
                 let mut queue = READY.0.lock().unwrap_or_else(|e| e.into_inner());
                 while queue.front().is_none() {
                     queue = READY.1.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
+                #[cfg(feature = "native-texture-scheduler")]
+                { shadow = scheduler_shadow::sample(&queue); }
                 let mut bytes = 0u64;
                 while jobs.len() < BATCH.1
                     && let Some(job) = queue.front()
@@ -461,6 +477,10 @@ impl Worker {
                     jobs.push(queue.pop().unwrap());
                 }
                 queue.batches += 1;
+            }
+            #[cfg(feature = "native-texture-scheduler")]
+            if let Some(snapshot) = shadow {
+                scheduler_shadow::observe(snapshot, jobs.len());
             }
             if hybrid {
                 jobs.retain(|job| {
@@ -613,6 +633,10 @@ fn finish(jobs: Vec<Arc<Job>>, copied: bool) {
         let all = STATS[2].fetch_add(us, Relaxed) + us;
         let most = STATS[3].fetch_max(us, Relaxed).max(us);
         if n == 1 || n.is_multiple_of(5000) {
+            #[cfg(feature = "native-texture-scheduler")]
+            tracing::info!(known_requests = K7_KNOWN_REQUESTS.load(Relaxed),
+                late_claim_losses = K7_LATE_CLAIM_LOSSES.load(Relaxed),
+                "K7 existing upload coalescing (no additional copies suppressed)");
             if job.hybrid {
                 tracing::info!(
                     in_flight = IN_FLIGHT.load(Relaxed),

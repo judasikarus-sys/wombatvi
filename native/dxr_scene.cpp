@@ -4,6 +4,7 @@
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <cstdint>
 #include <cstdio>
 #include <cstdlib>
@@ -11,6 +12,8 @@
 #include <stdexcept>
 
 #include "dxr_scene_dxil.h"
+#include "dxr_backend.h"
+#include "dxr_instances.h"
 
 using Microsoft::WRL::ComPtr;
 
@@ -29,13 +32,9 @@ ComPtr<ID3D12Resource> buffer(ID3D12Device* device, UINT64 bytes,
     D3D12_HEAP_TYPE heap, D3D12_RESOURCE_STATES state,
     D3D12_RESOURCE_FLAGS flags = D3D12_RESOURCE_FLAG_NONE)
 {
-    const D3D12_HEAP_PROPERTIES properties{heap, D3D12_CPU_PAGE_PROPERTY_UNKNOWN,
-        D3D12_MEMORY_POOL_UNKNOWN, 1, 1};
-    const D3D12_RESOURCE_DESC desc{D3D12_RESOURCE_DIMENSION_BUFFER, 0, bytes,
-        1, 1, 1, DXGI_FORMAT_UNKNOWN, {1, 0}, D3D12_TEXTURE_LAYOUT_ROW_MAJOR, flags};
     ComPtr<ID3D12Resource> resource;
-    check(device->CreateCommittedResource(&properties, D3D12_HEAP_FLAG_NONE,
-        &desc, state, nullptr, IID_PPV_ARGS(resource.GetAddressOf())), "Create buffer");
+    check(wombatvi_dxr_buffer_v1(device, bytes, heap, state, flags,
+        resource.GetAddressOf()), "Create buffer");
     return resource;
 }
 
@@ -51,10 +50,7 @@ void write(ID3D12Resource* resource, const void* data, SIZE_T size)
 
 void uav_barrier(ID3D12GraphicsCommandList* list, ID3D12Resource* resource)
 {
-    D3D12_RESOURCE_BARRIER barrier{};
-    barrier.Type = D3D12_RESOURCE_BARRIER_TYPE_UAV;
-    barrier.UAV.pResource = resource;
-    list->ResourceBarrier(1, &barrier);
+    check(wombatvi_dxr_uav_v1(list, resource), "Record UAV barrier");
 }
 
 } // namespace
@@ -141,19 +137,28 @@ try {
     bottom.Inputs.NumDescs = 1;
     bottom.Inputs.pGeometryDescs = &geometry;
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO bottom_info{};
-    device->GetRaytracingAccelerationStructurePrebuildInfo(&bottom.Inputs, &bottom_info);
+    check(wombatvi_dxr_prebuild_v1(device.Get(), &bottom.Inputs, &bottom_info), "BLAS prebuild");
 
     constexpr auto uav = D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS;
     constexpr auto as_state = D3D12_RESOURCE_STATE_RAYTRACING_ACCELERATION_STRUCTURE;
     const auto blas = buffer(device.Get(), bottom_info.ResultDataMaxSizeInBytes,
         D3D12_HEAP_TYPE_DEFAULT, as_state, uav);
-    D3D12_RAYTRACING_INSTANCE_DESC instance{};
-    instance.Transform[0][0] = instance.Transform[1][1] = instance.Transform[2][2] = 1;
-    instance.InstanceMask = 255;
-    instance.AccelerationStructure = blas->GetGPUVirtualAddress();
-    const auto original_instance = upload(&instance, sizeof(instance));
-    instance.Transform[0][3] = 2;
-    const auto moved_instance = upload(&instance, sizeof(instance));
+    static_assert(sizeof(wombatvi_dxr_packed_instance_v1) == sizeof(D3D12_RAYTRACING_INSTANCE_DESC));
+    wombatvi_dxr_instance_v1 instance{};
+    instance.transform[0] = instance.transform[5] = instance.transform[10] = 1;
+    instance.mask = 255;
+    instance.blas = blas->GetGPUVirtualAddress();
+    wombatvi_dxr_packed_instance_v1 packed{};
+    const unsigned pack_mode = wombatvi_dxr_avx2_v1() ? 2u : 0u;
+    const auto pack = [&] {
+        if (wombatvi_dxr_pack_instances_v1(&packed, &instance, 1, pack_mode) != 0)
+            throw std::runtime_error("Pack DXR instance");
+        return upload(&packed, sizeof(packed));
+    };
+    const auto original_instance = pack();
+    instance.transform[3] = 2;
+    const auto moved_instance = pack();
+    std::printf("RTX.1 instance pack: %s\n", pack_mode ? "amd64" : "scalar");
 
     D3D12_BUILD_RAYTRACING_ACCELERATION_STRUCTURE_DESC top{};
     top.Inputs.Type = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_TOP_LEVEL;
@@ -162,15 +167,23 @@ try {
     top.Inputs.NumDescs = 1;
     top.Inputs.InstanceDescs = original_instance->GetGPUVirtualAddress();
     D3D12_RAYTRACING_ACCELERATION_STRUCTURE_PREBUILD_INFO top_info{};
-    device->GetRaytracingAccelerationStructurePrebuildInfo(&top.Inputs, &top_info);
+    check(wombatvi_dxr_prebuild_v1(device.Get(), &top.Inputs, &top_info), "TLAS prebuild");
     const auto tlas = buffer(device.Get(), top_info.ResultDataMaxSizeInBytes,
         D3D12_HEAP_TYPE_DEFAULT, as_state, uav);
     const auto scratch = buffer(device.Get(), std::max({bottom_info.ScratchDataSizeInBytes,
         top_info.ScratchDataSizeInBytes, top_info.UpdateScratchDataSizeInBytes}),
         D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, uav);
-    bottom.DestAccelerationStructureData = blas->GetGPUVirtualAddress();
-    top.DestAccelerationStructureData = tlas->GetGPUVirtualAddress();
-    bottom.ScratchAccelerationStructureData = top.ScratchAccelerationStructureData = scratch->GetGPUVirtualAddress();
+    std::printf("RTX.1 AS logical bytes: BLAS %llu, TLAS %llu, shared scratch %llu; update scratch %llu.\n",
+        static_cast<unsigned long long>(bottom_info.ResultDataMaxSizeInBytes),
+        static_cast<unsigned long long>(top_info.ResultDataMaxSizeInBytes),
+        static_cast<unsigned long long>(scratch->GetDesc().Width),
+        static_cast<unsigned long long>(top_info.UpdateScratchDataSizeInBytes));
+    auto too_large = bottom_info;
+    too_large.ResultDataMaxSizeInBytes = blas->GetDesc().Width + 1;
+    if (wombatvi_dxr_build_v1(list.Get(), &bottom.Inputs, &too_large, blas.Get(), scratch.Get(), nullptr) != E_INVALIDARG
+        || wombatvi_dxr_build_v1(list.Get(), &bottom.Inputs, &bottom_info, blas.Get(), blas.Get(), nullptr) != E_INVALIDARG
+        || wombatvi_dxr_build_v1(nullptr, &bottom.Inputs, &bottom_info, blas.Get(), scratch.Get(), nullptr) != E_POINTER)
+        throw std::runtime_error("DXR backend invalid argument validation");
 
     constexpr UINT result_bytes = 2 * sizeof(std::uint32_t);
     const auto result = buffer(device.Get(), 2 * result_bytes, D3D12_HEAP_TYPE_DEFAULT,
@@ -189,10 +202,14 @@ try {
     const auto stamp = [&](UINT index) {
         list->EndQuery(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, index);
     };
+    using Clock = std::chrono::steady_clock;
+    const auto record_start = Clock::now();
     stamp(0);
-    list->BuildRaytracingAccelerationStructure(&bottom, 0, nullptr);
+    check(wombatvi_dxr_build_v1(list.Get(), &bottom.Inputs, &bottom_info,
+        blas.Get(), scratch.Get(), nullptr), "Record BLAS");
     uav_barrier(list.Get(), nullptr); // BLAS visibility and shared scratch reuse.
-    list->BuildRaytracingAccelerationStructure(&top, 0, nullptr);
+    check(wombatvi_dxr_build_v1(list.Get(), &top.Inputs, &top_info,
+        tlas.Get(), scratch.Get(), nullptr), "Record TLAS");
     uav_barrier(list.Get(), nullptr);
     stamp(1);
 
@@ -213,8 +230,11 @@ try {
 
     top.Inputs.Flags |= D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_PERFORM_UPDATE;
     top.Inputs.InstanceDescs = moved_instance->GetGPUVirtualAddress();
-    top.SourceAccelerationStructureData = tlas->GetGPUVirtualAddress();
-    list->BuildRaytracingAccelerationStructure(&top, 0, nullptr);
+    if (wombatvi_dxr_build_v1(list.Get(), &top.Inputs, &top_info,
+        tlas.Get(), scratch.Get(), nullptr) != E_INVALIDARG)
+        throw std::runtime_error("DXR update accepted without source");
+    check(wombatvi_dxr_build_v1(list.Get(), &top.Inputs, &top_info,
+        tlas.Get(), scratch.Get(), tlas.Get()), "Record TLAS update");
     uav_barrier(list.Get(), tlas.Get());
     list->SetComputeRootUnorderedAccessView(1, result->GetGPUVirtualAddress() + result_bytes);
     list->DispatchRays(&dispatch);
@@ -229,19 +249,24 @@ try {
     list->ResolveQueryData(timestamps.Get(), D3D12_QUERY_TYPE_TIMESTAMP, 0, 4,
         readback.Get(), offsetof(Readback, ticks));
     check(list->Close(), "Close scene command list");
+    const auto record_end = Clock::now();
 
     HANDLE completion = CreateEventW(nullptr, FALSE, FALSE, nullptr);
     if (!completion) {
         throw std::runtime_error("Create fence completion event");
     }
     ID3D12CommandList* commands[] = {list.Get()};
+    const auto submit_start = Clock::now();
     queue->ExecuteCommandLists(1, commands);
-    if (FAILED(queue->Signal(fence.Get(), 1))
+    const auto signal = queue->Signal(fence.Get(), 1);
+    const auto submit_end = Clock::now();
+    if (FAILED(signal)
         || FAILED(fence->SetEventOnCompletion(1, completion))
         || WaitForSingleObject(completion, 30000) != WAIT_OBJECT_0) {
         std::fputs("DXR fence did not complete.\n", stderr);
         std::_Exit(EXIT_FAILURE);
     }
+    const auto wait_end = Clock::now();
     CloseHandle(completion);
     if (fence->GetCompletedValue() != 1) {
         throw std::runtime_error("DXR device removed during scene");
@@ -264,6 +289,10 @@ try {
         (values.ticks[1] - values.ticks[0]) * us_per_tick,
         (values.ticks[2] - values.ticks[1]) * us_per_tick,
         (values.ticks[3] - values.ticks[2]) * us_per_tick);
+    const auto us = [](auto duration) { return std::chrono::duration<double, std::micro>(duration).count(); };
+    std::printf("RTX.1 CPU us: record+close %.3f, submit+signal %.3f, fence wait %.3f.\n",
+        us(record_end - record_start), us(submit_end - submit_start), us(wait_end - submit_end));
+    std::puts("RTX.1 backend validation PASS");
     return true;
 } catch (const std::exception& error) {
     std::fprintf(stderr, "DXR scene: %s\n", error.what());

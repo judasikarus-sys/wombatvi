@@ -75,10 +75,51 @@ if(WOMBATVI_DXR_PROBE)
             "${CMAKE_CURRENT_SOURCE_DIR}/native/dxr_scene.hlsl"
         DEPENDS native/dxr_scene.hlsl
         VERBATIM)
+    add_library(wombatvi_dxr_backend STATIC
+        native/dxr_backend.cpp native/dxr_instances.cpp native/dxr_instances_amd64.S)
+    target_include_directories(wombatvi_dxr_backend PUBLIC "${CMAKE_CURRENT_SOURCE_DIR}/native")
+    target_compile_options(wombatvi_dxr_backend PRIVATE
+        "$<$<COMPILE_LANGUAGE:CXX>:-O2;-fno-lto;-Wall;-Wextra;-Werror>"
+        "$<$<COMPILE_LANGUAGE:ASM>:-O2;-fno-lto>")
+    add_executable(wombatvi_dxr_instances_check native/dxr_instances_check.cpp)
+    target_compile_options(wombatvi_dxr_instances_check PRIVATE -O2 -fno-lto -Wall -Wextra -Werror)
+    target_link_options(wombatvi_dxr_instances_check PRIVATE -fno-lto)
+    target_link_libraries(wombatvi_dxr_instances_check PRIVATE wombatvi_dxr_backend)
+    add_test(NAME wombatvi_dxr_instances_check COMMAND wombatvi_dxr_instances_check)
     add_executable(wombatvi_dxr_probe native/dxr_probe.cpp native/dxr_scene.cpp "${scene_dxil}")
     target_include_directories(wombatvi_dxr_probe PRIVATE "${CMAKE_CURRENT_BINARY_DIR}")
-    target_compile_options(wombatvi_dxr_probe PRIVATE -O2 -Wall -Wextra -Werror)
-    target_link_libraries(wombatvi_dxr_probe PRIVATE d3d12 dxgi)
+    target_compile_options(wombatvi_dxr_probe PRIVATE -O2 -fno-lto -Wall -Wextra -Werror)
+    target_link_options(wombatvi_dxr_probe PRIVATE -fno-lto)
+    target_link_libraries(wombatvi_dxr_probe PRIVATE wombatvi_dxr_backend d3d12 dxgi)
     add_test(NAME wombatvi_dxr_probe COMMAND wombatvi_dxr_probe)
     set_tests_properties(wombatvi_dxr_probe PROPERTIES SKIP_RETURN_CODE 77)
+endif()
+
+# K.5: optional numerical texture scheduler; existing execution remains authoritative.
+option(WOMBATVI_TEXTURE_SCHEDULER "Build the experimental texture scheduler" OFF)
+if(WOMBATVI_TEXTURE_SCHEDULER)
+    enable_language(Fortran)
+    if(NOT CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+        message(FATAL_ERROR "The texture scheduler requires GNU Fortran.")
+    endif()
+    target_sources(fox_bc7_entropy PRIVATE
+        native/texture_scheduler.cpp
+        native/texture_priority.f90
+        native/texture_budget.f90
+        native/texture_scheduler_amd64.S
+        native/k67_shadow.cpp
+        native/texture_prediction_bridge.cpp
+        ${native}/texture_predict.f90)
+    target_include_directories(fox_bc7_entropy PRIVATE ${native})
+    add_executable(wombatvi_k67_check native/k67_check.cpp)
+    target_link_libraries(wombatvi_k67_check PRIVATE fox_bc7_entropy)
+    target_compile_options(wombatvi_k67_check PRIVATE -O2 -fno-lto -UNDEBUG -Wall -Wextra -Werror)
+    target_link_options(wombatvi_k67_check PRIVATE -fno-lto)
+    add_test(NAME wombatvi_k67_check COMMAND wombatvi_k67_check)
+    # Preserve existing MinGW auto-export behavior even if explicit exports are present.
+    target_link_options(fox_bc7_entropy PRIVATE "-Wl,--export-all-symbols")
+    target_compile_options(fox_bc7_entropy PRIVATE
+        "$<$<COMPILE_LANGUAGE:Fortran>:-std=f2018;-O2;-fno-lto;-Wall;-Wextra;-Werror>")
+    set_source_files_properties(native/texture_scheduler_amd64.S PROPERTIES
+        LANGUAGE ASM COMPILE_OPTIONS "-O2;-fno-lto")
 endif()
