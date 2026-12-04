@@ -42,14 +42,14 @@ pub(super) fn counts() -> [u64; 2] {
 pub(super) fn requested() -> bool {
     static REQUESTED: OnceLock<bool> = OnceLock::new();
     *REQUESTED.get_or_init(|| {
-        std::env::var("VICTORY_BC7_NATIVE").is_ok_and(|v| v.eq_ignore_ascii_case("TILL"))
+        crate::switch::on("VICTORY_BC7_NATIVE")
     })
 }
 
 pub(super) fn compare_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("VICTORY_BC7_COMPARE").is_ok_and(|v| v.eq_ignore_ascii_case("TILL"))
+        crate::switch::on("VICTORY_BC7_COMPARE")
     })
 }
 
@@ -92,16 +92,15 @@ pub(super) fn compare(src: &[u8], dst: &mut [u8], tables: &super::Tables) -> Res
                 .iter()
                 .zip(&candidate)
                 .position(|(left, right)| left != right)
+                && DIFFERENT.fetch_add(1, Relaxed) < 8
             {
-                if DIFFERENT.fetch_add(1, Relaxed) < 8 {
-                    tracing::warn!(
-                        bytes = dst.len(),
-                        offset,
-                        rust = dst[offset],
-                        native = candidate[offset],
-                        "BC7 compare: decoded output differs"
-                    );
-                }
+                tracing::warn!(
+                    bytes = dst.len(),
+                    offset,
+                    rust = dst[offset],
+                    native = candidate[offset],
+                    "BC7 compare: decoded output differs"
+                );
             }
             let checked = COMPARED.fetch_add(1, Relaxed) + 1;
             if checked == 1 || checked.is_multiple_of(64) {

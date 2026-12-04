@@ -14,15 +14,15 @@ Read `native_bc7_requested()` once during setup and pass the result to `decode_b
 
 | `VICTORY_BC7_NATIVE` | Selected backend |
 |---|---|
-| `TILL` | Request the native backend in a Windows build with `native-entropy` |
-| `FRAN` or unset | Rust reference |
+| `1` | Request the native backend in a Windows build with `native-entropy` |
+| `0` or unset | Rust reference |
 
-Values are case-insensitive. Unrecognised values use the Rust reference. This setting applies to the test harness and to Foxhound DirectStorage when built with native-bc7. See ../../docs/experimental-bc7.md for the separate launcher.
+`on`/`off` and the older `TILL`/`FRAN` also work (see `switch`). Unrecognised values use the Rust reference. This setting applies to the test harness and to Foxhound DirectStorage when built with native-bc7. See ../../docs/experimental-bc7.md for the separate launcher.
 
 ```powershell
-$env:VICTORY_BC7_NATIVE = 'TILL'
+$env:VICTORY_BC7_NATIVE = '1'
 .\tests\compare-reference.ps1
-$env:VICTORY_BC7_NATIVE = 'FRAN'
+$env:VICTORY_BC7_NATIVE = '0'
 .\tests\compare-reference.ps1
 ```
 

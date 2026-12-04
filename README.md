@@ -195,15 +195,14 @@ WOMBATVI currently retains inherited `VICTORY_` environment variables and experi
 | `VICTORY_DLSS_MODE` | DLSS operating mode |
 | `VICTORY_STREAMLINE_DIR` | External Streamline SDK location |
 
-### Swedish experimental switches
+### On/off switches
 
-Supported experimental Boolean switches use the following convention:
+Experimental on/off switches (`VICTORY_BC7_NATIVE`, `VICTORY_BC7_COMPARE`, `VICTORY_HYBRID_PRELOAD`, `VICTORY_PRELOAD_CACHE`, `VICTORY_NATIVE_DETILE`/`WOMBATVI_NATIVE`, `VICTORY_RAM_OFFLOAD`/`WOMBATVI_RAM_OFFLOAD`, `VICTORY_RAM_STATS`, `VICTORY_NATIVE_RESIDENCY`, `VICTORY_TEXTURE_SCHEDULER_SHADOW`, `WOMBATVI_DXR`) share one parser, `victory_formats::switch`:
 
-- `TILL` — enabled.
-- `FRÅN` — disabled.
-- `FRAN` — ASCII-compatible disabled value.
+- On: `1`, `on`, `true`, `yes`.
+- Off: `0`, `off`, `false`, `no`, unset, or anything unrecognised.
 
-Legacy switches may still require `1` and `0`. Consult the corresponding implementation before changing them.
+Case and surrounding spaces are ignored. The older `TILL` (on) and `FRAN`/`FRÅN` (off) values are still accepted. Other `VICTORY_*` switches have their own parsers; check the implementation before relying on values other than `1` and `0`.
 
 ## NVIDIA Streamline setup
 

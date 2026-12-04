@@ -16,11 +16,11 @@ The RAM tier grows on demand. It hashes the current compressed bytes, decoded le
 
 The effective cap is the lower of the configured cap and half of physical/commit headroom above 8 GiB, less live texture staging and charged in-flight I/O. Existing memory-pressure hysteresis may bring it to zero. Reevaluation occurs on cache access. Charges include estimated per-entry metadata and live I/O/staging counters. They are not total resident process bytes. Oversize, failed, and denied entries fall back to the existing decoder.
 
-`VICTORY_RAM_STATS=TILL` logs the trial window with DXGI, process working set, system headroom and recorded uploads. The existing frame-time and submission telemetry remains available. DirectStorage logs cumulative BC7 request-ready time from the source read through guest destination delivery. This is CPU readiness. GPU-ready latency, true PCIe traffic and frame pacing require the separate gameplay capture.
+`VICTORY_RAM_STATS=1` logs the trial window with DXGI, process working set, system headroom and recorded uploads. The existing frame-time and submission telemetry remains available. DirectStorage logs cumulative BC7 request-ready time from the source read through guest destination delivery. This is CPU readiness. GPU-ready latency, true PCIe traffic and frame pacing require the separate gameplay capture.
 
 ## Build and manual comparison
 
-Build the experimental bundle using the existing script and a Microsoft-signed Agility runtime folder. The binary feature that provides the ABI is `hybrid-preload`; the runtime hybrid switch remains `FRAN` for this study.
+Build the experimental bundle using the existing script and a Microsoft-signed Agility runtime folder. The binary feature that provides the ABI is `hybrid-preload`; the runtime hybrid switch stays off (`0`) for this study.
 
 ```powershell
 .\scripts\build-foxhound-experimental.ps1 -AgilityDir $SignedAgilityDir
@@ -36,19 +36,19 @@ $study = @{
     StreamlineDir = $StreamlineDir
     Resolution = '1440'
     Dlss = 'balanced'
-    Backend = 'TILL'
-    NativeDetile = 'FRAN'
-    Preload = 'FRAN'
-    PreloadCache = 'FRAN'
+    Backend = 'On'
+    NativeDetile = 'Off'
+    Preload = 'Off'
+    PreloadCache = 'Off'
     RamCacheGB = 16
     RamStudy = $true
     NoPrepare = $true
 }
-& $launch @study -RamOffload FRAN -CacheDir $IsolatedControlCache
-& $launch @study -RamOffload TILL -CacheDir $IsolatedRamCache
+& $launch @study -RamOffload Off -CacheDir $IsolatedControlCache
+& $launch @study -RamOffload On -CacheDir $IsolatedRamCache
 ```
 
-`-RamStudy` holds `VICTORY_THIN=1`, `VICTORY_THIN_BAKE=2` and `VICTORY_TEXTURE_NO_WAIT=0` constant. The C# launcher has a separate default-off Texture RAM cache option. `TILL` enables the cache and `FRAN` or `FRÅN` disables it. Larger numeric budgets are clamped to 16 GiB by the runtime. Prefetch and combined NVMe trials remain blocked pending a safe payload lifecycle. There is no prefetch-enabled launch command for this implementation.
+`-RamStudy` holds `VICTORY_THIN=1`, `VICTORY_THIN_BAKE=2` and `VICTORY_TEXTURE_NO_WAIT=0` constant. The C# launcher has a separate default-off Texture RAM cache option. It offers Off or a 4, 8 or 16 GiB cap, and writes `VICTORY_RAM_OFFLOAD=1` when a cap is chosen; settings saved by older launchers as TILL/FRAN are migrated to on/off. Larger numeric budgets are clamped to 16 GiB by the runtime. Prefetch and combined NVMe trials remain blocked pending a safe payload lifecycle. There is no prefetch-enabled launch command for this implementation.
 
 The [comparison workbook](benchmarks/foxhound-ram-offloading-performance.xlsx) keeps standalone measurements separate from unfilled gameplay fields.
 

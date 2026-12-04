@@ -126,6 +126,14 @@ namespace Foxhound
             }
             catch (IOException) { }
             catch (UnauthorizedAccessException) { }
+            // Older launchers saved these as TILL (on) and FRAN (off).
+            foreach (string key in new[] { "native_detile", "texture_ram" })
+            {
+                string v;
+                if (!s.values.TryGetValue(key, out v)) continue;
+                if (v.Equals("TILL", StringComparison.OrdinalIgnoreCase)) s.values[key] = "on";
+                else if (v.Equals("FRAN", StringComparison.OrdinalIgnoreCase) || v.Equals("FR\u00C5N", StringComparison.OrdinalIgnoreCase)) s.values[key] = "off";
+            }
             return s;
         }
 
@@ -503,18 +511,14 @@ namespace Foxhound
                     new string[] { "full", "warn" },
                     new string[] { "Full (for bug reports)", "Warnings only" },
                     "What a run writes to its log file (about 50 MB an hour when full; the last 8 logs are kept)."),
-                new Opt("native_detile", "Texture detile", false, "FRAN",
-                    new string[] { "FRAN", "TILL" },
-                    new string[] { "Rust (FRAN)", "Experimental native (TILL)" },
+                new Opt("native_detile", "Texture detile", false, "off",
+                    new string[] { "off", "on" },
+                    new string[] { "Rust", "Experimental native" },
                     "Reuses native texture copy plans in a hybrid-preload build. BC7 and preload have separate settings."),
-                new Opt("texture_ram", "Texture RAM cache", false, "FRAN",
-                    new string[] { "FRAN", "4", "8", "16" },
-                    new string[] { "Off (FRAN)", "Up to 4 GiB", "Up to 8 GiB", "Up to 16 GiB" },
+                new Opt("texture_ram", "Texture RAM cache", false, "off",
+                    new string[] { "off", "4", "8", "16" },
+                    new string[] { "Off", "Up to 4 GiB", "Up to 8 GiB", "Up to 16 GiB" },
                     "Experimental decoded BC7 cache. The system memory budget may reduce its effective capacity."),
-                new Opt("native_detile", "Texture detile", false, "FRAN",
-                    new string[] { "FRAN", "TILL" },
-                    new string[] { "Rust (FRAN)", "Experimental native (TILL)" },
-                    "Reuses native texture copy plans in a hybrid-preload build. BC7 and preload have separate settings."),
             };
         }
 
@@ -651,22 +655,22 @@ namespace Foxhound
             }
             env["VICTORY_LOG"] = s.Get("log", "full") == "warn" ? "warn" : "info";
             if (Diag(s)) env["VICTORY_RECORD"] = CaptureDir;
-            string textureRam = s.Get("texture_ram", "FRAN");
+            string textureRam = s.Get("texture_ram", "off");
             if (textureRam == "4" || textureRam == "8" || textureRam == "16")
             {
-                env["VICTORY_RAM_OFFLOAD"] = "TILL";
+                env["VICTORY_RAM_OFFLOAD"] = "1";
                 env["VICTORY_RAM_CACHE_GB"] = textureRam;
-                env["VICTORY_RAM_STATS"] = "TILL";
-                env["VICTORY_RAM_PREFETCH"] = "FRAN";
-                env["VICTORY_NVME_OFFLOAD"] = "FRAN";
-                env["VICTORY_HYBRID_PRELOAD"] = "FRAN";
-                env["VICTORY_PRELOAD_CACHE"] = "FRAN";
+                env["VICTORY_RAM_STATS"] = "1";
+                // Not read by the current runtime; kept so logs record the intended setting.
+                env["VICTORY_RAM_PREFETCH"] = "0";
+                env["VICTORY_NVME_OFFLOAD"] = "0";
+                env["VICTORY_HYBRID_PRELOAD"] = "0";
+                env["VICTORY_PRELOAD_CACHE"] = "0";
                 env["VICTORY_THIN"] = "1";
                 env["VICTORY_THIN_BAKE"] = "2";
                 env["VICTORY_TEXTURE_NO_WAIT"] = "0";
             }
-            env["VICTORY_NATIVE_DETILE"] = s.Get("native_detile", "FRAN").Equals("TILL", StringComparison.OrdinalIgnoreCase) ? "TILL" : "FRAN";
-            env["VICTORY_NATIVE_DETILE"] = s.Get("native_detile", "FRAN").Equals("TILL", StringComparison.OrdinalIgnoreCase) ? "TILL" : "FRAN";
+            env["VICTORY_NATIVE_DETILE"] = s.Get("native_detile", "off") == "on" ? "1" : "0";
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();

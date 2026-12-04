@@ -1880,8 +1880,7 @@ mod native_admission {
     pub(super) fn enabled() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         *ON.get_or_init(|| {
-            let on = std::env::var("VICTORY_NATIVE_RESIDENCY")
-                .is_ok_and(|v| v.eq_ignore_ascii_case("TILL"));
+            let on = victory_formats::switch::on("VICTORY_NATIVE_RESIDENCY");
             tracing::info!(enabled = on, "WOMBATVI native texture admission v1");
             on
         })

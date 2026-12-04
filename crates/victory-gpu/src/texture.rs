@@ -2479,7 +2479,7 @@ mod title_memory_tests {
             assert!(!base.is_null());
             assert_eq!(VirtualAlloc(base.cast(), HEAD, MEM_COMMIT, PAGE_READWRITE), base.cast());
             base.write_bytes(0x5a, HEAD);
-            assert_eq!(with_pinned_source(base, HEAD, |bytes| digest(bytes)), Some(digest(&vec![0x5a; HEAD])));
+            assert_eq!(with_pinned_source(base, HEAD, digest), Some(digest(&vec![0x5a; HEAD])));
             assert!(with_pinned_source(base, SIZE, |_| ()).is_none());
             with_title(base, SIZE, |bytes| {
                 assert!(bytes[..HEAD].iter().all(|&b| b == 0x5a), "what is mapped");

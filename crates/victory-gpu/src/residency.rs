@@ -43,7 +43,7 @@ pub fn texture_ram_budget(configured: u64, io_in_flight: u64) -> u64 {
 #[cfg(feature = "hybrid-preload")]
 pub fn texture_ram_stats_enabled() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
-    *ENABLED.get_or_init(|| std::env::var("VICTORY_RAM_STATS").is_ok_and(|v| v.eq_ignore_ascii_case("TILL")))
+    *ENABLED.get_or_init(|| victory_formats::switch::on("VICTORY_RAM_STATS"))
 }
 
 #[cfg(feature = "hybrid-preload")]

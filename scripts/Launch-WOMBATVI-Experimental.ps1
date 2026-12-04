@@ -2,9 +2,9 @@
 param(
     [string]$Game,
     [string]$CacheDir,
-    [ValidateSet('TILL', 'FRAN', 'FRÅN')][string]$Backend = 'FRAN',
-    [ValidateSet('TILL', 'FRAN', 'FRÅN')][string]$Preload = 'FRAN',
-    [ValidateSet('TILL', 'FRAN', 'FRÅN')][string]$PreloadCache = 'FRAN',
+    [ValidateSet('On', 'Off', 'TILL', 'FRAN', 'FRÅN')][string]$Backend = 'Off',
+    [ValidateSet('On', 'Off', 'TILL', 'FRAN', 'FRÅN')][string]$Preload = 'Off',
+    [ValidateSet('On', 'Off', 'TILL', 'FRAN', 'FRÅN')][string]$PreloadCache = 'Off',
     [ValidateSet('1440', '3440', '1080to1440', '4k')][string]$Resolution = '1440',
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'off',
     [switch]$SeriesS,
@@ -15,11 +15,12 @@ param(
     [switch]$NoPrepare,
     [switch]$Check,
     [ValidateRange(1, 256)][int]$PreloadWorkers = 8,
-    [ValidateSet('TILL', 'FRAN', 'FRÅN')][string]$NativeDetile = 'FRAN',
-    [ValidateSet('TILL', 'FRAN', 'FRÅN')][string]$RamOffload = 'FRAN',
+    [ValidateSet('On', 'Off', 'TILL', 'FRAN', 'FRÅN')][string]$NativeDetile = 'Off',
+    [ValidateSet('On', 'Off', 'TILL', 'FRAN', 'FRÅN')][string]$RamOffload = 'Off',
     [ValidateRange(1, 16)][int]$RamCacheGB = 16,
     [ValidateSet('Reference', 'Fortran')][string]$RamBackend = 'Reference',
-    [switch]$RamStudy
+    [switch]$RamStudy,
+    [hashtable]$More = @{}
 )
 
 $ErrorActionPreference = 'Stop'
@@ -47,19 +48,24 @@ foreach ($path in $binary, $dll, $agility, $play) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing bundle file $path" }
 }
 $runtime = Join-Path $env:LOCALAPPDATA 'FoxhoundExperimental'
-$backendValue = if ($Backend -eq 'TILL') { 'TILL' } else { 'FRAN' }
-if ($CompareBc7) { $backendValue = 'FRAN' }
-Write-Host "BC7 native $backendValue"
-if ($CompareBc7) { Write-Host 'BC7 compare TILL (Rust output)' }
-$preloadValue = if ($Preload -eq 'TILL') { 'TILL' } else { 'FRAN' }
-Write-Host "Hybrid preload $preloadValue"
-$nativeDetileValue = if ($NativeDetile -eq 'TILL') { 'TILL' } else { 'FRAN' }
-Write-Host "Native texture detile $nativeDetileValue"
-if ($preloadValue -eq 'TILL') { Write-Host "Hybrid preload CPU workers requested $PreloadWorkers" }
-$preloadCacheValue = if ($preloadValue -eq 'TILL' -and $PreloadCache -eq 'TILL') { 'TILL' } else { 'FRAN' }
-Write-Host "Hybrid BC7 cache $preloadCacheValue"
-$ramValue = if ($RamOffload -eq 'TILL') { 'TILL' } else { 'FRAN' }
-if (($RamStudy -or $ramValue -eq 'TILL') -and ($preloadValue -eq 'TILL' -or $PreloadCache -eq 'TILL')) {
+# On/off parameters take On or Off (TILL, FRAN and FRÅN are still accepted).
+# The runtime is given 1 for on and 0 for off.
+function Test-On([string]$Value) { $Value -eq 'On' -or $Value -eq 'TILL' }
+function Get-OnOff([bool]$On) { if ($On) { 'on' } else { 'off' } }
+function Get-Bit([bool]$On) { if ($On) { '1' } else { '0' } }
+$backendOn = (Test-On $Backend) -and -not $CompareBc7
+Write-Host "BC7 native $(Get-OnOff $backendOn)"
+if ($CompareBc7) { Write-Host 'BC7 compare on (Rust output)' }
+$preloadOn = Test-On $Preload
+Write-Host "Hybrid preload $(Get-OnOff $preloadOn)"
+$nativeDetileOn = Test-On $NativeDetile
+Write-Host "Native texture detile $(Get-OnOff $nativeDetileOn)"
+if ($preloadOn) { Write-Host "Hybrid preload CPU workers requested $PreloadWorkers" }
+$preloadCacheOn = $preloadOn -and (Test-On $PreloadCache)
+Write-Host "Hybrid BC7 cache $(Get-OnOff $preloadCacheOn)"
+$ramOn = Test-On $RamOffload
+$ramValue = Get-OnOff $ramOn
+if (($RamStudy -or $ramOn) -and ($preloadOn -or (Test-On $PreloadCache))) {
     throw 'The RAM texture trial requires hybrid preload and its disk cache off.'
 }
 Write-Host "Texture RAM cache $ramValue (cap $RamCacheGB GiB, requested backend $RamBackend)"
@@ -83,25 +89,31 @@ if ($Game) {
     throw 'Pass -Game with the title executable or its directory.'
 }
 if ($Check) { return }
-$overrides = @{ VICTORY_BC7_NATIVE = $backendValue; VICTORY_HYBRID_PRELOAD = $preloadValue; VICTORY_PRELOAD_CACHE = $preloadCacheValue; VICTORY_NATIVE_DETILE = $nativeDetileValue }
-if ($RamStudy -or $ramValue -eq 'TILL') {
-    $overrides.VICTORY_RAM_OFFLOAD = $ramValue
+$overrides = @{ VICTORY_BC7_NATIVE = Get-Bit $backendOn; VICTORY_HYBRID_PRELOAD = Get-Bit $preloadOn; VICTORY_PRELOAD_CACHE = Get-Bit $preloadCacheOn; VICTORY_NATIVE_DETILE = Get-Bit $nativeDetileOn }
+if ($RamStudy -or $ramOn) {
+    $overrides.VICTORY_RAM_OFFLOAD = Get-Bit $ramOn
     $overrides.VICTORY_RAM_CACHE_GB = [string]$RamCacheGB
     $overrides.VICTORY_RAM_BACKEND = $RamBackend.ToUpperInvariant()
-    $overrides.VICTORY_RAM_STATS = 'TILL'
-    $overrides.VICTORY_RAM_PREFETCH = 'FRAN'
+    $overrides.VICTORY_RAM_STATS = '1'
+    # Not read by the current runtime; kept so logs record the intended setting.
+    $overrides.VICTORY_RAM_PREFETCH = '0'
     $overrides.VICTORY_DSTORAGE_WORKERS = '12'
-    $overrides.VICTORY_NVME_OFFLOAD = 'FRAN'
+    $overrides.VICTORY_NVME_OFFLOAD = '0'
     $overrides.VICTORY_THIN = '1'
     $overrides.VICTORY_THIN_BAKE = '2'
     $overrides.VICTORY_TEXTURE_NO_WAIT = '0'
     $overrides.VICTORY_STREAMLINE_PRESENT = '1'
 }
-if ($preloadValue -eq 'TILL') { $overrides.VICTORY_PRELOAD_WORKERS = [string]$PreloadWorkers }
-if ($CompareBc7) { $overrides.VICTORY_BC7_COMPARE = 'TILL' }
+if ($preloadOn) { $overrides.VICTORY_PRELOAD_WORKERS = [string]$PreloadWorkers }
+if ($CompareBc7) { $overrides.VICTORY_BC7_COMPARE = '1' }
 if ($CaptureBc7) {
     $overrides.VICTORY_BCPACK_SAMPLES = Join-Path $runtime ("bc7-captures/" + [guid]::NewGuid().ToString('N'))
     Write-Host "BCPack captures $($overrides.VICTORY_BCPACK_SAMPLES)"
+}
+
+# Merge custom overrides AFTER launcher defaults.
+foreach ($entry in $More.GetEnumerator()) {
+    $overrides[$entry.Key] = [string]$entry.Value
 }
 
 $saved = @{}

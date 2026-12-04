@@ -1,8 +1,13 @@
+/// On/off switches; the same file as `victory_formats::switch`, which this
+/// crate cannot depend on.
+#[path = "../../victory-formats/src/switch.rs"]
+pub mod switch;
+
 /// Reads the decoder switch once when configuring a caller.
-/// `TILL` enables native decoding, ignoring ASCII case. `FRAN`, an unset variable, and
+/// `1` (see [`switch`]) enables native decoding. `0`, an unset variable, and
 /// any unrecognised value select the Rust reference through `decode_bc7`.
 pub fn native_bc7_requested() -> bool {
-    std::env::var("VICTORY_BC7_NATIVE").is_ok_and(|value| value.eq_ignore_ascii_case("TILL"))
+    switch::on("VICTORY_BC7_NATIVE")
 }
 
 /// BCPack tables in the layout expected by the experimental C ABI.

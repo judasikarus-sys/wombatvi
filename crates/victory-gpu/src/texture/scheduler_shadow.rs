@@ -51,9 +51,8 @@ pub(super) struct Snapshot {
 static BATCHES: AtomicU64 = AtomicU64::new(0);
 static ENABLED: OnceLock<bool> = OnceLock::new();
 pub(super) fn sample(queue: &JobQueue) -> Option<Snapshot> {
-    if !*ENABLED.get_or_init(|| std::env::var("VICTORY_TEXTURE_SCHEDULER_SHADOW")
-        .is_ok_and(|s| s.eq_ignore_ascii_case("TILL"))) { return None; }
-    if BATCHES.fetch_add(1, Relaxed) % 128 != 0 { return None; }
+    if !*ENABLED.get_or_init(|| victory_formats::switch::on("VICTORY_TEXTURE_SCHEDULER_SHADOW")) { return None; }
+    if !BATCHES.fetch_add(1, Relaxed).is_multiple_of(128) { return None; }
     let depth = queue.urgent.len() + queue.ordinary.len();
     let now = std::time::Instant::now();
     let candidates = queue.urgent.iter().chain(queue.ordinary.iter()).take(1024)

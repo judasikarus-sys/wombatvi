@@ -6,6 +6,7 @@
 //! hardware decompression.
 
 pub mod bcpack;
+pub mod switch;
 pub mod texture;
 pub mod xma;
 /// Experimental admission policy shared by the existing upload and storage workers.

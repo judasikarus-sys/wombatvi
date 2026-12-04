@@ -8,11 +8,24 @@
 
 #include <cstdlib>
 #include <cstdio>
+#include <cstring>
 #include <string_view>
 
 using Microsoft::WRL::ComPtr;
 
 namespace {
+// Same values as victory_formats::switch: 1/on/true/yes, legacy TILL.
+bool switch_on(const char* value) {
+    if (!value) return false;
+    std::string_view v(value);
+    while (!v.empty() && v.front() == ' ') v.remove_prefix(1);
+    while (!v.empty() && v.back() == ' ') v.remove_suffix(1);
+    for (std::string_view on : {"1", "on", "true", "yes", "till"}) {
+        if (v.size() == on.size() && _strnicmp(v.data(), on.data(), on.size()) == 0) return true;
+    }
+    return false;
+}
+
 // Standalone harness only: renderer test uses its own existing queue/fence.
 bool validate_dxr_scene(ID3D12Device* device) {
     ComPtr<ID3D12CommandQueue> queue;
@@ -80,9 +93,8 @@ bool validate_dxr_scene(ID3D12Device* device) {
 int main()
 {
     constexpr int skipped = 77;
-    const char* requested = std::getenv("WOMBATVI_DXR");
-    if (!requested || std::string_view(requested) != "TILL") {
-        std::puts("DXR probe disabled. Set WOMBATVI_DXR=TILL to opt in.");
+    if (!switch_on(std::getenv("WOMBATVI_DXR"))) {
+        std::puts("DXR probe disabled. Set WOMBATVI_DXR=1 to opt in.");
         return skipped;
     }
 

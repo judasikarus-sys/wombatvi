@@ -91,8 +91,7 @@
         assert_eq!(output, expected);
 
         let requested = native_bc7_requested();
-        let expect_native = std::env::var("VICTORY_BC7_NATIVE")
-            .is_ok_and(|value| value.to_ascii_uppercase() == "TILL");
+        let expect_native = experimental_memory::switch::on("VICTORY_BC7_NATIVE");
         let mut used_reference = false;
         output.fill(0);
         decode_bc7(requested, &packed, native_tables(), &mut scratch, &mut output,
@@ -102,7 +101,7 @@
             }).unwrap();
         assert_eq!(used_reference, !expect_native);
         assert_eq!(output, expected);
-        eprintln!("BC7 native {}", if used_reference { "FRAN" } else { "TILL" });
+        eprintln!("BC7 native {}", if used_reference { "off" } else { "on" });
 
         if std::env::var_os("FOX_BC7_BENCH").is_some() {
             let iterations = 300;

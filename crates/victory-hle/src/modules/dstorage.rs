@@ -875,7 +875,7 @@ fn log_references(now: std::time::Instant) {
     }
     #[cfg(feature = "hybrid-preload")]
     preload_cache::log();
-    let bc7_native = if bcpack::bc7_native_enabled() { "TILL" } else { "FRAN" };
+    let bc7_native = if bcpack::bc7_native_enabled() { "on" } else { "off" };
     let all = (none + history + dictionary).max(1);
     tracing::info!(
         none,

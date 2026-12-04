@@ -18,9 +18,7 @@ static EFFECTIVE_BUDGET: AtomicU64 = AtomicU64::new(0);
 
 fn ram() -> Option<&'static (victory_formats::preload::TextureRam, u64)> {
     RAM.get_or_init(|| {
-        let enabled = std::env::var_os("WOMBATVI_RAM_OFFLOAD")
-            .or_else(|| std::env::var_os("VICTORY_RAM_OFFLOAD"))
-            .is_some_and(|v| v.to_str().is_some_and(|v| v.eq_ignore_ascii_case("TILL")));
+        let enabled = victory_formats::switch::first_on(&["WOMBATVI_RAM_OFFLOAD", "VICTORY_RAM_OFFLOAD"]);
         if !enabled {
             return None;
         }
@@ -109,7 +107,7 @@ fn root() -> Option<&'static PathBuf> {
     static ROOT: OnceLock<Option<PathBuf>> = OnceLock::new();
     ROOT.get_or_init(|| {
         if !victory_formats::preload::enabled()
-            || !std::env::var("VICTORY_PRELOAD_CACHE").is_ok_and(|v| v.eq_ignore_ascii_case("TILL"))
+            || !victory_formats::switch::on("VICTORY_PRELOAD_CACHE")
         {
             return None;
         }

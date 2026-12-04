@@ -64,9 +64,7 @@ impl DetilePlan {
     pub fn requested() -> bool {
         static ENABLED: OnceLock<bool> = OnceLock::new();
         *ENABLED.get_or_init(|| {
-            std::env::var_os("WOMBATVI_NATIVE")
-                .or_else(|| std::env::var_os("VICTORY_NATIVE_DETILE"))
-                .is_some_and(|v| v.to_str().is_some_and(|v| v.eq_ignore_ascii_case("TILL")))
+            crate::switch::first_on(&["WOMBATVI_NATIVE", "VICTORY_NATIVE_DETILE"])
         })
     }
 
@@ -109,7 +107,7 @@ unsafe extern "C" {
 pub fn requested() -> bool {
     static ENABLED: OnceLock<bool> = OnceLock::new();
     *ENABLED.get_or_init(|| {
-        std::env::var("VICTORY_HYBRID_PRELOAD").is_ok_and(|v| v.eq_ignore_ascii_case("TILL"))
+        crate::switch::on("VICTORY_HYBRID_PRELOAD")
     })
 }
 
