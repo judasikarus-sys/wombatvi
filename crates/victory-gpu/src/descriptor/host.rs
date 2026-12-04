@@ -14,6 +14,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use super::{VIEW_TAG, View, view_at};
 use crate::host::host;
 
+#[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+mod native_allocator;
+
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
 /// fxceless/victory-fork pull request 1266 by lichenlang89 (dd5e8c9e), as
@@ -173,23 +176,15 @@ pub(crate) struct HostHeap {
     /// waited for most (5.6 % of their time, profile waits-1: each descriptor
     /// made for a draw takes it, and lets go of what the slot held under it).
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
-    /// Where the search for free dynamic slots starts, and which are taken
-    /// (by lists not yet reset).
+    /// Dynamic slot occupancy: native-only on Windows x64 MSVC.
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    native: Option<native_allocator::NativeAllocator>,
+    // Portable implementation for targets without the native DLL.
+    #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
     next: Mutex<(u32, Vec<bool>)>,
-    /// How many dynamic slots are free (changed under `next`'s lock): with
-    /// fewer than a table needs, the search is not made. Once the world
-    /// had taken them all, every later table of the frame searched every
-    /// slot before it was refused.
+    #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
     free: std::sync::atomic::AtomicU32,
-    /// The shortest table that found no run of free slots since slots were
-    /// last given back (changed under `next`'s lock; `u32::MAX`: none).
-    /// Until something is given back the free runs only shrink, so a table
-    /// of that length or longer is refused without the search. Enough
-    /// slots were free, but in pieces, and every such table walked the
-    /// whole ring before it was refused: 0.33 ms each with 131,072 slots,
-    /// 1.0 s of the recording threads in a frame that refused 3,143 (run
-    /// 45), under the lock all of them need. (A free run that lies across
-    /// the place the search starts from is seen by neither.)
+    #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
@@ -2093,7 +2088,7 @@ pub(crate) fn slot_story(slot: u32) -> String {
         let mut text = if index < host.count {
             format!("title slot {index}, made from {}", host.describe_slot(index).unwrap_or_default())
         } else {
-            let taken = host.next.lock().unwrap_or_else(|e| e.into_inner()).1.get((index - host.count) as usize).copied();
+            let taken = host.dynamic_taken(index);
             format!("dynamic slot {} (taken {taken:?})", index - host.count)
         };
         if twin {
@@ -2295,6 +2290,7 @@ fn constant_host_and_holds() -> Option<(&'static crate::host::Host, bool)> {
     Some((host()?, holds))
 }
 
+#[cfg(any(test, not(all(windows, target_env = "msvc", target_arch = "x86_64"))))]
 fn find_in_slice(slice: &[bool], n: usize) -> Option<usize> {
     let mut i = 0;
     while i + n <= slice.len() {
@@ -2307,6 +2303,7 @@ fn find_in_slice(slice: &[bool], n: usize) -> Option<usize> {
     None
 }
 
+#[cfg(any(test, not(all(windows, target_env = "msvc", target_arch = "x86_64"))))]
 fn find_free_run(taken: &[bool], cursor: usize, n: usize) -> Option<usize> {
     if n == 0 || n > taken.len() || cursor > taken.len() {
         return None;
@@ -2385,6 +2382,9 @@ impl HostHeap {
                 }
             }
         };
+        let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+        let native = if sampler { None } else { Some(native_allocator::NativeAllocator::new(id, count, extra)?) };
         // SAFETY: a live heap.
         let (cpu, step) = unsafe {
             (
@@ -2416,7 +2416,7 @@ impl HostHeap {
             .flatten();
         let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
         let h = HostHeap {
-            id: NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            id,
             buffer_sweep: Mutex::default(),
             buffer_frame: std::sync::atomic::AtomicU64::new(u64::MAX),
             heap,
@@ -2437,8 +2437,13 @@ impl HostHeap {
             waiting: Mutex::default(),
             away: Mutex::default(),
             kept: (0..count + extra).map(|_| Mutex::new(None)).collect(),
+            #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+            native,
+            #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
             next: Mutex::new((0, vec![false; extra as usize])),
+            #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
             free: std::sync::atomic::AtomicU32::new(extra),
+            #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
             buffers: Slots::new(count as usize),
@@ -2616,39 +2621,64 @@ impl HostHeap {
         let started = std::time::Instant::now();
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicAsked, 1);
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let (next, taken) = &mut *guard;
-        let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
-            && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
-        let n = n as usize;
-        // Search from `next` on, then from the start (extending past cursor by
-        // n - 1 so contiguous runs crossing the cursor are not missed).
-        let cursor = *next as usize;
-        let end = self.dynamic as usize;
-        let found = if enough { find_free_run(taken, cursor, n) } else { None };
-        let Some(first) = found else {
-            if enough {
-                self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
-            }
+        let found = self.allocate_dynamic_slots(n);
+        if found.is_none() {
             static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
             let times = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
             if times.is_power_of_two() {
-                tracing::warn!(n, times, dynamic = end, "no free dynamic descriptor slots: a table is not made");
+                tracing::warn!(n, times, dynamic = self.dynamic, "no free dynamic descriptor slots: a table is not made");
             }
             #[cfg(feature = "diagnostics")]
-            {
-                use crate::copystat::{C, add};
-                add(C::DynamicRefused, 1);
-                add(C::DynamicNs, started.elapsed().as_nanos() as u64);
-            }
-            return None;
-        };
+            crate::copystat::add(crate::copystat::C::DynamicRefused, 1);
+        }
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::DynamicNs, started.elapsed().as_nanos() as u64);
-        taken[first..first + n].fill(true);
-        self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
-        *next = ((first + n) % end) as u32;
-        Some(self.count + first as u32)
+        found
+    }
+
+    fn allocate_dynamic_slots(&self, n: u32) -> Option<u32> {
+        #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+        { self.native.as_ref()?.allocate(n) }
+        #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let (next, taken) = &mut *guard;
+            let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
+                && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
+            let n = n as usize;
+            let cursor = *next as usize;
+            let end = self.dynamic as usize;
+            let found = if enough { find_free_run(taken, cursor, n) } else { None };
+            let Some(first) = found else {
+                if enough { self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed); }
+                return None;
+            };
+            taken[first..first + n].fill(true);
+            self.free.fetch_sub(n as u32, std::sync::atomic::Ordering::Relaxed);
+            *next = ((first + n) % end) as u32;
+            Some(self.count + first as u32)
+        }
+    }
+
+    #[cfg(any(test, feature = "diagnostics"))]
+    fn dynamic_taken(&self, index: u32) -> Option<bool> {
+        #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+        { self.native.as_ref()?.taken(index) }
+        #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+        {
+            let at = index.checked_sub(self.count)?;
+            self.next.lock().unwrap_or_else(|e| e.into_inner()).1.get(at as usize).copied()
+        }
+    }
+
+    #[cfg(test)]
+    fn dynamic_free(&self) -> u32 {
+        #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+        { self.native.as_ref().map_or(0, |native| native.free()) }
+        #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+        {
+            self.free.load(std::sync::atomic::Ordering::Relaxed)
+        }
     }
 
     /// The title slots this heap has host slots for; fewer than the title's
@@ -3893,21 +3923,26 @@ impl HostHeap {
         if id != self.id || ranges.is_empty() {
             return;
         }
-        let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
-        let mut total_given = 0u32;
-        for &(first, n) in ranges {
-            let Some(at) = first.checked_sub(self.count) else {
-                continue;
-            };
-            let end = (at + n).min(self.dynamic) as usize;
-            if let Some(slots) = guard.1.get_mut(at as usize..end) {
-                total_given += slots.iter().filter(|taken| **taken).count() as u32;
-                slots.fill(false);
+        #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+        { if let Some(native) = &self.native { native.release_many(id, ranges); } }
+        #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+        {
+            let mut guard = self.next.lock().unwrap_or_else(|e| e.into_inner());
+            let mut total_given = 0u32;
+            for &(first, n) in ranges {
+                let Some(at) = first.checked_sub(self.count) else {
+                    continue;
+                };
+                let end = at.saturating_add(n).min(self.dynamic) as usize;
+                if let Some(slots) = guard.1.get_mut(at as usize..end) {
+                    total_given += slots.iter().filter(|taken| **taken).count() as u32;
+                    slots.fill(false);
+                }
             }
-        }
-        if total_given > 0 {
-            self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
-            self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            if total_given > 0 {
+                self.free.fetch_add(total_given, std::sync::atomic::Ordering::Relaxed);
+                self.too_long.store(u32::MAX, std::sync::atomic::Ordering::Relaxed);
+            }
         }
     }
 
@@ -7674,6 +7709,51 @@ mod tests {
         }
     }
 
+    // Unlike inherited GPU tests this test cannot silently skip a missing host.
+    #[test]
+    fn dynamic_desc_nuke_host_integration() {
+        let heap = HostHeap::new(false, 4).expect("DESC.NUKE requires a real host heap");
+        #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+        let backend = heap.native.as_ref().expect("native view allocator mandatory").backend();
+        #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+        assert!(matches!(backend, 1 | 2));
+        #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+        let backend = 0;
+        let sampler = HostHeap::new(true, 4).expect("sampler heap");
+        #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+        assert!(sampler.native.is_none());
+        assert_eq!(sampler.dynamic_free(), 0);
+        assert_eq!(sampler.dynamic(1), None);
+        assert_eq!(sampler.dynamic_taken(sampler.count), None);
+        sampler.release_many(sampler.id(), &[(sampler.count, 1)]);
+        let cap = heap.dynamic;
+        assert!(cap > 128);
+        assert_eq!(heap.dynamic_free(), cap);
+        let a = heap.dynamic(65).unwrap();
+        let b = heap.dynamic(63).unwrap();
+        let rest = heap.dynamic(cap - 128).unwrap();
+        assert_eq!((a,b,rest), (heap.count,heap.count+65,heap.count+128));
+        assert_eq!(heap.dynamic_free(), 0);
+        assert_eq!(heap.dynamic(1), None);
+        assert_eq!(heap.dynamic_taken(a), Some(true));
+        assert_eq!(heap.dynamic_taken(heap.count + cap), None);
+        heap.release_many(heap.id().wrapping_add(1), &[(a,65)]);
+        assert_eq!(heap.dynamic_free(), 0);
+        heap.release_many(heap.id(), &[(a,65),(a,65),(b,63)]);
+        assert_eq!(heap.dynamic_free(), 128);
+        assert_eq!(heap.dynamic_taken(a), Some(false));
+        assert_eq!(heap.dynamic(128), Some(a));
+        assert_eq!(heap.dynamic(1), None);
+        heap.release_many(heap.id(), &[(a,128),(rest,u32::MAX)]);
+        assert_eq!(heap.dynamic_free(), cap);
+        // Exercise FFI heap-backed conversion of a batch larger than 32 ranges.
+        let first = heap.dynamic(64).unwrap();
+        let ranges: Vec<_> = (0..64).map(|i| (first+i,1)).collect();
+        heap.release_many(heap.id(), &ranges);
+        assert_eq!(heap.dynamic_free(), cap);
+        println!("DESCNUKE HOST PASS backend={backend} capacity={cap}");
+    }
+
     #[test]
     fn dynamic_slots_are_held_until_released() {
         let Some(heap) = HostHeap::new(false, 4) else {
@@ -7696,15 +7776,15 @@ mod tests {
         };
         assert_ne!(a.id(), b.id());
         let first = a.dynamic(2).unwrap();
-        let after_alloc = a.free.load(std::sync::atomic::Ordering::Relaxed);
+        let after_alloc = a.dynamic_free();
         a.release_many(b.id(), &[(first, 2)]);
         assert_eq!(
-            a.free.load(std::sync::atomic::Ordering::Relaxed),
+            a.dynamic_free(),
             after_alloc,
             "releasing with another heap's identity must not free slots"
         );
         a.release_many(a.id(), &[(first, 2)]);
-        assert_eq!(a.free.load(std::sync::atomic::Ordering::Relaxed), after_alloc + 2);
+        assert_eq!(a.dynamic_free(), after_alloc + 2);
     }
 
     #[test]

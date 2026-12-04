@@ -25,6 +25,8 @@ tempfile.workspace = true
 [features]
 # Headless Windows/MSVC renderer-owned DXR scene test only.
 native-dxr-test = []
+# Compatibility feature: native descriptors are mandatory on Windows x64 MSVC.
+native-descriptors = []
 native-texture-scheduler = []
 hybrid-preload = ["victory-formats/hybrid-preload"]
 # Debugging switches (frame capture, the host debug layer, per-draw data).

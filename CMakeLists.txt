@@ -138,3 +138,6 @@ if(WOMBATVI_TEXTURE_SCHEDULER)
     set_source_files_properties(native/texture_scheduler_amd64.S PROPERTIES
         LANGUAGE ASM COMPILE_OPTIONS "-O2;-fno-lto")
 endif()
+
+# DESC.NUKE: mandatory Windows x64 native dynamic descriptor allocator.
+add_subdirectory(native/descriptor_integration)

@@ -55,3 +55,43 @@ RTX.8 MEDIAN 4096 triangles lifetime: CPU record 75.100, GPU build/refit 226.304
 RTX.8 MEDIAN 4096 triangles warm: CPU record 65.700, GPU build/refit 0.000, trace 34.816 us (n=5)
 - Log: C:\Users\Koltin\AppData\Local\Temp\WOMBATVI-RTX789-20261204-011656-353.log; build root: G:\fortran\WOMBATVI\target\rtx2-20261204-003951-830; backups: C:\Users\Koltin\AppData\Roaming\wombat\diagnostics\RTX789-backup-20261204-011656-353. Synthetic geometry and two rays; no gameplay FPS claim.
 - Unresolved: RTX.3 actual guest command decode, RTX.4 multi-entry cache and asynchronous retirement, RTX.5 real dynamic geometry, RTX.6 guest shader translation, RTX.7 global residency integration, RTX.8 real-world coverage, RTX.9 production activation. Next: establish authoritative guest geometry/shader semantics and fence ownership before enabling any guest RT pass.
+## DESC.1 - 20261204-040423-772
+- Source-pinned isolated C++20 descriptor allocator DLL and CPU tests in native/descriptor_allocator/. No root CMake, renderer, or production Rust changes.
+- Passed 1,000,000 randomized operations across four variants, 320,000 concurrent allocation/release pairs, and standalone inherited Rust reference replay. SIMD requests fall back to packed scalar if unsupported; see actual backend in log.
+- Preserves cursor search order, free and failed-run caching, batched releases, heap ID guard; overflow-safe clipping. Caller still owns fence and list lifetimes.
+- Synthetic C ABI + mutex benchmark, ns/operation, five measured repetitions after warmup. Byte-array baseline is C++, not original Rust renderer.
+MEDIAN workload=churn backend=0 ns_per_operation=19.5772
+MEDIAN workload=churn backend=1 ns_per_operation=13.6975
+MEDIAN workload=churn backend=2 ns_per_operation=13.686
+MEDIAN workload=churn backend=3 ns_per_operation=13.6925
+MEDIAN workload=long_scan backend=0 ns_per_operation=2556.15
+MEDIAN workload=long_scan backend=1 ns_per_operation=579.529
+MEDIAN workload=long_scan backend=2 ns_per_operation=237.683
+MEDIAN workload=long_scan backend=3 ns_per_operation=297.534
+- Log: C:\Users\Koltin\AppData\Local\Temp\WOMBATVI-DESC1-20261204-040423-772.log; build: G:\fortran\WOMBATVI\target\desc1-20261204-040423-772\build; archive: C:\Users\Koltin\AppData\Roaming\wombat\diagnostics.
+- Unresolved: production FFI and list ownership, fence retirement, guest index remapping, shader translation and descriptor writes. No gameplay or FPS claims.
+- Next: review Windows benchmark results and actual backend IDs; choose native variant and validate integration before enabling production. No automatic commit/push.
+
+## DESC.2/3/4 - 20261204-044225-933
+- Isolated native/descriptor_virtual: source-pinned DESC.1 allocator, dense guest map, generation-checked reserve/publish/discard/erase, single-queue fence retirement and immutable snapshots.
+- CPU: 400,000 randomized operations across four requested backends; full 1,245,184 guest / 606,783 physical pool fill, retirement and reuse. Actual backend IDs in log.
+- GPU: standalone NVIDIA SM6.6 typed buffer fixture, 16 physical slots / 4 pool slots; two queued snapshots, actual completion fence, 128 exact index/value readbacks, no premature reuse. Not a production renderer test.
+- Snapshot cost: 4,980,736 bytes each, CPU copy only; no GPU or FPS speedup claim.
+1: MEDIAN snapshot_copy backend=1 bytes=4980736 us=154.396
+- Build: G:\fortran\WOMBATVI\target\desc234-20261204-044225-933\build; log: C:\Users\Koltin\AppData\Local\Temp\WOMBATVI-DESC234-20261204-044225-933.log; archive: C:\Users\Koltin\AppData\Roaming\wombat\diagnostics.
+- Unresolved: multiple recording lists, actual renderer queue ownership, COM lifetime, typed nulls and all resource classes, raw twins, guest/internal classification, shader emitter/root signatures/cache keys, bounded dirty/paged snapshots, working-set admission.
+- Next: renderer-owned integration fixture, then production activation only after correctness and performance tests. No production Rust removed; no automatic commit/push.
+
+## DESC.5A - 20261204-045038-103
+- Native dynamic allocation and batched release wired into HostHeap behind Windows x64 MSVC feature native-descriptors and WOMBATVI_NATIVE_DESCRIPTORS=TILL. AVX2 preferred; no duplicate occupancy array in native heaps. DESC.1 sources unchanged. Added read-only slot query for diagnostics.
+- Files: native/descriptor_integration/, crates/victory-gpu/src/descriptor/host.rs, crates/victory-gpu/src/descriptor/host/native_allocator.rs, crates/victory-gpu/Cargo.toml.
+- Native CPU regression and occupancy query passed; feature-off and feature-on Rust host tests, runtime-off and runtime-on, mandatory real host heap marker and PE import checks passed. Existing RTX test feature supplies Agility 620; no DXR test executed. No gameplay launch or app release deployment.
+- Log: C:\Users\Koltin\AppData\Local\Temp\WOMBATVI-DESC5A-20261204-045038-103.log; build: G:\fortran\WOMBATVI\target\desc5a-20261204-045038-103; backups: C:\Users\Koltin\AppData\Roaming\wombat\diagnostics\DESC5A-backup-20261204-045038-103.
+- Unresolved: guest mapping, production fence/list integration, shader indirection, full app build, gameplay performance and removal of Rust fallback. Next: DESC.5B guest descriptor write/copy integration audit. No commit/push.
+
+## DESC.NUKE - 20261204-050029-152
+- Windows x64 MSVC view heaps now use native C++20/AVX2 dynamic allocation unconditionally (packed scalar on unsupported CPUs). No runtime Rust fallback, duplicate occupancy array, Rust cursor/free/failed-run accounting or Rust release loop compiled on that target. Portable implementation retained for other targets; pure Rust search remains in tests. Legacy native-descriptors Cargo feature retained as no-op compatibility; legacy environment selector ignored. Samplers remain allocation-free.
+- Root CMake includes mandatory wombatvi_descriptor_live target; README documents packaging. Files: CMakeLists.txt, crates/victory-gpu/Cargo.toml, crates/victory-gpu/src/descriptor/host.rs, crates/victory-gpu/src/descriptor/host/native_allocator.rs, native/descriptor_integration/README.md.
+- Native CPU regression and occupancy query passed; real Windows host tests passed with FRAN, TILL and unset without native-descriptors feature; mandatory PE import verified in host test and full default-feature victory app build. Isolated app and native DLL staged, no release deployment or launch.
+- DESC.6 gameplay validation deliberately skipped at user request. DESC.5B-D production guest remapping, native retirement integration and shader indirection remain unresolved; DESC.2-4 are headless fixtures only. Existing Rust list completion, resource ownership and descriptor writes remain authoritative. No FPS claim; physical descriptor heap limit unchanged.
+- Log: C:\Users\Koltin\AppData\Local\Temp\WOMBATVI-DESCNUKE-20261204-050029-152.log; build: G:\fortran\WOMBATVI\target\desc-nuke-20261204-050029-152; backups: C:\Users\Koltin\AppData\Roaming\wombat\diagnostics\DESCNUKE-backup-20261204-050029-152. Next: review and push unstable manually; before gameplay deployment package the mandatory native DLL with the new app. No automatic commit/push.
