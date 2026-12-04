@@ -121,6 +121,9 @@ extern "C" int32_t wombatvi_desc_create_v1(uint64_t id,uint32_t base,uint32_t ca
     try { *out=new wd_allocator(id,base,capacity,backend); return WD_OK; }
     catch(...) { return WD_ERROR; }
 }
+extern "C" int32_t wombatvi_desc_matches_v1(const wd_allocator* a,uint64_t id,uint32_t base,uint32_t capacity) {
+    return a && a->id==id && a->base==base && a->cap==capacity ? WD_OK : WD_INVALID;
+}
 extern "C" void wombatvi_desc_destroy_v1(wd_allocator* a) { delete a; }
 extern "C" int32_t wombatvi_desc_allocate_v1(wd_allocator* a,uint32_t n,uint32_t* first) {
     if(!first) return WD_INVALID;

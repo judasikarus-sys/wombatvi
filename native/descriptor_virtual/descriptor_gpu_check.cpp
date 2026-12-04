@@ -72,9 +72,10 @@ void make_view(ID3D12Device* d,ID3D12DescriptorHeap* heap,ID3D12Resource* data,u
     d->CreateShaderResourceView(data,&desc,handle);
 }
 void record(Batch& b,wdv_heap* mapping,ID3D12Device* d,ID3D12DescriptorHeap* heap,ID3D12RootSignature* root,ID3D12PipelineState* pso,
-            const std::array<uint32_t,count>& requests,const std::array<uint32_t,16>& values) {
+            const std::array<uint32_t,count>& requests,const std::array<uint32_t,16>& values,bool concurrent) {
     std::vector<uint32_t> table(config.guest_count);
-    ok(wdv_begin_v1(mapping,table.data(),config.guest_count,&b.snapshot));
+    ok(concurrent ? wdv_begin_v2(mapping,table.data(),config.guest_count,&b.snapshot)
+                  : wdv_begin_v1(mapping,table.data(),config.guest_count,&b.snapshot));
     // Deliberate invalid entries in the fixture copy only.
     table[7]=6; table[8]=16; table[9]=UINT32_MAX;
     for(size_t i=0;i<requests.size();++i) {
@@ -99,9 +100,10 @@ void record(Batch& b,wdv_heap* mapping,ID3D12Device* d,ID3D12DescriptorHeap* hea
     barrier.Transition.StateBefore=D3D12_RESOURCE_STATE_UNORDERED_ACCESS; barrier.Transition.StateAfter=D3D12_RESOURCE_STATE_COPY_SOURCE;
     b.list->ResourceBarrier(1,&barrier); b.list->CopyResource(b.readback.Get(),b.output.Get()); check(b.list->Close(),"Close");
 }
-void submit(Batch& b,wdv_heap* mapping,ID3D12CommandQueue* queue,ID3D12Fence* fence,uint64_t value) {
+void submit(Batch& b,wdv_heap* mapping,ID3D12CommandQueue* queue,ID3D12Fence* fence,uint64_t value,bool concurrent) {
     ID3D12CommandList* lists[]={b.list.Get()}; queue->ExecuteCommandLists(1,lists);
-    check(queue->Signal(fence,value),"Signal"); ok(wdv_submit_v1(mapping,b.snapshot,value));
+    check(queue->Signal(fence,value),"Signal");
+    ok(concurrent ? wdv_submit_many_v2(mapping,&b.snapshot,1,value) : wdv_submit_v1(mapping,b.snapshot,value));
 }
 void compare(Batch& b,const char* name) {
     const D3D12_RANGE read{0,sizeof(Results)}; void* p=nullptr;
@@ -112,7 +114,7 @@ void compare(Batch& b,const char* name) {
     }
     std::printf("DESC234 GPU %s exact requests=%u PASS\n",name,count);
 }
-void run(const char* shader) {
+void run(const char* shader,bool concurrent) {
     ComPtr<IDXGIFactory4> factory; check(CreateDXGIFactory1(IID_PPV_ARGS(factory.GetAddressOf())),"DXGI factory");
     ComPtr<ID3D12Device> device;
     for(UINT i=0;;++i) {
@@ -175,15 +177,29 @@ void run(const char* shader) {
     Batch a,b; Event event; require(event.handle!=nullptr,"CreateEvent");
     Gate gate{gate_fence.Get(),fence.Get(),queue.Get(),event.handle};
     check(queue->Wait(gate_fence.Get(),1),"queue gate"); gate.armed=true;
-    record(a,mapping,device.Get(),heap.Get(),root.Get(),pso.Get(),requests,values); submit(a,mapping,queue.Get(),fence.Get(),1);
+    record(a,mapping,device.Get(),heap.Get(),root.Get(),pso.Get(),requests,values,concurrent);
+    if(!concurrent) submit(a,mapping,queue.Get(),fence.Get(),1,false);
     const auto b0=put(1200000); require(b0.physical!=a0.physical,"overwrote live descriptor");
     ok(wdv_erase_v1(mapping,&a1)); const auto b1=put(0);
     wdv_ticket denied{}; require(wdv_reserve_v1(mapping,1,&denied)==WDV_FULL,"premature reuse");
-    record(b,mapping,device.Get(),heap.Get(),root.Get(),pso.Get(),requests,values); submit(b,mapping,queue.Get(),fence.Get(),2);
+    record(b,mapping,device.Get(),heap.Get(),root.Get(),pso.Get(),requests,values,concurrent);
+    if(concurrent) {
+        // Both snapshots are open. Submit the newer one first, and keep
+        // the old descriptors pinned even after the newer list completes.
+        submit(b,mapping,queue.Get(),fence.Get(),1,true);
+        check(gate_fence->Signal(1),"release gate for new snapshot");
+        check(fence->SetEventOnCompletion(1,event.handle),"wait for new snapshot");
+        require(WaitForSingleObject(event.handle,30000)==WAIT_OBJECT_0,"new snapshot timeout");
+        require(fence->GetCompletedValue()==1,"new snapshot fence");
+        ok(wdv_collect_v1(mapping,1));
+        require(wdv_reserve_v1(mapping,1,&denied)==WDV_FULL,"old open snapshot lost pins");
+        submit(a,mapping,queue.Get(),fence.Get(),2,true);
+    } else submit(b,mapping,queue.Get(),fence.Get(),2,false);
     require(a.expected[0]==a0.physical && a.expected[2]==a1.physical && b.expected[0]==b0.physical && b.expected[2]==config.null_slot && b.expected[4]==b1.physical,"fixture expectation");
-    require(fence->GetCompletedValue()==0,"queue gate did not hold"); ok(wdv_collect_v1(mapping,0));
+    if(!concurrent) { require(fence->GetCompletedValue()==0,"queue gate did not hold"); ok(wdv_collect_v1(mapping,0)); }
     wdv_stats s{}; ok(wdv_stats_v1(mapping,&s)); require(s.retired==2 && s.free_slots==0,"premature retirement");
-    check(gate_fence->Signal(1),"release gate"); check(fence->SetEventOnCompletion(2,event.handle),"SetEventOnCompletion");
+    if(!concurrent) check(gate_fence->Signal(1),"release gate");
+    check(fence->SetEventOnCompletion(2,event.handle),"SetEventOnCompletion");
     require(WaitForSingleObject(event.handle,30000)==WAIT_OBJECT_0,"GPU timeout");
     const auto completed=fence->GetCompletedValue(); require(completed==2,"unexpected fence/device removal"); gate.done=true;
     check(device->GetDeviceRemovedReason(),"device status"); compare(a,"old snapshot"); compare(b,"new snapshot");
@@ -191,10 +207,10 @@ void run(const char* shader) {
     const auto recycled=put(1); require(recycled.physical==a0.physical && recycled.generation!=a0.generation,"recycle generation");
     require(wdv_erase_v1(mapping,&a0)==WDV_STALE,"stale release accepted");
     ok(wdv_erase_v1(mapping,&b0)); ok(wdv_erase_v1(mapping,&b1)); ok(wdv_erase_v1(mapping,&recycled)); ok(wdv_destroy_v1(mapping));
-    std::puts("DESC234 GPU PASS snapshots=2 requests=128 actual_fence=2");
+    std::puts(concurrent ? "DESC5BCD GPU CONCURRENT PASS snapshots=2 requests=128 actual_fence=2" : "DESC234 GPU PASS snapshots=2 requests=128 actual_fence=2");
 }
 }
 int main(int argc,char** argv) {
-    try { require(argc==2,"expected DXIL path"); run(argv[1]); return 0; }
+    try { require(argc==2 || (argc==3 && std::strcmp(argv[2],"--concurrent")==0),"expected DXIL path [--concurrent]"); run(argv[1],argc==3); return 0; }
     catch(const std::exception& e) { std::fprintf(stderr,"DESC234 GPU FAIL: %s\n",e.what()); return 1; }
 }

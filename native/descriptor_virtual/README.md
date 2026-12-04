@@ -58,3 +58,26 @@ resource lifetimes, and use the existing renderer's queue/list ownership.
 The actual simultaneously live working set must fit, including retirement slack.
 No claim of a gameplay fix or FPS gain. Next: validate Windows CPU/GPU fixture,
 then implement renderer-owned integration and multi-list snapshot lifetime tests.
+
+## DESC.5BCD-A: concurrent recording ownership
+
+The same native implementation now also builds into `wombatvi_descriptor_live`.
+The v1 single-recording contract is preserved. v2 permits up to 32 open
+recordings, each pinning its own published physical slots. Reserve/publish/erase
+can run while v2 snapshots are open. Batch submit registers all tokens for one
+successful queue signal; cancellation is allowed only before execution. Retired
+slots are released only after the last open pin is gone and all recorded fences
+for that slot complete. No fence is inferred from a frame number. The caller
+still owns COM references, actual D3D12 descriptor writes and GPU map storage.
+
+CPU tests exercise out-of-order recording/submit, shared pins, stale and duplicate
+tokens, unpublished reservations, backpressure, 400,000 differential operations
+and 80,000 threaded sequences. The Windows typed-SRV fixture adds a newer-first
+submission with actual completion while the older list remains open.
+
+Dense snapshots remain expensive: up to 4.75 MiB map plus 2.31 MiB pin list per
+open recording at the representative heap size. The 32-token limit is a safety
+bound, not a recommended working set. This is not a per-draw design. Production
+still needs immutable map binding at the right recording granularity, a coherent
+COM ownership contract, all descriptor types, and guest-only shader remapping.
+No production remapping is enabled by this change.

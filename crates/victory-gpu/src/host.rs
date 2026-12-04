@@ -2900,6 +2900,7 @@ fn give_list_uploads(uploads: Vec<ListUpload>) {
 /// the upload buffers its GPU commands read, kept until the list is reset.
 #[derive(Default)]
 struct Deferred {
+    guest_maps: Vec<std::sync::Arc<crate::descriptor::host::GuestMap>>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
     uploads: Vec<ID3D12Resource>,
@@ -3049,6 +3050,14 @@ pub(crate) fn late() -> bool {
 fn late_stage() -> u8 {
     static STAGE: OnceLock<u8> = OnceLock::new();
     *STAGE.get_or_init(|| {
+        // C uses one stable upload address per heap, updated only after the
+        // preceding synchronous submission completed. Check raw opt-in here:
+        // view-limit probing may not have happened yet.
+        if cfg!(all(windows, target_env = "msvc", target_arch = "x86_64"))
+            && std::env::var_os("VICTORY_GUEST_MAP").is_some_and(|v| v == "1") {
+            tracing::info!("DESC5BCD-C guest map requires synchronous submissions; late wait disabled");
+            return 0;
+        }
         if std::env::var_os("VICTORY_GPU_TIMING").is_some() {
             return 0;
         }
@@ -6845,6 +6854,17 @@ impl Host {
         // and the ranges shaders write are per host copy, not per submission.
         let mut stage = crate::timeline::span("submit: the submission lock");
         let mut submitted = self.submitted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut guest_maps = Vec::new();
+        let mut seen = std::collections::HashSet::new();
+        for run in runs {
+            for map in &run.deferred().guest_maps {
+                if seen.insert(std::sync::Arc::as_ptr(map)) { guest_maps.push(map.clone()); }
+            }
+        }
+        if !guest_maps.is_empty() && (late || publish) {
+            tracing::error!("DESC5BCD-C unsupported asynchronous map submission");
+            std::process::abort();
+        }
         // What goes to the queue from here goes behind what was published
         // (with `VICTORY_SUBMIT_SPLIT` unset nothing ever is, and this
         // returns at once).
@@ -7174,6 +7194,9 @@ impl Host {
         // The slots that waited for a texture's host copy, before the
         // lists that may read them run.
         crate::descriptor::make_waiting();
+        // Freeze only after submit-time descriptor synchronization. All
+        // recorded lists for a heap share one stable GPU address and token.
+        let guest_tokens: Vec<_> = guest_maps.iter().map(|map| map.freeze()).collect();
         split.part(15);
         let prepared = std::time::Instant::now();
         stage.next("submit: sending");
@@ -7294,11 +7317,24 @@ impl Host {
                         working(false);
                         #[cfg(feature = "diagnostics")]
                         let _card = crate::timeline::card_wait(Some(*submitted));
-                        WaitForSingleObject(self.event, INFINITE);
+                        let wait = WaitForSingleObject(self.event, INFINITE);
+                        if !guest_maps.is_empty() {
+                            let completed = self.fence.GetCompletedValue();
+                            if wait.0 != 0 || completed == u64::MAX || completed < *submitted {
+                                tracing::error!(completed, fence = *submitted, "DESC5BCD-C GPU wait failed; no reuse");
+                                std::process::abort();
+                            }
+                        }
                         stood(started);
                         working(true);
                     }
-                    Err(e) => tracing::warn!(error = %e, "host submission not waited for"),
+                    Err(e) => {
+                        if !guest_maps.is_empty() {
+                            tracing::error!(error = %e, "DESC5BCD-C signal/event failed; no reuse");
+                            std::process::abort();
+                        }
+                        tracing::warn!(error = %e, "host submission not waited for");
+                    },
                 }
             }
             // With timing on each group is one of `runs` (and the compare
@@ -7327,6 +7363,9 @@ impl Host {
             }
             let _ = (i, started);
         }
+        // Every group has executed, signalled and completed. Register the
+        // last real signal for this snapshot (including diagnostic groups).
+        for (map, token) in guest_maps.iter().zip(guest_tokens) { map.complete(token, *submitted); }
         let _ = &firsts;
         FINISHED.store(this_submission, Ordering::Release);
         bury(this_submission);
@@ -8954,6 +8993,14 @@ impl HostList {
         self.deferred().indirect_readable = scratch.as_raw() as usize;
     }
 
+    /// Keeps each map alive until the list is reset; deduplicates heap bindings.
+    pub(crate) fn keep_guest_map(&self, map: &std::sync::Arc<crate::descriptor::host::GuestMap>) {
+        let mut deferred = self.deferred();
+        if !deferred.guest_maps.iter().any(|m| std::sync::Arc::ptr_eq(m, map)) {
+            deferred.guest_maps.push(map.clone());
+        }
+    }
+
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
         if let Ok(object) = object.cast::<windows::core::IUnknown>() {
@@ -9498,7 +9545,7 @@ fn split_line(frames: f64) {
     {
         static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
         if LINES.fetch_add(1, Ordering::Relaxed) % 3 == 2 {
-            for line in crate::descriptor::slots_in_use(737_855) {
+            for line in crate::descriptor::slots_in_use() {
                 tracing::info!("{line}");
             }
         }

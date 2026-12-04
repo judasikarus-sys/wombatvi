@@ -189,31 +189,37 @@ const SHADER_VISIBLE: u32 = 1;
 /// descriptors, and by [`sync_heaps`]), alone only where heaps come and go.
 static SHADER_HEAPS: std::sync::RwLock<Vec<(u64, u64, usize)>> = std::sync::RwLock::new(Vec::new());
 
-/// Diagnostics: where in the title's big view heaps slots hold a view of ours: per heap its
-/// slots, how many hold one, how many of those by each 65,536 slots, and how many lie at or
-/// past `shown`, the number of the title's slots a host heap of 1,000,000 shows (NVIDIA:
-/// 737,855 with the dynamic slots taken off). A view up there is one no shader of ours can
-/// reach: it reads other slots' tables or the null slot. (A small in-world screen's target
-/// was drawn and shown at a low slot, yet nothing sampled it: capture opt13, 2026-11-29.)
+/// Diagnostics: census of tagged records in large title view heaps. Use
+/// each initialized host heap's actual mirror count, not a fixed partition.
+/// Records beyond it are not directly mirrored; this is not a shader-use trace.
 #[cfg(all(windows, feature = "diagnostics"))]
-pub(crate) fn slots_in_use(shown: u32) -> Vec<String> {
+pub(crate) fn slots_in_use() -> Vec<String> {
     const BUCKET: usize = 1 << 16;
-    let heaps: Vec<(u64, u64)> = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner()).iter().map(|&(start, end, _)| (start, end)).collect();
+    let heaps: Vec<(u64, u64, u32, u32, usize)> = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner())
+        .iter().filter_map(|&(start, end, at)| {
+            // SAFETY: the registry read lock keeps the registered Heap alive.
+            let heap = unsafe { &*(at as *const Heap) };
+            if heap.samplers() { return None; }
+            let host = heap.host.get()?.as_ref()?;
+            Some((start, end, host.count(), host.guest_count(), host.high_live_count()))
+        }).collect();
     let step = increment(0).unwrap_or(32) as usize;
     let mut lines = Vec::new();
-    for (start, end) in heaps {
+    for (start, end, shown, tracked, mapped) in heaps {
         let slots = (end - start) as usize / step;
         if slots < 500_000 {
             continue;
         }
         let mut buckets = vec![0u32; slots.div_ceil(BUCKET)];
         let (mut held, mut past, mut highest) = (0u32, 0u32, 0usize);
+        let mut unread = 0usize;
         let mut piece = vec![0u8; BUCKET * step];
         for (b, bucket) in buckets.iter_mut().enumerate() {
             let first = b * BUCKET;
             let n = BUCKET.min(slots - first);
             let bytes = &mut piece[..n * step];
             if !crate::host::read_into((start as usize + first * step) as *const u8, bytes) {
+                unread += n;
                 continue;
             }
             for i in 0..n {
@@ -228,7 +234,7 @@ pub(crate) fn slots_in_use(shown: u32) -> Vec<String> {
             }
         }
         lines.push(format!(
-            "the title's view heap at {start:#x}: {slots} slots, {held} hold a view (the highest {highest}), {past} of them at or past slot {shown}; by 65,536 slots: {buckets:?}"
+            "the title's view heap at {start:#x}: {slots} slots, {held} tagged records (highest {highest}), {past} at or past actual mirror limit {shown}, {unread} unread slots; logical tracking extent {tracked}, published high versions {mapped}; by 65,536 slots: {buckets:?}"
         ));
     }
     lines
@@ -580,9 +586,9 @@ pub(crate) fn sync_heaps() {
             continue;
         };
         let step = u64::from(step);
-        // Capped host heaps have no counterparts for the title slots reserved
-        // for per-draw tables; raw writes there must not be mirrored.
-        let mirrored_count = heap.desc.count.min(host.count());
+        // Track high guest records only when the overlay is active. The
+        // physical identity prefix still bounds direct descriptor tables.
+        let mirrored_count = heap.desc.count.min(host.guest_count());
         // The records of some frames ago that no draw read through a table
         // since: a shader may pick them by index.
         let before = host.copied_before(frame);
@@ -694,7 +700,7 @@ pub(crate) fn sync_heaps() {
                         // slot from this anyway, they wait for a draw
                         // or a pass: noted some frames on, unless a
                         // draw's table turns out to hold them.
-                        if matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
+                        if index < host.count() && matches!(word(2) >> KIND_SHIFT, CONSTANT | PLACED) && host.copied_waits() {
                             out.wait.push(index);
                             continue;
                         }

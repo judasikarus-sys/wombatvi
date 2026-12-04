@@ -16,6 +16,7 @@ const _: () = assert!(std::mem::size_of::<Stats>() == 48);
 
 #[link(name = "wombatvi_descriptor_live", kind = "raw-dylib")]
 unsafe extern "C" {
+    fn wdv_identity_map_v1(out: *mut u32, count: u32, mirrored: u32, null_slot: u32) -> i32;
     fn wombatvi_desc_create_v1(id: u64, base: u32, capacity: u32, backend: u32, out: *mut *mut c_void) -> i32;
     fn wombatvi_desc_destroy_v1(a: *mut c_void);
     fn wombatvi_desc_allocate_v1(a: *mut c_void, n: u32, first: *mut u32) -> i32;
@@ -37,6 +38,7 @@ impl Drop for NativeAllocator {
     }
 }
 impl NativeAllocator {
+    pub(super) fn handle(&self) -> *mut c_void { self.0.as_ptr() }
     pub(super) fn new(id: u64, base: u32, capacity: u32) -> Option<Self> {
         let mut p = std::ptr::null_mut();
         // SAFETY: writable out pointer, native validates parameters.
@@ -86,4 +88,10 @@ impl NativeAllocator {
         // SAFETY: live handle, writable result, bounds checked by native code.
         (unsafe { wombatvi_desc_taken_v1(self.0.as_ptr(), first, &mut value) } == 0).then_some(value != 0)
     }
+}
+
+/// SAFETY: out must point to count writable aligned u32s, with no concurrent access.
+pub(super) unsafe fn identity_map(out: *mut u32, count: u32, mirrored: u32, null_slot: u32) -> bool {
+    // SAFETY: caller provides the complete mapped upload allocation.
+    unsafe { wdv_identity_map_v1(out, count, mirrored, null_slot) == 0 }
 }

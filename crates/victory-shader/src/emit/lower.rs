@@ -8434,10 +8434,10 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
-            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+        let root = match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
-        }
+        };
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Flat {
             addr: Some(Operand::Vector { reg, .. }),
@@ -8464,7 +8464,8 @@ impl<'a> Lower<'a> {
             .i32((offset as i32 as u32).wrapping_add(4 * u32::from(first)));
         at = self.s.m.bin(c, Bin::Add, at, k);
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, at, shift))
+        let index = self.s.m.bin(c, Bin::LShr, at, shift);
+        Ok(self.resolve_heap_index(c, index, root, sampler))
     }
 
     /// The heap index of the descriptor at dword `first` of what the scalar
@@ -8474,10 +8475,10 @@ impl<'a> Lower<'a> {
             .scalar
             .get(&load)
             .ok_or("an untracked descriptor load")?;
-        match self.x.native.layout.get(a.param).map(|p| p.root) {
-            Some(RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap) => {}
+        let root = match self.x.native.layout.get(a.param).map(|p| p.root) {
+            Some(root @ (RootType::Table | RootType::ResourceHeap | RootType::SamplerHeap)) => root,
             _ => return Err("a descriptor outside the heaps"),
-        }
+        };
         let li: &Inst = &self.x.p.blocks[load.0].insts[load.1];
         let Fields::Smem {
             base,
@@ -8504,7 +8505,18 @@ impl<'a> Lower<'a> {
             addr = self.s.m.bin(c, Bin::Add, addr, so);
         }
         let shift = self.s.m.i32(if sampler { 4 } else { 5 });
-        Ok(self.s.m.bin(c, Bin::LShr, addr, shift))
+        let index = self.s.m.bin(c, Bin::LShr, addr, shift);
+        Ok(self.resolve_heap_index(c, index, root, sampler))
+    }
+
+    /// Resolve at the source leaf, before a phi/select mixes index domains.
+    /// Table bases already name host physical slots, including dynamic tables.
+    fn resolve_heap_index(&mut self, block: usize, index: V, root: RootType, sampler: bool) -> V {
+        if !sampler && root == RootType::ResourceHeap && super::shader::guest_map_enabled() {
+            self.s.guest_map_index(block, index)
+        } else {
+            index
+        }
     }
 
     fn valu(&mut self, inst: &Inst, b: usize, i: usize) -> Result<(), Why> {
@@ -14087,6 +14099,26 @@ mod tests {
                 range(ResourceType::Sampler, 1, 1),
             ],
         )
+    }
+
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    #[test]
+    fn desc5bcd_b_guest_vs_physical_lowering() {
+        // Run in an isolated process with VICTORY_GUEST_MAP=1.
+        if std::env::var("VICTORY_GUEST_MAP").as_deref() != Ok("1") { return; }
+        super::super::set_view_heap_limit(999999);
+        let (layout, used) = texture_tables();
+        let words = crate::resource::tests::WATERFALL_PICKED_WAVE32;
+        let physical = lower_wave(words, layout.clone(), used.clone(), false).unwrap();
+        assert!(!physical.root_srvs.contains(&super::super::SLOT_GUEST_MAP));
+        let mut guest_layout = layout;
+        guest_layout[0].root = RootType::ResourceHeap;
+        let guest_used = used.into_iter().filter(|u| u.user_data != 0).collect();
+        let mut guest = lower_wave(words, guest_layout, guest_used, false).unwrap();
+        assert!(guest.root_srvs.contains(&super::super::SLOT_GUEST_MAP));
+        let mut validator = super::super::validator::Validator::load(super::super::validator::Validator::default_path().as_deref()).expect("DXIL validator required");
+        validator.validate(&mut guest.dxil).expect("guest lookup DXIL");
+        println!("DESC5BCD-B GUEST VS PHYSICAL LOWERING PASS");
     }
 
     #[test]

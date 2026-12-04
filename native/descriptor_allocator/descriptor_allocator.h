@@ -26,6 +26,8 @@ enum { WD_OK=0, WD_NO_SPACE=1, WD_WRONG_HEAP=2, WD_INVALID=-1, WD_ERROR=-2 };
 /* SIMD backends fall back to WD_PACKED when AVX2 is unavailable. */
 WD_API int32_t wombatvi_desc_create_v1(uint64_t id, uint32_t base, uint32_t capacity,
                                      uint32_t backend, wd_allocator **out);
+/* Immutable identity/range check for a borrowed allocator. */
+WD_API int32_t wombatvi_desc_matches_v1(const wd_allocator* a,uint64_t id,uint32_t base,uint32_t capacity);
 WD_API void wombatvi_desc_destroy_v1(wd_allocator *a);
 WD_API int32_t wombatvi_desc_allocate_v1(wd_allocator *a, uint32_t n, uint32_t *first);
 /* Matches inherited clipping and idempotent release semantics. Overflow is

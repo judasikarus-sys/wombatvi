@@ -29,6 +29,17 @@ pub const SLOT_STRIDES: u8 = 255;
 /// Kept distinct from [`SLOT_STRIDES`] so the host binds the table without
 /// running the full bindless heap buffer sweep.
 pub const SLOT_TABLE_STRIDES: u8 = 252;
+/// Immutable guest-to-physical bootstrap map. The final entry is always null.
+/// Only ResourceHeap indices use this map, not host descriptor tables.
+pub const SLOT_GUEST_MAP: u8 = 251;
+pub const GUEST_MAP_COUNT: u32 = 1 << 21;
+/// Experimental identity/null indirection, opt-in until GPU validation.
+pub fn guest_map_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    cfg!(all(windows, target_env = "msvc", target_arch = "x86_64"))
+        && *ON.get_or_init(|| std::env::var_os("VICTORY_GUEST_MAP").is_some_and(|v| v == "1"))
+        && view_heap_limit() != 0
+}
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.
 pub const VIEW_STRIDE_BITS: u32 = (1 << 30) - 1;
 /// In a [`SLOT_STRIDES`] dword: a typed buffer view of an integer format
@@ -463,6 +474,25 @@ impl Shader {
             216,
             &[h, p],
         )
+    }
+
+    /// Read the immutable guest map. Clamp the *load address*, not the
+    /// resulting physical index. The sentinel covers every oversized index.
+    pub fn guest_map_index(&mut self, block: usize, index: V) -> V {
+        use super::bitcode::{Bin, Cast, Tag};
+        let last = self.m.i32(GUEST_MAP_COUNT - 1);
+        let index = self.op(block, "binary.i32", Attr::ReadNone, self.t.i32, 40, &[index, last]);
+        self.m.tag(index, Tag::Clamp);
+        let two = self.m.i32(2);
+        let byte = self.m.bin(block, Bin::Shl, index, two);
+        let h = self.root_srv_handle(SLOT_GUEST_MAP);
+        let iu = self.m.undef(self.t.i32);
+        let mask = self.m.i8(1);
+        let align = self.m.i32(4);
+        let r = self.op(block, "rawBufferLoad.f32", Attr::ReadOnly, self.t.res_ret, 139,
+            &[h, byte, iu, mask, align]);
+        let f = self.m.extract(block, r, 0);
+        self.m.cast(block, Cast::Bitcast, f, self.t.i32)
     }
 
     /// A descriptor heap handle, annotated with `props`; `nonuniform` when

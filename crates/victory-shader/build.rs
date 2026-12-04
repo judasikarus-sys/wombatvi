@@ -32,6 +32,14 @@ fn fnv(state: &mut [u64; 2], bytes: &[u8]) {
 }
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=WOMBATVI_DESC_SHADER_TEST_AGILITY");
+    println!("cargo:rustc-check-cfg=cfg(wombatvi_desc_shader_test_agility)");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var("WOMBATVI_DESC_SHADER_TEST_AGILITY").as_deref() == Ok("620") {
+        println!("cargo:rustc-cfg=wombatvi_desc_shader_test_agility");
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
+    }
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     println!("cargo:rerun-if-changed=src");
     println!("cargo:rerun-if-changed=Cargo.toml");

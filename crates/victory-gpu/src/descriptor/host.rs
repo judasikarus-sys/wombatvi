@@ -16,6 +16,9 @@ use crate::host::host;
 
 #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
 mod native_allocator;
+mod guest_map;
+pub(crate) use guest_map::GuestMap;
+use guest_map::VersionHold;
 
 /// Bound dynamic raw views to their host buffer. Set VICTORY_RAW_VIEW_CLAMP=0
 /// to use the requested range without querying the host width. From
@@ -138,6 +141,8 @@ pub(crate) struct HostHeap {
     step: u32,
     /// Slots mirroring the title's; view heaps have `dynamic` more.
     count: u32,
+    /// Logical guest tracking extent. Never use this as a physical heap offset.
+    guest_count: u32,
     /// Dynamic slots past `count`: [`DYNAMIC`] in view heaps, none in
     /// sampler heaps. (Upstream falls back to 2^16 on a capped host heap;
     /// ours keeps 2^18 there: 2^16 and 2^17 both ran out in this title.)
@@ -178,7 +183,7 @@ pub(crate) struct HostHeap {
     kept: Box<[Mutex<Option<ID3D12Resource>>]>,
     /// Dynamic slot occupancy: native-only on Windows x64 MSVC.
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
-    native: Option<native_allocator::NativeAllocator>,
+    native: Option<std::sync::Arc<native_allocator::NativeAllocator>>,
     // Portable implementation for targets without the native DLL.
     #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
     next: Mutex<(u32, Vec<bool>)>,
@@ -191,6 +196,8 @@ pub(crate) struct HostHeap {
     /// (`victory_shader::emit::SLOT_STRIDES`): an upload buffer of
     /// `SLOT_STRIDES_COUNT` dwords, its GPU address and its mapping.
     strides: Option<(ID3D12Resource, u64, usize)>,
+    // Submission-time snapshot, retained by each list that binds it.
+    guest_map: Option<std::sync::Arc<GuestMap>>,
     /// Title slots holding buffer views. Such a view gets its host slot
     /// (and its memory a host copy) only when something reads it: a draw
     /// through a table, or [`HostHeap::buffer_slots`] for shaders that pick
@@ -2049,7 +2056,7 @@ fn view_home(
 #[cfg(feature = "diagnostics")]
 pub(crate) fn describe_slots(words: &[u32]) -> Vec<(usize, u32, String)> {
     super::with_view_heap(|host| {
-        crate::host::indirects::slots(words, host.count, 6)
+        crate::host::indirects::slots(words, host.guest_count, 6)
             .into_iter()
             .take(24)
             .map(|(word, slot)| (word, slot, host.describe_slot(slot).unwrap_or_default()))
@@ -2356,6 +2363,7 @@ impl HostHeap {
         };
         let raw = if sampler { 0 } else { victory_shader::emit::raw_views() };
         let extra = if sampler { 0 } else { dynamic_slots(count, null) };
+        let guest_count = count;
         let (heap, count, size) = if null == 0 {
             match make(count + extra) {
                 Ok(heap) => (heap, count, count + extra),
@@ -2369,9 +2377,12 @@ impl HostHeap {
             let fitted = if count + extra <= null {
                 count
             } else {
-                // shortcut: descriptors past the host's limit are left out; a title that reaches
-                // them needs remapping. They read the null slot instead.
-                tracing::warn!(count, "host view heap capped at {size}; views past it read a null slot");
+                // The physical identity prefix is capped even with the
+                // overlay; high guests must never be used as physical offsets.
+                tracing::warn!(guest_count = count, mirror_count = null - extra,
+                    dynamic_count = extra, null_slot = null,
+                    overlay = victory_shader::emit::guest_map_enabled(),
+                    "host view heap capped at {size}; high guest slots not directly mirrored");
                 null - extra
             };
             match make(size) {
@@ -2384,7 +2395,17 @@ impl HostHeap {
         };
         let id = NEXT_ID.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
-        let native = if sampler { None } else { Some(native_allocator::NativeAllocator::new(id, count, extra)?) };
+        let native = if sampler { None } else { Some(std::sync::Arc::new(native_allocator::NativeAllocator::new(id, count, extra)?)) };
+        let guest_map = if !sampler && victory_shader::emit::guest_map_enabled() {
+            #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+            {
+                let map = GuestMap::new(host, id, guest_count, count, extra, size, null, native.as_ref()?.clone())?;
+                tracing::info!(id, count, null, guest_count, "DESC5BCD-D shared guest map active (high writes versioned)");
+                Some(std::sync::Arc::new(map))
+            }
+            #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
+            { return None; }
+        } else { None };
         // SAFETY: a live heap.
         let (cpu, step) = unsafe {
             (
@@ -2414,7 +2435,11 @@ impl HostHeap {
                 Some((buffer, gpu, data as usize))
             })
             .flatten();
-        let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { count as usize }));
+        // Only the opt-in overlay extends guest tracking. Physical arrays
+        // (kept/twins/strides) retain their original size and index domain.
+        let guest_count = if guest_map.is_some() { guest_count } else { count };
+        if guest_map.is_some() && strides.is_none() { return None; }
+        let marks = std::sync::Arc::new(QueueMarks::new(if sampler { 0 } else { guest_count as usize }));
         let h = HostHeap {
             id,
             buffer_sweep: Mutex::default(),
@@ -2423,6 +2448,7 @@ impl HostHeap {
             cpu,
             step,
             count,
+            guest_count,
             dynamic: extra,
             sampler,
             raw,
@@ -2431,8 +2457,8 @@ impl HostHeap {
             written: (0..if sampler || !crate::book::on() { 0 } else { size })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
-            made: Made::new(count as usize),
-            quick: (0..count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
+            made: Made::new(guest_count as usize),
+            quick: (0..guest_count).map(|_| std::sync::atomic::AtomicU64::new(0)).collect(),
             copied: Mutex::new(Vec::new()),
             waiting: Mutex::default(),
             away: Mutex::default(),
@@ -2446,12 +2472,13 @@ impl HostHeap {
             #[cfg(not(all(windows, target_env = "msvc", target_arch = "x86_64")))]
             too_long: std::sync::atomic::AtomicU32::new(u32::MAX),
             strides,
-            buffers: Slots::new(count as usize),
-            changed: Slots::new(count as usize),
+            guest_map,
+            buffers: Slots::new(guest_count as usize),
+            changed: Slots::new(guest_count as usize),
             textures: Mutex::new(TextureQueue::with_marks(marks.clone())),
             marks,
             due_hints: [const { std::sync::atomic::AtomicUsize::new(0) }; 3],
-            tabled: (0..if sampler { 0 } else { count })
+            tabled: (0..if sampler { 0 } else { guest_count })
                 .map(|_| std::sync::atomic::AtomicU32::new(0))
                 .collect(),
             placed: {
@@ -2464,7 +2491,7 @@ impl HostHeap {
                 }
                 spans
             },
-            spanned: Slots::new((count + extra) as usize),
+            spanned: Slots::new((count + extra).max(guest_count) as usize),
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
@@ -2473,6 +2500,7 @@ impl HostHeap {
         let started = std::time::Instant::now();
         if let Err(e) = h.fill_null(kind, size) {
             tracing::warn!(error = %e, "host descriptor heap not made null");
+            if h.guest_map.is_some() { return None; }
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap made null");
         Some(h)
@@ -2685,6 +2713,86 @@ impl HostHeap {
     /// when the host caps its size.
     pub(crate) fn count(&self) -> u32 {
         self.count
+    }
+
+    /// Extent of logical guest records (including high overlay entries).
+    /// `count()` remains the contiguous identity prefix for physical tables.
+    pub(crate) fn guest_count(&self) -> u32 { self.guest_count }
+
+    #[cfg(feature = "diagnostics")]
+    pub(crate) fn high_live_count(&self) -> usize {
+        self.guest_map.as_ref().map_or(0, |map| map.live_count())
+    }
+
+    fn high_map(&self, guest: u32) -> Option<&GuestMap> {
+        if guest < self.count || guest >= self.guest_count { return None; }
+        self.guest_map.as_deref()
+    }
+
+    fn guest_kept(&self, guest: u32) -> Option<ID3D12Resource> {
+        if guest >= self.guest_count { return None; }
+        match self.high_map(guest) {
+            Some(map) => map.kept(guest),
+            None => self.kept_in(guest),
+        }
+    }
+
+    /// Write a complete high version into a native reservation. All callers
+    /// hold Made's logical guest lock. Physical table methods never call this.
+    /// Initialize the twin even when the new view has none: the reservation
+    /// may previously have belonged to an unrelated dynamic table or guest.
+    fn write_high(&self, guest: u32, pending: Option<u64>, stride: u32,
+        view: &View, write: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE, Option<D3D12_CPU_DESCRIPTOR_HANDLE>) -> Option<VersionHold>) -> bool {
+        let map = self.high_map(guest).expect("high guest only");
+        map.replace(guest, pending, |physical| {
+            let at = self.at(physical);
+            let twin = self.twin(physical);
+            if let Some(twin) = twin { null_version_twin(view, twin); }
+            let kept = write(at, twin)?;
+            self.put(physical);
+            if twin.is_some() {
+                self.put_twin(physical);
+                // Conservative: next ordinary physical owner must clear it.
+                self.twins[physical as usize].store(true, Ordering::Relaxed);
+            }
+            self.write_stride(physical, stride);
+            // The ordinary allocator's previous owner has released this slot.
+            // Its leftover COM hold is not the high version's ownership.
+            if let Some(old) = self.replace_kept(physical, None) {
+                crate::host::retire_resource(old);
+            }
+            Some(kept)
+        })
+    }
+
+    /// Real high descriptor, or no publication on failure. The caller can
+    /// choose a typed null version when it cannot make the real view yet.
+    fn make_high(&self, guest: u32, view: &View) -> bool {
+        if matches!(view, View::Constant(_, 0)) { return false; }
+        self.write_high(guest, None, view_stride_word(view), view, |at, twin| {
+            let mut hold = VersionHold::default();
+            let resource = make_twinned_owned(view, at, twin, Some(&mut hold))?;
+            hold.resource = resource;
+            Some(hold)
+        })
+    }
+
+    fn null_high(&self, guest: u32, view: &View, key: u64) {
+        let map = self.high_map(guest).expect("high guest only");
+        if key != 0 && map.pending(guest, key) { return; }
+        // Preserve the stride/kind for a known buffer even when its resource
+        // is absent. The null descriptor uses the matching view class.
+        self.write_high(guest, (key != 0).then_some(key), view_stride_word(view), view,
+            |at, _| { null_version(view, at); Some(VersionHold::default()) });
+    }
+
+    fn neutral_high(&self, guest: u32, view: &View, _key: u64) {
+        self.write_high(guest, None, 0, view,
+            |at, _| Some(VersionHold { resource: neutral_for(view, at), ..Default::default() }));
+    }
+
+    pub(crate) fn guest_map(&self) -> Option<&std::sync::Arc<GuestMap>> {
+        self.guest_map.as_ref()
     }
 
     /// The GPU address of the table of element strides by title slot (view
@@ -3017,7 +3125,7 @@ impl HostHeap {
     /// it views), so bringing that texture up to date takes no memory of
     /// the card.
     pub(crate) fn texture_slot_made_from(&self, index: u32, handle: u64) -> bool {
-        if index >= self.count {
+        if index >= self.guest_count {
             return false;
         }
         // SAFETY: the handle is a descriptor slot in title memory.
@@ -3035,7 +3143,7 @@ impl HostHeap {
             return false;
         }
         let _made = self.made.lock(index);
-        self.made.get(index) == Some(key) && self.kept_in(index).is_some()
+        self.made.get(index) == Some(key) && self.guest_kept(index).is_some()
     }
 
     /// Levels on demand (`crate::tiles`): makes again the host slots of the
@@ -3138,6 +3246,10 @@ impl HostHeap {
             let Some(view) = view_at(key as u32, (key >> 32) as u32) else {
                 continue;
             };
+            if self.high_map(slot).is_some() {
+                if self.make_high(slot, &view) { remade += 1; }
+                continue;
+            }
             if let Some(kept) = make(&view, self.at(slot)) {
                 self.put(slot);
                 self.keep(slot, kept);
@@ -3248,11 +3360,16 @@ impl HostHeap {
                 note_before(index, shown, "neutral");
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
-                let kept = neutral_for(&view, self.at(index));
-                self.put(index);
-                self.clear_twin(index);
-                LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
-                self.keep(index, kept);
+                if self.high_map(index).is_some() {
+                    self.neutral_high(index, &view, key);
+                    LATE[3].fetch_add(u64::from(self.guest_kept(index).is_some()), Relaxed);
+                } else {
+                    let kept = neutral_for(&view, self.at(index));
+                    self.put(index);
+                    self.clear_twin(index);
+                    LATE[3].fetch_add(u64::from(kept.is_some()), Relaxed);
+                    self.keep(index, kept);
+                }
             }
             stale
         };
@@ -3281,7 +3398,7 @@ impl HostHeap {
     pub(crate) fn mirror_after(&self, list: &crate::host::HostList, index: u32, handle: u64) {
         if show_after()
             && !crate::texture::BAKING.get()
-            && index < self.count
+            && index < self.guest_count
             && !self.texture_slot_made_from(index, handle)
             && let Some(view) = super::view(handle)
             && let Some(View::Shader(resource, _)) = placed_texture(&view).or(Some(view))
@@ -3390,7 +3507,7 @@ impl HostHeap {
     /// [`HostHeap::publish_uploaded_slot`] exposes the real descriptor and
     /// updates `Spans`/stride tracking once the GPU copy finishes.
     pub(crate) fn prepare_bake_slot(&self, index: u32, handle: u64) -> Option<(View, u64)> {
-        if index >= self.count {
+        if index >= self.guest_count {
             return None;
         }
         let key = record_key(handle);
@@ -3402,7 +3519,7 @@ impl HostHeap {
     /// bake upload has completed on the GPU, updating `Spans`/stride tracking
     /// without re-queuing the slot in `TextureQueue`.
     pub(crate) fn publish_uploaded_slot(&self, index: u32, handle: u64, key: u64) -> bool {
-        if index >= self.count || key == 0 {
+        if index >= self.guest_count || key == 0 {
             return false;
         }
         let (published, stale) = {
@@ -3417,7 +3534,14 @@ impl HostHeap {
                 return false;
             };
             let stale = self.note_buffer(index, Some(&view), true);
-            if let Some(kept) = make(&view, self.at(index)) {
+            if self.high_map(index).is_some() {
+                let made = self.make_high(index, &view);
+                if made {
+                    self.quick_is(index, 0);
+                    self.made.set(index, key);
+                }
+                (made, stale)
+            } else if let Some(kept) = make(&view, self.at(index)) {
                 self.put(index);
                 self.quick_is(index, 0);
                 self.clear_twin(index);
@@ -3498,15 +3622,19 @@ impl HostHeap {
                 self.queue(super::queue_site::MADE_DUE).changed(f.index, frame, frame + 1);
                 continue;
             }
-            if let Some(kept) = make(&view, self.at(f.index)) {
+            let high = self.high_map(f.index).is_some();
+            let kept = if high {
+                self.make_high(f.index, &view).then_some(None)
+            } else { make(&view, self.at(f.index)) };
+            if let Some(kept) = kept {
                 #[cfg(feature = "diagnostics")]
                 note_before(f.index, shown, if f.late.is_some() { "shown after its upload" } else { "flip" });
-                self.put(f.index);
+                if !high { self.put(f.index); }
                 #[cfg(feature = "diagnostics")]
                 let was = shown;
                 self.quick_is(f.index, 0);
                 self.made.set(f.index, f.key);
-                self.keep(f.index, kept);
+                if !high { self.keep(f.index, kept); }
                 #[cfg(feature = "diagnostics")]
                 if f.late.is_some() && was != 0 {
                     same_bytes(was, f.key);
@@ -3552,6 +3680,13 @@ impl HostHeap {
         };
         self.made.set(index, 0);
         if key == 0 {
+            return;
+        }
+        if let Some(map) = self.high_map(index) {
+            match view_at(key as u32, (key >> 32) as u32) {
+                Some(view) => self.null_high(index, &view, key),
+                None => { map.erase(index); }
+            }
             return;
         }
         match view_at(key as u32, (key >> 32) as u32) {
@@ -3886,8 +4021,12 @@ impl HostHeap {
             }
         }
         let (stride, kind) = view.map_or((None, 0), view_stride_and_kind);
-        self.write_stride(index, stride.unwrap_or(0) | kind);
-        let was = if stride.is_some() {
+        // Logical high indices can numerically alias physical tables. Their
+        // stride is written only at the reserved physical version.
+        if self.high_map(index).is_none() {
+            self.write_stride(index, stride.unwrap_or(0) | kind);
+        }
+        let was = if stride.is_some() || (self.high_map(index).is_some() && matches!(view, Some(View::Constant(..)))) {
             self.buffers.put(index);
             true
         } else {
@@ -4486,7 +4625,7 @@ impl HostHeap {
         if copied.is_empty() {
             // Nothing there: a slot never looked at that holds nothing is
             // as it was.
-            copied.resize(self.count as usize * step, 0);
+            copied.resize(self.guest_count as usize * step, 0);
         }
         let (at, len) = (copied.as_mut_ptr(), copied.len());
         Copied { at, len, step, _held: copied }
@@ -4510,7 +4649,9 @@ impl HostHeap {
     /// last few frames before `frame` ([`HostHeap::tabled`]): what it holds
     /// is such a draw's to make.
     pub(crate) fn copied_tabled(&self, index: u32, frame: u64) -> bool {
-        if !self.copied_waits() {
+        // A high guest is never the physical table copy. Do not suppress
+        // its own bindless updates because a table read the same record.
+        if self.high_map(index).is_some() || !self.copied_waits() {
             return false;
         }
         let stamp = self.tabled_stamp(index) & !TABLED_READ;
@@ -4565,14 +4706,14 @@ impl HostHeap {
         for_draw: bool,
         batch: Option<&mut QueueBatch>,
     ) -> Option<View> {
-        if index >= self.count {
+        if index >= self.guest_count {
             // Diagnostic (NVIDIA heap cap): the highest title slot past the
             // host heap seen so far.
             static HIGHEST: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
             if HIGHEST.fetch_max(index, std::sync::atomic::Ordering::Relaxed) < index {
                 tracing::warn!(
                     index,
-                    count = self.count,
+                    count = self.guest_count,
                     for_draw,
                     "title slot past the host heap"
                 );
@@ -4596,11 +4737,19 @@ impl HostHeap {
         }
         let held = self.made.lock(index);
         let shown = self.made.get(index).unwrap_or(0);
-        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten();
+        let view = (tag == VIEW_TAG).then(|| view_at(i, generation)).flatten()
+            .filter(|view| self.high_map(index).is_none() || !matches!(view, View::Sampler(..) | View::ConsoleSampler(..)));
         let Some(view) = view else {
             // Not a view of ours (never written, or of a resource the
             // title released): nothing to read.
-            if shown != 0 {
+            if let Some(map) = self.high_map(index) {
+                // A pending typed null can be published with Made == 0.
+                // Erase it too, including when bytes were copied over it.
+                self.quick_is(index, 0);
+                self.made.set(index, 0);
+                map.erase(index);
+                let _ = self.note_buffer_inner(index, None, false, batch);
+            } else if shown != 0 {
                 self.quick_is(index, 0);
                 self.made.set(index, 0);
                 self.make_null(index);
@@ -4685,10 +4834,14 @@ impl HostHeap {
                     note_before(index, shown, "neutral, new texture");
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
-                    let kept = neutral_for(&view, self.at(index));
-                    self.put(index);
-                    self.clear_twin(index);
-                    self.keep(index, kept);
+                    if self.high_map(index).is_some() {
+                        self.neutral_high(index, &view, key);
+                    } else {
+                        let kept = neutral_for(&view, self.at(index));
+                        self.put(index);
+                        self.clear_twin(index);
+                        self.keep(index, kept);
+                    }
                 }
                 let late = Some(crate::frame::current());
                 let flip = Flip { retry: false, ahead_generation: None, after, heap: std::ptr::from_ref(self) as usize, index, handle, key, late };
@@ -4703,6 +4856,15 @@ impl HostHeap {
                 note_before(index, shown, if later { "null, waits" } else { "at once" });
             }
             self.quick_is(index, 0);
+            if self.high_map(index).is_some() {
+                let made = !later && self.make_high(index, &view);
+                if !made { self.null_high(index, &view, key); }
+                self.made.set(index, if made { key } else { 0 });
+                self.quick_is(index, if made { key } else { 0 });
+                drop(held);
+                self.unmake_stale(index, stale);
+                return Some(view);
+            }
             self.made.set(index, if later { 0 } else { key });
             let kept = if later {
                 None
@@ -4728,6 +4890,7 @@ impl HostHeap {
     /// would find before it did nothing for one that holds no view.
     pub(crate) fn shows_none(&self, index: u32) -> bool {
         self.made.get(index).unwrap_or(0) == 0
+            && !self.high_map(index).is_some_and(|map| map.has(index))
     }
 
     /// Slot `index` is made from record `key` and stays so (0: not). Under
@@ -4744,10 +4907,16 @@ impl HostHeap {
         self.made.get(index).is_some_and(|key| key != 0)
     }
 
-    /// Whether host slot `index` shows `buffer`; `None` if it shows no
-    /// resource (diagnostics: a buffer view's slot must show the host copy
-    /// that is brought up to date for it).
     #[cfg(feature = "diagnostics")]
+    pub(crate) fn shows_guest(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
+        let shown = self.guest_kept(index)?;
+        Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
+    }
+
+    /// Whether physical host slot `index` shows `buffer`; `None` if it shows no
+    /// resource (diagnostics: a buffer view's slot must show the host copy
+    /// that is brought up to date for it). Live diagnostics use `shows_guest`.
+    #[cfg(all(test, feature = "diagnostics"))]
     pub(crate) fn shows(&self, index: u32, buffer: &ID3D12Resource) -> Option<bool> {
         let shown = self.kept_in(index)?;
         Some(windows::core::Interface::as_raw(&shown) == windows::core::Interface::as_raw(buffer))
@@ -5159,6 +5328,7 @@ fn buffer_srv(
     mut desc: D3D12_SHADER_RESOURCE_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    owner: Option<&mut VersionHold>,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
     let mut offset = shadow.offset(address);
@@ -5252,7 +5422,9 @@ fn buffer_srv(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    let kept = shadow.buffer.clone();
+    if let Some(owner) = owner { owner.shadow = Some(shadow); }
+    Some(Some(kept))
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -5266,6 +5438,7 @@ fn buffer_uav(
     mut desc: D3D12_UNORDERED_ACCESS_VIEW_DESC,
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    owner: Option<&mut VersionHold>,
 ) -> Option<Kept> {
     let mut shadow = crate::shadow::find(address, len)?;
     let unit = {
@@ -5376,7 +5549,9 @@ fn buffer_uav(
             null_buffer_view(twin);
         }
     }
-    Some(Some(shadow.buffer.clone()))
+    let kept = shadow.buffer.clone();
+    if let Some(owner) = owner { owner.shadow = Some(shadow); }
+    Some(Some(kept))
 }
 
 /// Whether the host can make a shader (or unordered access) view of
@@ -5538,6 +5713,17 @@ fn make_twinned(
     at: D3D12_CPU_DESCRIPTOR_HANDLE,
     twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
 ) -> Option<Kept> {
+    make_twinned_owned(view, at, twin, None)
+}
+
+/// Same descriptor creation as the physical path, with an optional exact
+/// backing-owner capture for high guest versions (no second lookup race).
+fn make_twinned_owned(
+    view: &View,
+    at: D3D12_CPU_DESCRIPTOR_HANDLE,
+    twin: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
+    owner: Option<&mut VersionHold>,
+) -> Option<Kept> {
     let host = host()?;
     let device = &host.device;
     match view {
@@ -5562,7 +5748,9 @@ fn make_twinned(
                     device.CreateConstantBufferView(Some(&desc), twin);
                 }
             }
-            Some(Some(shadow.buffer.clone()))
+            let kept = shadow.buffer.clone();
+            if let Some(owner) = owner { owner.shadow = Some(shadow); }
+            Some(Some(kept))
         }
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
@@ -5635,21 +5823,28 @@ fn make_twinned(
                         at,
                     )
                 };
-                Some(Some(texture.clone()))
+                let kept = texture.clone();
+                if let Some(owner) = owner { owner.texture = Some(copy); }
+                Some(Some(kept))
             } else if let (Some((data, len)), Some(desc)) =
                 (crate::resource::buffer_bytes(resource), desc)
             {
-                buffer_srv(data as u64, len, srv_desc(desc), at, twin)
+                buffer_srv(data as u64, len, srv_desc(desc), at, twin, owner)
             } else {
                 None
             }
         }
         View::Unordered(resource, _counter, desc) => {
             let resource = *resource as crate::object::This;
-            let Some(texture) = crate::resource::host_resource(resource) else {
+            // Preserve the old borrowed-resource path when no version owner
+            // is requested. High versions keep the exact HostTexture alive.
+            let copy = if owner.is_some() { crate::resource::host_copy(resource) } else { None };
+            let texture = if owner.is_some() { copy.as_ref().map(|c| &c.texture) }
+                else { crate::resource::host_resource(resource) };
+            let Some(texture) = texture else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
                     (Some((data, len)), Some(desc)) => {
-                        buffer_uav(data as u64, len, uav_desc(desc), at, twin)
+                        buffer_uav(data as u64, len, uav_desc(desc), at, twin, owner)
                     }
                     _ => None,
                 };
@@ -5697,7 +5892,9 @@ fn make_twinned(
                     at,
                 )
             };
-            Some(Some(texture.clone()))
+            let kept = texture.clone();
+            if let Some(owner) = owner { owner.texture = copy; }
+            Some(Some(kept))
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
@@ -5718,7 +5915,7 @@ fn make_twinned(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make(&view, at);
+                return make_twinned_owned(&view, at, None, owner);
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -5756,9 +5953,9 @@ fn make_twinned(
                 return None;
             }
             if *unordered {
-                buffer_uav(address, len, uav_desc(words), at, twin)
+                buffer_uav(address, len, uav_desc(words), at, twin, owner)
             } else {
-                buffer_srv(address, len, srv_desc(words), at, twin)
+                buffer_srv(address, len, srv_desc(words), at, twin, owner)
             }
         }
     }
@@ -6164,6 +6361,68 @@ fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
             at,
         )
     };
+}
+
+/// Null for a known high guest view. Keep the typed buffer format when
+/// possible; structured views are lowered to raw by the existing translator.
+/// Unknown/stale records still use the inherited generic sentinel.
+fn null_version(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    if matches!(view, View::Constant(..)) {
+        return unsafe { host.device.CreateConstantBufferView(None, at) };
+    }
+    let words = match view {
+        View::Shader(_, Some(words)) | View::Unordered(_, _, Some(words)) => Some(words),
+        View::Placed(_, _, words) => words[..10].try_into().ok(),
+        _ => None,
+    };
+    let Some(words) = words.filter(|w| w[1] == 1) else { return null_for(view, at); };
+    let unordered = matches!(view, View::Unordered(..) | View::Placed(true, ..));
+    if unordered {
+        let mut desc = uav_desc(words);
+        let b = unsafe { desc.Anonymous.Buffer };
+        let raw = b.StructureByteStride != 0 || b.Flags.0 & D3D12_BUFFER_UAV_FLAG_RAW.0 != 0;
+        if raw { desc.Format = DXGI_FORMAT_R32_TYPELESS; }
+        desc.Anonymous.Buffer = D3D12_BUFFER_UAV {
+            NumElements: 1,
+            Flags: if raw { D3D12_BUFFER_UAV_FLAG_RAW } else { D3D12_BUFFER_UAV_FLAG_NONE },
+            ..Default::default()
+        };
+        if !raw && !buffer_view_ok(desc.Format, 0, 1, 0, false, 16) { return null_for(view, at); }
+        unsafe { host.device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at) };
+    } else {
+        let mut desc = srv_desc(words);
+        let b = unsafe { desc.Anonymous.Buffer };
+        let raw = b.StructureByteStride != 0 || b.Flags.0 & D3D12_BUFFER_SRV_FLAG_RAW.0 != 0;
+        if raw { desc.Format = DXGI_FORMAT_R32_TYPELESS; }
+        desc.Shader4ComponentMapping = D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING;
+        desc.Anonymous.Buffer = D3D12_BUFFER_SRV {
+            NumElements: 1,
+            Flags: if raw { D3D12_BUFFER_SRV_FLAG_RAW } else { D3D12_BUFFER_SRV_FLAG_NONE },
+            ..Default::default()
+        };
+        if !raw && !buffer_view_ok(desc.Format, 0, 1, 0, false, 16) { return null_for(view, at); }
+        unsafe { host.device.CreateShaderResourceView(None::<&ID3D12Resource>, Some(&desc), at) };
+    }
+}
+
+/// Raw twin is part of the same version, including null UAV and CBV twins.
+fn null_version_twin(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    let Some(host) = host() else { return };
+    if matches!(view, View::Constant(..)) {
+        unsafe { host.device.CreateConstantBufferView(None, at) };
+    } else if matches!(view, View::Unordered(..) | View::Placed(true, ..)) {
+        let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+            Format: DXGI_FORMAT_R32_TYPELESS,
+            ViewDimension: D3D12_UAV_DIMENSION_BUFFER,
+            Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                Buffer: D3D12_BUFFER_UAV { NumElements: 1, Flags: D3D12_BUFFER_UAV_FLAG_RAW, ..Default::default() },
+            },
+        };
+        unsafe { host.device.CreateUnorderedAccessView(None::<&ID3D12Resource>, None::<&ID3D12Resource>, Some(&desc), at) };
+    } else {
+        null_buffer_view(at);
+    }
 }
 
 /// A null texture UAV of the title's view dimension (1D, 1D or 2D arrays,
@@ -7707,6 +7966,258 @@ mod tests {
         for slot in 0..80u32 {
             assert_eq!(a.texture_slot_write(slot), b.texture_slot_write(slot));
         }
+    }
+
+    /// Real renderer write/copy paths, shared allocator, SRV/UAV/CBV GPU reads,
+    /// per-version stride and COM holds. No gameplay or synthetic fence.
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    #[test]
+    fn desc5bcd_d_production_writes() {
+        use windows_sys::Win32::System::Memory::{
+            MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree,
+        };
+        use super::super::{HeapDesc, Placement, HEAP_IIDS, create_heap, copy_simple, record, sync_heaps};
+        use crate::object::{This, S_OK, slot};
+        // Needs a real GPU with Shader Model 6.6 (Agility); the validation harness sets this.
+        if std::env::var("VICTORY_GUEST_MAP").as_deref() != Ok("1") {
+            println!("DESC5BCD-D SKIPPED: set VICTORY_GUEST_MAP=1 on a real GPU");
+            return;
+        }
+        let h = host().expect("real GPU required");
+        // Separate test process only: exercise the raw-twin layout on an
+        // RTX whose production heap cap otherwise disables raw twins.
+        let force_twins = std::env::var_os("WOMBATVI_DESC_D_TEST_TWINS").is_some_and(|v| v == "1");
+        if force_twins {
+            probe_view_limit();
+            victory_shader::emit::set_raw_views(1 << 18);
+            victory_shader::emit::set_view_heap_limit((1 << 18) - 1);
+        }
+        const GUESTS: u32 = 1_245_184;
+        const BYTES: usize = GUESTS as usize * 32;
+        const MEM_WRITE_WATCH: u32 = 0x20_0000;
+        let memory = unsafe { VirtualAlloc(std::ptr::null(), BYTES,
+            MEM_RESERVE | MEM_COMMIT | MEM_WRITE_WATCH, PAGE_READWRITE) };
+        assert!(!memory.is_null());
+        #[repr(C)]
+        struct Extended(HeapDesc, Placement);
+        let extended = Extended(HeapDesc { kind: 0, count: GUESTS, flags: 1, nodes: 1 },
+            Placement { address: memory as u64, size: BYTES as u64 });
+        let mut title: This = std::ptr::null();
+        assert_eq!(create_heap(std::ptr::null(), &extended.0, &HEAP_IIDS[0], &mut title), S_OK);
+        let title_heap = super::super::heap(title);
+        let heap = title_heap.host().expect("capped host heap");
+        let map = heap.guest_map().expect("production map");
+        assert_eq!(heap.guest_count(), GUESTS);
+        let guest = heap.count();
+        assert!(guest + 4 < GUESTS, "fixture requires a capped heap (RTX)");
+        if force_twins { assert_eq!(heap.raw, 1 << 18); }
+        let free = heap.dynamic_free();
+        let ordinary = heap.dynamic(1).unwrap();
+        assert_eq!(ordinary, guest, "same numeric index, different domains");
+        let (internal, internal_data) = h.upload_buffer(256).unwrap();
+        unsafe { internal_data.cast::<u32>().write(0x1357); }
+        heap.raw_at(ordinary, &internal, 0, 256);
+        let at = |i| title_heap.handle(i).unwrap();
+        let data = unsafe { VirtualAlloc(std::ptr::null(), 16384, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+        assert!(!data.is_null());
+        let [addr_a, addr_b, addr_u, addr_c] = std::array::from_fn(|i| data as u64 + i as u64 * 4096);
+        for (address, value) in [(addr_a,111u32),(addr_b,222),(addr_u,333),(addr_c,444)] {
+            unsafe { (address as *mut u32).write(value); }
+            crate::shadow::register(address as usize, address, 4096);
+        }
+        let typed = |address: u64| {
+            let resource = [1, 0, 0, 0, 4096, 0, 1, 1 | 1 << 16, 0, 1, 0, 1, 0, 0];
+            let mut desc = [0u32; 16];
+            desc[..10].copy_from_slice(&[42, 1, 5768, 0, 0, 0, 64, 0, 0, 0]);
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        let (a, b) = (typed(addr_a), typed(addr_b));
+        let View::Placed(_, resource, mut udesc) = typed(addr_u) else { unreachable!() };
+        udesc[..10].copy_from_slice(&[42, 1, 0, 0, 64, 0, 0, 0, 0, 0]);
+        let uav = View::Placed(true, resource, udesc);
+        let cbv = View::Constant(addr_c, 256);
+        // Real title API record -> mirror -> pending typed null -> real view.
+        record(at(guest), a.clone());
+        let pending = map.test_ticket(guest).expect("pending null published");
+        assert_ne!(pending.physical, ordinary);
+        assert!(!heap.made(guest));
+        assert!(heap.mirror(guest, at(guest), true).is_some());
+        let old = map.test_ticket(guest).unwrap();
+        assert_ne!(old.physical, pending.physical);
+        assert!(heap.made(guest));
+        let free_before_discard = heap.dynamic_free();
+        assert!(!map.replace(guest, None, |_| None));
+        assert_eq!(map.test_ticket(guest), Some(old));
+        assert_eq!(heap.dynamic_free(), free_before_discard);
+        // API copy and direct byte copy through the real write-watch sync.
+        copy_simple(std::ptr::null(), 1, at(guest+1), at(guest), 0);
+        assert!(map.test_ticket(guest+1).is_some());
+        unsafe { std::ptr::copy_nonoverlapping(at(guest) as *const u8, at(guest+2) as *mut u8, 32); }
+        sync_heaps();
+        assert!(map.test_ticket(guest+2).is_some(), "high byte-copy was not synchronized");
+        for i in [guest+1, guest+2] { assert!(heap.mirror(i, at(i), true).is_some()); }
+        let copied = map.test_ticket(guest+1).unwrap();
+        let bytes = map.test_ticket(guest+2).unwrap();
+        record(at(guest+3), uav.clone());
+        record(at(guest+4), cbv.clone());
+        for i in [guest+3, guest+4] {
+            assert!(heap.mirror(i, at(i), true).is_some());
+            assert!(heap.guest_kept(i).is_some());
+        }
+        let kept = heap.guest_kept(guest).expect("real COM hold");
+        let before = crate::host::references(&kept);
+        let token = map.freeze(); // test-only open snapshot, never executed
+        record(at(guest), b.clone());
+        assert!(heap.mirror(guest, at(guest), true).is_some());
+        let new = map.test_ticket(guest).unwrap();
+        assert_ne!(old.physical, new.physical);
+        assert_eq!(heap.dynamic_taken(old.physical), Some(true));
+        assert_eq!(crate::host::references(&kept), before, "frozen version lost its COM hold");
+        map.test_cancel(token);
+        assert_eq!(heap.dynamic_taken(old.physical), Some(false));
+        assert_eq!(crate::host::references(&kept), before-1, "cancel did not release old COM hold");
+        // Actual GPU reads through the same heap and submit-time map as the
+        // renderer. This is not just a readback of the map's CPU bytes.
+        let dxil = std::fs::read(std::env::var_os("WOMBATVI_DESC_D_DXIL").expect("D fixture DXIL path")).unwrap();
+        let (root, pso): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = h.device.CreateRootSignature(0, &dxil).unwrap();
+            let pso = h.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: dxil.as_ptr().cast(), BytecodeLength: dxil.len() },
+                ..Default::default()
+            }).unwrap();
+            (root, pso)
+        };
+        let (out, out_data) = h.shared_buffer_now(64).expect("GPU output");
+        let list = h.new_list().unwrap();
+        list.keep_guest_map(map);
+        list.keep(&heap.heap);
+        list.keep(heap.strides_buffer().unwrap());
+        list.keep(&out);
+        list.keep(&internal);
+        list.bind_pipeline("DESC5BCD-D fixture", &pso, &root);
+        for view in [&a, &b, &uav] {
+            let (shadow, address, len) = buffer_copy(view).unwrap();
+            shadow.refresh(&list, address, len);
+        }
+        crate::shadow::find(addr_c, 256).unwrap().refresh(&list, addr_c, 256);
+        unsafe {
+            list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetPipelineState(&pso);
+            list.list.SetComputeRootShaderResourceView(0, map.gpu);
+            list.list.SetComputeRootShaderResourceView(1, heap.strides_gpu().unwrap());
+            list.list.SetComputeRootUnorderedAccessView(2, out.GetGPUVirtualAddress());
+            let constants = [guest, guest+1, guest+2, ordinary, heap.raw];
+            list.list.SetComputeRoot32BitConstants(3, 5, constants.as_ptr().cast(), 0);
+            list.list.Dispatch(1,1,1);
+        }
+        list.close();
+        h.execute_sync_internal(&list);
+        let read = || -> [u32; 16] { std::array::from_fn(|i| unsafe { out_data.cast::<u32>().add(i).read_volatile() }) };
+        let stride = 4 | victory_shader::emit::VIEW_INTEGER;
+        assert_eq!(read(), [new.physical, copied.physical, bytes.physical, 0x1357,
+            222, 111, 111, if heap.raw == 0 { 0 } else { 222 }, stride, stride, stride, 1,
+            333, 444, if heap.raw == 0 { 0 } else { 333 }, if heap.raw == 0 { 0 } else { 444 }]);
+        // Known typed null, with the same logical guest and a fresh version.
+        for i in [guest, guest+3, guest+4] {
+            let _held = heap.made.lock(i);
+            heap.unmake(i);
+        }
+        let null = map.test_ticket(guest).unwrap();
+        assert_ne!(null.physical, new.physical);
+        h.execute_sync_internal(&list);
+        assert_eq!(read(), [null.physical, copied.physical, bytes.physical, 0x1357,
+            0, 111, 111, 0, stride, stride, stride, 1, 0, 0, 0, 0]);
+        list.reset();
+        // Clear the pending null too; no logical high index may release the
+        // ordinary physical slot with the same number.
+        let zero = [0u32; 8];
+        copy_simple(std::ptr::null(), 1, at(guest), zero.as_ptr() as u64, 0);
+        copy_simple(std::ptr::null(), 1, at(guest+1), zero.as_ptr() as u64, 0);
+        for i in [guest+3, guest+4] { copy_simple(std::ptr::null(), 1, at(i), zero.as_ptr() as u64, 0); }
+        unsafe { std::ptr::write_bytes(at(guest+2) as *mut u8, 0, 32); }
+        sync_heaps();
+        for i in guest..guest+5 { assert!(map.test_ticket(i).is_none()); }
+        assert_eq!(heap.dynamic_free(), free-1);
+        assert_eq!(heap.dynamic_taken(ordinary), Some(true));
+        heap.release_many(heap.id(), &[(ordinary,1)]);
+        assert_eq!(heap.dynamic_free(), free);
+        assert!(unsafe { h.device.GetDeviceRemovedReason() }.is_ok());
+        let raw = heap.raw;
+        slot::<extern "system" fn(This) -> u32>(title, 0x10)(title);
+        for address in [addr_a, addr_b, addr_u, addr_c] { crate::shadow::unregister(address as usize, address); }
+        unsafe { VirtualFree(data, 0, MEM_RELEASE); VirtualFree(memory, 0, MEM_RELEASE); }
+        println!("DESC5BCD-D PRODUCTION GPU PASS guest={guest} raw_twin_base={raw} api_copy=1 byte_copy=1 actual_gpu_values=16 typed_null_srv_uav_cbv=1");
+    }
+
+    #[test]
+    fn desc5bcd_b_live_map_binding_storage() {
+        if std::env::var("VICTORY_GUEST_MAP").as_deref() != Ok("1") { return; }
+        let heap = HostHeap::new(false, 4).expect("real view heap required");
+        assert!(victory_shader::emit::guest_map_enabled());
+        let map = heap.guest_map().expect("live map allocation");
+        assert_ne!(map.gpu, 0);
+        assert_eq!(unsafe { map.buffer.GetDesc() }.Width, u64::from(victory_shader::emit::GUEST_MAP_COUNT)*4);
+        let sampler = HostHeap::new(true, 4).expect("sampler heap");
+        assert!(sampler.guest_map().is_none());
+        println!("DESC5BCD-B LIVE MAP STORAGE PASS");
+    }
+
+    #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
+    #[test]
+    fn desc5bcd_c_submission_map() {
+        // Needs a real GPU with Shader Model 6.6 (Agility); the validation harness sets this.
+        if std::env::var("VICTORY_GUEST_MAP").as_deref() != Ok("1") {
+            println!("DESC5BCD-C SKIPPED: set VICTORY_GUEST_MAP=1 on a real GPU");
+            return;
+        }
+        let h = host().expect("real GPU required");
+        let heap = HostHeap::new(false, 1_245_184).expect("capped heap required");
+        let map = heap.guest_map().expect("map required");
+        let guest = heap.count();
+        assert!(guest < 1_245_184);
+        let free = heap.dynamic_free();
+        let ordinary = heap.native.as_ref().unwrap().allocate(1).unwrap();
+        let a = map.test_reserve(guest);
+        assert_ne!(ordinary, a.physical);
+        map.test_publish(&a);
+        let list = h.new_list().expect("host list");
+        let back = h.read_back_buffer(8).expect("readback");
+        list.keep_guest_map(map);
+        list.keep_guest_map(map); // deduplicate same heap in one list
+        list.keep(&heap.heap);
+        list.keep(&back);
+        unsafe {
+            list.list.CopyBufferRegion(&back, 0, &map.buffer, u64::from(guest)*4, 4);
+            list.list.CopyBufferRegion(&back, 4, &map.buffer, u64::from(victory_shader::emit::GUEST_MAP_COUNT-1)*4, 4);
+        }
+        list.close();
+        // Change after recording: the submission must see B, not A.
+        let b = map.test_reserve(guest);
+        assert_ne!(a.physical, b.physical);
+        map.test_publish(&b);
+        h.execute_sync_internal(&list);
+        let mut data = std::ptr::null_mut();
+        unsafe {
+            back.Map(0, None, Some(&mut data)).expect("map readback");
+            assert_eq!(*data.cast::<u32>(), b.physical);
+            assert_eq!(*data.cast::<u32>().add(1), victory_shader::emit::view_heap_limit());
+            back.Unmap(0, None);
+        }
+        // The same recorded list may be submitted again with a new snapshot.
+        map.test_erase(&b);
+        h.execute_sync_internal(&list);
+        unsafe {
+            back.Map(0, None, Some(&mut data)).expect("map readback");
+            assert_eq!(*data.cast::<u32>(), victory_shader::emit::view_heap_limit());
+            back.Unmap(0, None);
+        }
+        list.reset();
+        heap.native.as_ref().unwrap().release_many(heap.id, &[(ordinary, 1)]);
+        assert_eq!(heap.dynamic_free(), free);
+        println!("DESC5BCD-C LIVE SUBMISSION MAP PASS guest={guest} physical={} actual_gpu_readback=3", b.physical);
     }
 
     // Unlike inherited GPU tests this test cannot silently skip a missing host.

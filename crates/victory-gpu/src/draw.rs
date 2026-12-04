@@ -1305,9 +1305,14 @@ fn heap_buffer_pass(heap: &crate::descriptor::Heap, host: &crate::descriptor::ho
         let view = host.mirror(index, heap.handle(index)?, true)?;
         // The copy the slot shows (`buffer_copy`), not the one the
         // view's range alone would find.
-        let (shadow, address, len) = crate::descriptor::host::buffer_copy(&view)?;
+        let (shadow, address, len) = match &view {
+            View::Constant(address, size) if index >= host.count() && *size != 0 => {
+                (crate::shadow::find(*address, u64::from(*size))?, *address, u64::from(*size))
+            }
+            _ => crate::descriptor::host::buffer_copy(&view)?,
+        };
         #[cfg(feature = "diagnostics")]
-        if host.shows(index, &shadow.buffer) == Some(false) {
+        if host.shows_guest(index, &shadow.buffer) == Some(false) {
             HEAP_VIEWS_ELSEWHERE.fetch_add(1, Ordering::Relaxed);
         }
         let written = crate::picked::on() && view_kind(&view) == Some(ResourceType::Uav);
@@ -2054,6 +2059,9 @@ impl State {
                     } else {
                         view_heap = Some(host_heap.heap.clone());
                     }
+                } else if !title_heap.samplers() && victory_shader::emit::guest_map_enabled() {
+                    once!("DESC5BCD-D view heap initialization failed; draw dropped");
+                    return false;
                 }
             }
             if view_heap.is_none() {
@@ -2186,6 +2194,29 @@ impl State {
             }
             for (views, srv) in [(&stage.root_cbvs, false), (&stage.root_srvs, true)] {
                 for &(slot, param) in views {
+                    if srv && slot == victory_shader::emit::SLOT_GUEST_MAP {
+                        // Must match the actual bound view heap. No fallback
+                        // to an unbound root SRV or an unrelated heap's map.
+                        let Some(map) = (self.heaps[0] != 0)
+                            .then(|| crate::descriptor::heap(self.heaps[0] as This).host())
+                            .flatten().and_then(|h| h.guest_map()) else {
+                            once!("DESC5BCD-B guest map missing; draw dropped");
+                            return false;
+                        };
+                        // A guest-indexed shader may not need SLOT_STRIDES
+                        // (e.g. typed SRVs/CBVs). Still prepare bindless buffers
+                        // and textures. The stride-root path deduplicates this.
+                        if self.heap_buffers(list).is_none() { return false; }
+                        // Retain native map and its upload buffer until list completion.
+                        list.keep_guest_map(map);
+                        let gpu = map.gpu;
+                        // SAFETY: stable GPU address; contents frozen at submission.
+                        unsafe {
+                            if compute { l.SetComputeRootShaderResourceView(param, gpu); }
+                            else { l.SetGraphicsRootShaderResourceView(param, gpu); }
+                        }
+                        continue;
+                    }
                     if srv && slot == victory_shader::emit::SLOT_MEMORY {
                         // Ours: the directory of title memory by address.
                         if let Some(m) = &memory {
@@ -4684,8 +4715,20 @@ impl State {
             let needs_snapshot = group.has_cbv
                 || match self.roots_ref(compute).get(usize::from(slot)) {
                     Some(&Root::Table(table)) => self.heap_of(table).is_some_and(|heap| {
-                        heap.host()
-                            .is_some_and(|host| group.needs_snapshot(heap, host.count(), table))
+                        heap.host().is_some_and(|host| {
+                            group.needs_snapshot(heap, host.count(), table)
+                                || (host.guest_map().is_some() && (
+                                    heap.index(table).is_none_or(|i| i >= host.count())
+                                    || group.indexed.iter().any(|index| {
+                                        let constant = self.user_value(compute, index.constant_slot,
+                                            RootType::Constants, index.constant_dword);
+                                        let k = index.byte_offset.wrapping_add(constant << index.shift) / 32;
+                                        table.checked_add(u64::from(k) * 32)
+                                            .and_then(|handle| heap.index(handle))
+                                            .is_none_or(|i| i >= host.count())
+                                    })
+                                ))
+                        })
                     }),
                     _ => false,
                 };
@@ -4739,6 +4782,7 @@ impl State {
                 || last.and_then(|handle| heap.index(handle)).is_none()
             {
                 once!(slot, n, "fresh descriptor table exceeds the available span");
+                if host.guest_map().is_some() { made.push((slot, u32::MAX)); }
                 continue;
             }
             // The table and what its entries hold (record words).
