@@ -16,6 +16,18 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
+    // Only the isolated RTX.2 lib-test build opts into the fixed 620 SDK.
+    // Normal application builds keep their own existing Agility exports.
+    println!("cargo:rerun-if-env-changed=WOMBATVI_DXR_TEST_AGILITY");
+    println!("cargo:rustc-check-cfg=cfg(wombatvi_dxr_test_agility)");
+    if std::env::var_os("CARGO_FEATURE_NATIVE_DXR_TEST").is_some()
+        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
+        && std::env::var("WOMBATVI_DXR_TEST_AGILITY").as_deref() == Ok("620")
+    {
+        println!("cargo:rustc-cfg=wombatvi_dxr_test_agility");
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
+        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
+    }
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");
