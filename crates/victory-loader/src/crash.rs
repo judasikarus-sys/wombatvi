@@ -917,7 +917,9 @@ mod tests {
         assert_eq!(memory_at(usize::MAX), "outside the address space");
         // This test's own code: an image page, named by its module.
         let code = memory_at(memory_at_names_what_an_access_hit as *const () as usize);
-        let named = code.starts_with("read-execute, in victory_loader-");
+        // (Copy-on-write when another test's code patch landed in the same image page.)
+        let named = (code.starts_with("read-execute, ") || code.starts_with("copy-on-write, executable, "))
+            && code.contains(", in victory_loader-");
         assert!(named, "{code}");
     }
 

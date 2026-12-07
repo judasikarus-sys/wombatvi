@@ -30,7 +30,7 @@ use crate::shadow::Shadow;
 
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPCOPY_CHECK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_UPCOPY_CHECK"))
 }
 
 /// One dispatch looks at up to a piece: `words` words of the card's buffer
@@ -951,7 +951,7 @@ mod tests {
     #[test]
     #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
     fn each_submission_reads_its_own_copy_in_pc_memory() {
-        each_reads_its_own(256 << 10, 0x8888, std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"));
+        each_reads_its_own(256 << 10, 0x8888, victory_formats::switch::on("VICTORY_CARD_ALL"));
     }
 
     /// What a draw of `list` reads at `at`: comes to `out`.

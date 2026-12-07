@@ -177,7 +177,7 @@ struct Card {
 /// range holds its piece (before: never).
 pub(crate) fn cards() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BUFFERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_CARD_BUFFERS"))
 }
 
 /// Default `(min_mb, max_mb)` for [`card_limits`] chosen from the adapter's
@@ -303,7 +303,7 @@ static CARD_BYTES: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// and the room of a copy turned down is given up ([`CARD_REFUSED`]).
 fn card_room_kept_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ROOM_FOR_BUFFERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_CARD_ROOM_FOR_BUFFERS"))
 }
 
 /// Title buffers big enough for a copy in the card's memory that were
@@ -417,7 +417,7 @@ fn card_for(size: u64) -> Option<ID3D12Resource> {
 /// sides), and so are the bytes put in beside shaders' writes.
 fn card_all() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ALL").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_CARD_ALL"))
 }
 
 /// [`card_for`] in the card's own memory.
@@ -597,7 +597,7 @@ fn window_mapped_for(size: u64) -> Option<(ID3D12Resource, *mut u8)> {
 /// title's CPU writes, which it does not while they read it).
 fn windows_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOWS_OWN").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_WINDOWS_OWN"))
 }
 
 /// [`window_card_for`] in the card's own memory.
@@ -1258,7 +1258,7 @@ pub(crate) fn relay() -> bool {
     // The crate's own tests run without it unless they ask: several of
     // them look at title memory right after a submission, which the
     // relay's landing thread may still be writing.
-    *ON.get_or_init(|| std::env::var("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps())
+    *ON.get_or_init(|| victory_formats::switch::normalized("VICTORY_RELAY").map_or(!cfg!(test), |v| v == "1" || v == "2") && !keeps())
 }
 
 /// The submission being prepared (its number among those started): what
@@ -1845,7 +1845,7 @@ unsafe fn copy_wide(src: *const u8, dst: *mut u8, len: usize) {
 pub(crate) fn wide_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     // On by default; `VICTORY_WIDE_BACK=0` turns it off.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_BACK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_WIDE_BACK"))
 }
 
 type Job = Box<dyn FnOnce() + Send>;
@@ -2737,7 +2737,7 @@ fn is_write_combined(start: u64, len: u64) -> bool {
 ///   see what shaders wrote through title memory.
 fn wc_no_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_NO_BACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_WC_NO_BACK"))
 }
 
 /// The smallest copy whose shader writes [`wc_no_back`] leaves on the card,
@@ -2777,7 +2777,7 @@ pub(crate) static WC_LEFT: AtomicU64 = AtomicU64::new(0);
 /// stay in the PC's memory.
 fn wc_bar() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WC_BAR").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_WC_BAR"))
 }
 
 /// The fewest bytes of a title buffer that [`wc_bar`] maps on the card
@@ -2857,7 +2857,7 @@ fn send_changed() -> bool {
         if crate::copystat::mode() != 0 {
             return false;
         }
-        std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0")
+        victory_formats::switch::on("VICTORY_SEND_CHANGED")
     })
 }
 
@@ -2877,7 +2877,7 @@ pub(crate) fn send_stats() -> [u64; 4] {
 /// stretch from the first changed byte to the last, as before).
 pub(crate) fn exact_back() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EXACT_BACK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_EXACT_BACK"))
 }
 
 /// Since the last frame-rate line: pieces put back by [`put_changed`], the
@@ -3336,7 +3336,7 @@ impl Drop for Shadow {
 /// wrote there since.
 fn keeps() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_SNAPSHOTS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_KEEP_SNAPSHOTS"))
 }
 
 /// Bytes of the snapshots kept, and the most that may be.
@@ -4753,7 +4753,7 @@ impl Shadow {
     /// title's that arrived between the refresh and the look.
     fn refresh_check(&self, from: usize, to: usize) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_CHECK").is_some_and(|v| v == "1")) {
+        if !*ON.get_or_init(|| victory_formats::switch::on("VICTORY_REFRESH_CHECK")) {
             return;
         }
         const SAMPLE: usize = 256;
@@ -5261,7 +5261,7 @@ impl Shadow {
     pub(crate) fn card_hash_size(&self) -> u64 {
         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
         let size = self.card.as_ref().map_or(self.len, |c| c.size);
-        if *OWN.get_or_init(|| std::env::var_os("VICTORY_CARD_HASH_LEN").is_none_or(|v| v != "0")) {
+        if *OWN.get_or_init(|| victory_formats::switch::default_on("VICTORY_CARD_HASH_LEN")) {
             self.len.next_multiple_of(16).min(size)
         } else {
             size
@@ -6143,7 +6143,7 @@ fn window_of(address: u64, end: u64, grid: u64) -> (u64, u64) {
 /// tail is that.
 fn tails() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WINDOW_TAILS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_WINDOW_TAILS"))
 }
 
 /// Tails begin on multiples of this. A longer tail is a new host buffer,

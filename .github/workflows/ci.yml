@@ -28,6 +28,35 @@ jobs:
         run: cargo clippy --workspace --all-targets --locked -- -D warnings
       - name: Clippy, diagnostics build
         run: cargo clippy --workspace --all-targets --all-features --locked -- -D warnings
-      # Includes xtask's repository_passes_policy, the asset-policy check.
+      # The tests load fox_bc7_entropy.dll and wombatvi_descriptor_live.dll
+      # (raw-dylib), built here with the same GNU UCRT toolchain as releases.
+      - uses: msys2/setup-msys2@v2
+        id: msys2
+        with:
+          msystem: UCRT64
+          update: false
+          install: >-
+            mingw-w64-ucrt-x86_64-gcc
+            mingw-w64-ucrt-x86_64-gcc-fortran
+            mingw-w64-ucrt-x86_64-cmake
+            mingw-w64-ucrt-x86_64-ninja
+      - name: Native DLLs
+        shell: msys2 {0}
+        run: |
+          out="$(cygpath -u "$RUNNER_TEMP")/native"
+          cmake -S . -B "$out" -G Ninja -DWOMBATVI_TEXTURE_SCHEDULER=ON
+          cmake --build "$out"
+          ctest --test-dir "$out" --output-on-failure
+      # Built in the native step (native/tools); runs here, where git is on PATH.
+      - name: Asset policy
+        shell: pwsh
+        run: |
+          & (Join-Path $env:RUNNER_TEMP 'native/native/tools/wombatvi_policy.exe')
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
       - name: Tests
-        run: cargo test --workspace --locked
+        shell: pwsh
+        run: |
+          $native = Join-Path $env:RUNNER_TEMP 'native'
+          $gcc = Join-Path '${{ steps.msys2.outputs.msys2-location }}' 'ucrt64/bin'
+          $env:Path = "$native;$native/native/descriptor_integration;$gcc;$env:Path"
+          cargo test --workspace --locked

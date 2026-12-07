@@ -4,7 +4,7 @@
 //! prepared images, shader caches, crash dumps) is as much "from the game"
 //! as the files themselves. Every tool that writes such output must call
 //! [`ensure_outside_repo`] on the destination first. The static half of the
-//! rule is `cargo xtask policy`, which checks what git tracks.
+//! rule is `wombatvi_policy` (native/tools), which checks what git tracks.
 
 use std::path::{Component, Path, PathBuf};
 

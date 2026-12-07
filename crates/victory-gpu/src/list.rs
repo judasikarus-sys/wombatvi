@@ -314,7 +314,7 @@ const IDLE_MOST: (usize, u64) = (512, 256 << 20);
 #[cfg(windows)]
 fn pools() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIST_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_LIST_POOL"))
 }
 
 /// A host list open for recording: one that has run, as a title's list is
@@ -1210,7 +1210,7 @@ extern "system" fn copy_texture_region(
         // with other textures' bytes wherever nothing was baked, runs n01 and
         // textures-1.)
         static OVER: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-        let over = *OVER.get_or_init(|| match std::env::var("VICTORY_COPY_OVER_TITLE").as_deref() {
+        let over = *OVER.get_or_init(|| match victory_formats::switch::normalized("VICTORY_COPY_OVER_TITLE").as_deref() {
             Ok("0") => 0,
             Ok("title") => 1,
             _ => 2,
@@ -1303,7 +1303,7 @@ fn read_back(
     use windows::core::Interface;
     const FOOTPRINT: u32 = 1;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_READ_BACK").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_READ_BACK")) {
         return Err("switched off");
     }
     if dst.kind != FOOTPRINT || src.kind == FOOTPRINT {
@@ -2097,7 +2097,7 @@ impl ValueWait {
             return true;
         }
         static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *ASK.get_or_init(|| std::env::var_os("VICTORY_WAIT_ASK").is_some_and(|v| v == "1"))
+        if *ASK.get_or_init(|| victory_formats::switch::on("VICTORY_WAIT_ASK"))
             && !crate::texture::committed(self.address as *const u8, bytes)
         {
             return true;
@@ -2300,7 +2300,7 @@ fn value_written(this: This, address: u64, value: u64) {
             });
         }
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_CUT_WRITES").is_some_and(|v| v == "1"))
+        if !*ON.get_or_init(|| victory_formats::switch::on("VICTORY_CUT_WRITES"))
             || !crate::queue::cuts()
         {
             return;

@@ -65,7 +65,7 @@ fn fatal_after_submit(what: &str) -> ! {
 #[test]
 #[ignore = "requires hardware DXR and the native scene DLL; run alone in a fresh process"]
 fn renderer_dxr_scene() {
-    assert!(victory_formats::switch::on("WOMBATVI_DXR"), "set WOMBATVI_DXR=1");
+    assert!(victory_formats::switch::on("WOMBATVI_DXR"), "set WOMBATVI_DXR=TILL");
     let host = host().expect("RTX.2: renderer host unavailable");
     assert!(!host.software, "RTX.2: software renderer is not a hardware pass");
     let mut tier = 0;
@@ -209,7 +209,7 @@ fn renderer_dxr_persistent_cache() { persistent_cache_case(1); }
 #[ignore = "requires hardware DXR; run alone in a fresh process"]
 fn renderer_dxr_budget_stress() { persistent_cache_case(4096); }
 fn persistent_cache_case(triangles: usize) {
-    assert!(victory_formats::switch::on("WOMBATVI_DXR"), "set WOMBATVI_DXR=1");
+    assert!(victory_formats::switch::on("WOMBATVI_DXR"), "set WOMBATVI_DXR=TILL");
     let host = host().expect("RTX.345 renderer unavailable");
     assert!(!host.software);
     let mut raw = std::ptr::null_mut();

@@ -29,9 +29,15 @@ pub(crate) fn host_texture(list: &HostList, resource: This, state: u32) -> Optio
 /// rules a compute shader's resource view has in the renderer.
 pub(crate) fn prepare_input(list: &HostList, resource: This) -> Option<()> {
     let texture = crate::resource::host_resource(resource)?;
-    let aliased = crate::resource::alias_of(resource).is_some_and(|source| crate::texture::alias(list, resource, source));
+    // As the renderer (`draw.rs`): a partial plan (RT.A3) after the upload.
+    let alias = crate::resource::alias_of(resource);
+    let complete = alias.as_ref().is_some_and(|a| a.complete);
+    let aliased = complete && alias.as_ref().is_some_and(|a| crate::texture::alias(list, resource, a));
     if !aliased && crate::texture::title_written(texture) {
         crate::texture::upload_from(list, resource, 0);
+    }
+    if !complete && let Some(a) = &alias {
+        crate::texture::alias(list, resource, a);
     }
     list.twin_use(resource, false, false);
     Some(())

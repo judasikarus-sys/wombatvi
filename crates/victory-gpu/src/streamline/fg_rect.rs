@@ -71,10 +71,10 @@ fn edge(text: &str) -> Result<Edge, String> {
     }
 }
 
-/// `VICTORY_FG_RECT`: empty, `0`, `off`: off; `auto`; `<top>,<bottom>`.
+/// `VICTORY_FG_RECT`: empty or an off value (`FRAN`, legacy `0`/`off`): off; `auto`; `<top>,<bottom>`.
 pub(crate) fn parse(text: &str) -> Result<Mode, String> {
     let text = text.trim();
-    if text.is_empty() || text == "0" || text.eq_ignore_ascii_case("off") {
+    if text.is_empty() || victory_formats::switch::value_off(text) {
         return Ok(Mode::Off);
     }
     if text.eq_ignore_ascii_case("auto") {
@@ -257,7 +257,7 @@ impl Bars {
             }),
             Err(_) => Mode::Off,
         };
-        let clear = std::env::var("VICTORY_FG_BARS_CLEAR").is_ok_and(|v| v.trim() == "1");
+        let clear = victory_formats::switch::on("VICTORY_FG_BARS_CLEAR");
         if mode != Mode::Off || clear {
             tracing::info!(?mode, clear, "FSR 3 frame generation: generation rectangle switches");
         }

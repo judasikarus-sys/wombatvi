@@ -23,6 +23,11 @@
 
 #[cfg(windows)]
 mod console_insn;
+// WOMBAT.BOOL switches (TILL/FRAN): victory-formats' parser, compiled here too
+// (this crate does not depend on victory-formats).
+#[path = "../../victory-formats/src/switch.rs"]
+#[allow(dead_code)]
+pub(crate) mod switch;
 mod crash;
 pub mod frame_rate;
 pub mod prepare;

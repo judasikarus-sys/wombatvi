@@ -425,7 +425,7 @@ impl Section {
         use std::sync::atomic::Ordering;
         use windows_sys::Win32::System::Memory::{FILE_MAP_WRITE, MapViewOfFile};
         static ON: LazyLock<bool> =
-            LazyLock::new(|| std::env::var_os("VICTORY_SECTION_WINDOW").is_none_or(|v| v != "0"));
+            LazyLock::new(|| victory_formats::switch::default_on("VICTORY_SECTION_WINDOW"));
         if !*ON || index + n > self.pages {
             return None;
         }
@@ -614,7 +614,7 @@ impl Shown {
 /// See [`pages_written`].
 pub(crate) fn stream_notice() -> bool {
     static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("VICTORY_STREAM_NOTICE").is_none_or(|v| v != "0"));
+        LazyLock::new(|| victory_formats::switch::default_on("VICTORY_STREAM_NOTICE"));
     *ON
 }
 
@@ -1116,7 +1116,7 @@ impl Drop for Costed {
 /// commit), twice: the title maps a page into its pool and then has the GPU
 /// map it into its tiled heap.
 fn lean() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_LEAN").is_none_or(|v| v != "0"));
+    static ON: LazyLock<bool> = LazyLock::new(|| victory_formats::switch::default_on("VICTORY_MAP_LEAN"));
     *ON
 }
 
@@ -1130,7 +1130,7 @@ pub(crate) fn lift_thread() {
         GetCurrentThread, GetThreadPriority, SetThreadPriority, THREAD_PRIORITY_ABOVE_NORMAL,
     };
     static ON: LazyLock<bool> =
-        LazyLock::new(|| std::env::var_os("VICTORY_STREAM_PRIORITY").is_none_or(|v| v != "0"));
+        LazyLock::new(|| victory_formats::switch::default_on("VICTORY_STREAM_PRIORITY"));
     if !*ON {
         return;
     }
@@ -1146,7 +1146,7 @@ pub(crate) fn lift_thread() {
 /// Renderer port 1 (`VICTORY_PORT_CONSTANTS=1`; the GPU side's half is
 /// `victory_gpu`'s `port`): read here for xmem's part, [`arrange`].
 fn port_on() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var("VICTORY_PORT_CONSTANTS").is_ok_and(|v| v.trim() == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| victory_formats::switch::on("VICTORY_PORT_CONSTANTS"));
     *ON
 }
 
@@ -1524,7 +1524,7 @@ fn runs_of(slices: &[Slice]) -> Vec<usize> {
 /// single page inside such a view unmaps all of it and maps the rest again
 /// (`unmap`), three calls where one page alone took one.
 fn alias_runs() -> bool {
-    static ON: LazyLock<bool> = LazyLock::new(|| std::env::var_os("VICTORY_MAP_RUNS").is_some_and(|v| v == "1"));
+    static ON: LazyLock<bool> = LazyLock::new(|| victory_formats::switch::on("VICTORY_MAP_RUNS"));
     *ON
 }
 
@@ -2179,7 +2179,7 @@ fn unmap(physical: &mut Physical, base: usize, len: usize) {
 /// maps as before too, and lets lazy views go as views of their own.
 fn lazy_views() -> bool {
     static ON: LazyLock<bool> = LazyLock::new(|| {
-        let on = std::env::var_os("VICTORY_LAZY_VIEWS").is_some_and(|v| v == "1");
+        let on = victory_formats::switch::on("VICTORY_LAZY_VIEWS");
         if on {
             victory_gpu::use_lazy_views(materialize);
             tracing::info!("title pages are mapped on the host when first touched (VICTORY_LAZY_VIEWS=1)");
@@ -2251,7 +2251,7 @@ const SOFT_COPIES: u8 = 2;
 /// side by side maps views of the host's.
 fn soft_views() -> u8 {
     static ON: LazyLock<u8> = LazyLock::new(|| {
-        let which = match std::env::var("VICTORY_SOFT_VIEWS").as_deref().map(str::trim) {
+        let which = match victory_formats::switch::normalized("VICTORY_SOFT_VIEWS").as_deref() {
             Ok("1") => SOFT_POOL | SOFT_COPIES,
             Ok("pool") => SOFT_POOL,
             Ok("copies") => SOFT_COPIES,
@@ -2781,7 +2781,7 @@ extern "system" fn title_virtual_protect(address: *const c_void, size: usize, pr
 pub(crate) fn module() -> HleModule {
     // (Asked of the environment here, not of [`soft_views`], which says what
     // it does to a log that is not open yet.)
-    let soft = std::env::var_os("VICTORY_SOFT_VIEWS").is_some_and(|v| v != "0");
+    let soft = victory_formats::switch::normalized("VICTORY_SOFT_VIEWS").is_ok_and(|v| v != "0");
     let asks = [
         crate::HleExport { name: "VirtualQuery", address: title_virtual_query as *const () as usize },
         crate::HleExport { name: "VirtualProtect", address: title_virtual_protect as *const () as usize },

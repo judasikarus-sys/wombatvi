@@ -84,13 +84,13 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     }
     static SKIP_RT_RESOLVE: OnceLock<bool> = OnceLock::new();
     let skip_rt = *SKIP_RT_RESOLVE.get_or_init(|| {
-        let builder = std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1");
+        let builder = victory_formats::switch::on("VICTORY_BVH_BUILDER");
         if builder {
             return false;
         }
         // Without BVH, ~1,000 hit-resolve shaders shade no hits while
         // clogging the cold compiler queue; skip unless VICTORY_RT_RESOLVE=1.
-        std::env::var_os("VICTORY_RT_RESOLVE").is_none_or(|v| v == "0")
+        !victory_formats::switch::on("VICTORY_RT_RESOLVE")
     });
     if skip_rt && named(shaders, RT_RESOLVE) {
         return Some("shades ray-tracing hits without BVH, left out");
@@ -103,7 +103,7 @@ fn left_out(shaders: &[Arc<Shader>]) -> Option<&'static str> {
     // as before.
     static SKIP_ACTIVATE_RAYS: OnceLock<bool> = OnceLock::new();
     let skip_activate =
-        *SKIP_ACTIVATE_RAYS.get_or_init(|| std::env::var_os("VICTORY_ACTIVATE_RAYS").is_some_and(|v| v == "0"));
+        *SKIP_ACTIVATE_RAYS.get_or_init(|| victory_formats::switch::off("VICTORY_ACTIVATE_RAYS"));
     if skip_activate && named(shaders, ACTIVATE_RAYS) {
         return Some("ray activation shader without BVH, left out");
     }
@@ -343,7 +343,7 @@ pub(crate) fn early(p: &Arc<Pending>) {
 /// On by default; `VICTORY_PIPELINE_WAIT_SHARED=0` counts as before.
 fn shared_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PIPELINE_WAIT_SHARED").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_PIPELINE_WAIT_SHARED"))
 }
 
 /// Waits for `p` while frame `frame` has budget left.
@@ -417,7 +417,7 @@ const MAKING: u8 = 3;
 fn slow_limit() -> usize {
     static LIMIT: OnceLock<usize> = OnceLock::new();
     *LIMIT.get_or_init(|| {
-        if std::env::var_os("VICTORY_PIPELINE_SLOW").is_some_and(|v| v == "0") {
+        if victory_formats::switch::off("VICTORY_PIPELINE_SLOW") {
             usize::MAX
         } else {
             (worker_count(None, std::thread::available_parallelism().map_or(2, |n| n.get())) / 4).max(1)
@@ -570,7 +570,7 @@ fn workers() -> bool {
                     // Below the title's own threads (loading, recording),
                     // and the streaming one, which is below normal itself
                     // (`VICTORY_PIPELINE_LOWEST=0`: level with it, as before).
-                    let lowest = !screens_only && std::env::var_os("VICTORY_PIPELINE_LOWEST").is_none_or(|v| v != "0");
+                    let lowest = !screens_only && victory_formats::switch::default_on("VICTORY_PIPELINE_LOWEST");
                     // SAFETY: a plain call on our own thread.
                     unsafe {
                         use windows::Win32::System::Threading::*;

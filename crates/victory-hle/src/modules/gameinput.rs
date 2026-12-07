@@ -347,7 +347,7 @@ fn merged(a: PadState, b: PadState) -> PadState {
 /// until the pad was off again. It also keeps a pad the host lists twice (its
 /// own slot and a remapper's) from being two players.
 fn one_pad() -> bool {
-    std::env::var_os("VICTORY_ONE_PAD").is_none_or(|v| v != "0")
+    victory_formats::switch::default_on("VICTORY_ONE_PAD")
 }
 
 #[repr(C)]
@@ -1380,7 +1380,7 @@ mod host {
         /// `VICTORY_HID_PADS` allows them.
         fn hid_pad(&mut self, slot: usize) -> Option<PadState> {
             static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-            if !*ON.get_or_init(|| std::env::var_os("VICTORY_HID_PADS").is_none_or(|v| v != "0")) {
+            if !*ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_HID_PADS")) {
                 return None;
             }
             let mut pad = self.hid.pad(slot)?;

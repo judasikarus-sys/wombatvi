@@ -2,9 +2,9 @@
 param(
     [string]$Game,
     [string]$CacheDir,
-    [ValidateSet('On', 'Off', 'TILL', 'FRAN', 'FRÅN')][string]$Backend = 'Off',
-    [ValidateSet('On', 'Off', 'TILL', 'FRAN', 'FRÅN')][string]$Preload = 'Off',
-    [ValidateSet('On', 'Off', 'TILL', 'FRAN', 'FRÅN')][string]$PreloadCache = 'Off',
+    [ValidateSet('TILL', 'FRAN', 'FRÅN', 'On', 'Off')][string]$Backend = 'FRAN',
+    [ValidateSet('TILL', 'FRAN', 'FRÅN', 'On', 'Off')][string]$Preload = 'FRAN',
+    [ValidateSet('TILL', 'FRAN', 'FRÅN', 'On', 'Off')][string]$PreloadCache = 'FRAN',
     [ValidateSet('1440', '3440', '1080to1440', '4k')][string]$Resolution = '1440',
     [ValidateSet('off', 'dlaa', 'quality', 'balanced', 'performance')][string]$Dlss = 'off',
     [switch]$SeriesS,
@@ -15,8 +15,8 @@ param(
     [switch]$NoPrepare,
     [switch]$Check,
     [ValidateRange(1, 256)][int]$PreloadWorkers = 8,
-    [ValidateSet('On', 'Off', 'TILL', 'FRAN', 'FRÅN')][string]$NativeDetile = 'Off',
-    [ValidateSet('On', 'Off', 'TILL', 'FRAN', 'FRÅN')][string]$RamOffload = 'Off',
+    [ValidateSet('TILL', 'FRAN', 'FRÅN', 'On', 'Off')][string]$NativeDetile = 'FRAN',
+    [ValidateSet('TILL', 'FRAN', 'FRÅN', 'On', 'Off')][string]$RamOffload = 'FRAN',
     [ValidateRange(1, 16)][int]$RamCacheGB = 16,
     [ValidateSet('Reference', 'Fortran')][string]$RamBackend = 'Reference',
     [switch]$RamStudy,
@@ -48,14 +48,20 @@ foreach ($path in $binary, $dll, $agility, $play) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing bundle file $path" }
 }
 $runtime = Join-Path $env:LOCALAPPDATA 'FoxhoundExperimental'
-# On/off parameters take On or Off (TILL, FRAN and FRÅN are still accepted).
-# The runtime is given 1 for on and 0 for off.
-function Test-On([string]$Value) { $Value -eq 'On' -or $Value -eq 'TILL' }
-function Get-OnOff([bool]$On) { if ($On) { 'on' } else { 'off' } }
-function Get-Bit([bool]$On) { if ($On) { '1' } else { '0' } }
+# WOMBAT.BOOL: on/off parameters take TILL or FRAN (FRÅN; legacy On/Off still
+# accepted), and WOMBATVI's switches are given TILL or FRAN. Upstream
+# switches below (VICTORY_THIN, VICTORY_TEXTURE_NO_WAIT, ...) keep the 1/0
+# their parsers read.
+$switchHelper = @((Join-Path $PSScriptRoot 'WombatSwitch.ps1'), (Join-Path $PSScriptRoot 'scripts/WombatSwitch.ps1')) |
+    Where-Object { Test-Path -LiteralPath $_ -PathType Leaf } | Select-Object -First 1
+if (-not $switchHelper) { throw 'Missing bundle file scripts/WombatSwitch.ps1' }
+. $switchHelper
+function Test-On([string]$Value) { [bool](ConvertFrom-WombatSwitch -Value $Value) }
+function Get-OnOff([bool]$On) { ConvertTo-WombatSwitch -On $On }
+function Get-Bit([bool]$On) { ConvertTo-WombatSwitch -On $On }
 $backendOn = (Test-On $Backend) -and -not $CompareBc7
 Write-Host "BC7 native $(Get-OnOff $backendOn)"
-if ($CompareBc7) { Write-Host 'BC7 compare on (Rust output)' }
+if ($CompareBc7) { Write-Host 'BC7 compare TILL (Rust output)' }
 $preloadOn = Test-On $Preload
 Write-Host "Hybrid preload $(Get-OnOff $preloadOn)"
 $nativeDetileOn = Test-On $NativeDetile
@@ -94,18 +100,18 @@ if ($RamStudy -or $ramOn) {
     $overrides.VICTORY_RAM_OFFLOAD = Get-Bit $ramOn
     $overrides.VICTORY_RAM_CACHE_GB = [string]$RamCacheGB
     $overrides.VICTORY_RAM_BACKEND = $RamBackend.ToUpperInvariant()
-    $overrides.VICTORY_RAM_STATS = '1'
+    $overrides.VICTORY_RAM_STATS = 'TILL'
     # Not read by the current runtime; kept so logs record the intended setting.
-    $overrides.VICTORY_RAM_PREFETCH = '0'
+    $overrides.VICTORY_RAM_PREFETCH = 'FRAN'
     $overrides.VICTORY_DSTORAGE_WORKERS = '12'
-    $overrides.VICTORY_NVME_OFFLOAD = '0'
+    $overrides.VICTORY_NVME_OFFLOAD = 'FRAN'
     $overrides.VICTORY_THIN = '1'
     $overrides.VICTORY_THIN_BAKE = '2'
     $overrides.VICTORY_TEXTURE_NO_WAIT = '0'
     $overrides.VICTORY_STREAMLINE_PRESENT = '1'
 }
 if ($preloadOn) { $overrides.VICTORY_PRELOAD_WORKERS = [string]$PreloadWorkers }
-if ($CompareBc7) { $overrides.VICTORY_BC7_COMPARE = '1' }
+if ($CompareBc7) { $overrides.VICTORY_BC7_COMPARE = 'TILL' }
 if ($CaptureBc7) {
     $overrides.VICTORY_BCPACK_SAMPLES = Join-Path $runtime ("bc7-captures/" + [guid]::NewGuid().ToString('N'))
     Write-Host "BCPack captures $($overrides.VICTORY_BCPACK_SAMPLES)"

@@ -10,21 +10,41 @@ set(CMAKE_INTERPROCEDURAL_OPTIMIZATION OFF)
 set(CMAKE_EXPORT_COMPILE_COMMANDS ON)
 set(DESC1_SOURCE "${CMAKE_CURRENT_SOURCE_DIR}/../descriptor_allocator" CACHE PATH "Validated DESC1 source")
 find_package(Threads REQUIRED)
+# RT.A3.F: Fortran guest texture layout engine. OFF builds a stub that
+# reports it unavailable (partial alias views then read title memory).
+option(WOMBATVI_FORTRAN_LAYOUT "Build the Fortran texture layout engine" ON)
+if(WOMBATVI_FORTRAN_LAYOUT)
+    enable_language(Fortran)
+    if(NOT CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
+        message(FATAL_ERROR "The texture layout engine requires GNU Fortran (or -DWOMBATVI_FORTRAN_LAYOUT=OFF).")
+    endif()
+    set(WTL_SOURCE ../texture_layout/texture_layout.f90)
+else()
+    set(WTL_SOURCE ../texture_layout/texture_layout_stub.cpp)
+endif()
+# RT.A1/A2: the texture ownership registry ships in the same mandatory DLL.
 add_library(wombatvi_descriptor_live SHARED allocator_live.cpp
-    ../descriptor_virtual/descriptor_virtual.cpp "${DESC1_SOURCE}/descriptor_allocator_amd64.S")
+    ../descriptor_virtual/descriptor_virtual.cpp "${DESC1_SOURCE}/descriptor_allocator_amd64.S"
+    ../texture_registry/texture_registry.cpp ${WTL_SOURCE}
+    ../texture_alias/texture_alias.cpp)
 set_target_properties(wombatvi_descriptor_live PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
 target_compile_definitions(wombatvi_descriptor_live PRIVATE WOMBATVI_DESC_EXPORTS)
-target_include_directories(wombatvi_descriptor_live PUBLIC "${DESC1_SOURCE}" "${CMAKE_CURRENT_SOURCE_DIR}/../descriptor_virtual")
+target_include_directories(wombatvi_descriptor_live PUBLIC "${DESC1_SOURCE}" "${CMAKE_CURRENT_SOURCE_DIR}/../descriptor_virtual"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../texture_registry" "${CMAKE_CURRENT_SOURCE_DIR}/../texture_layout"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../texture_alias")
 target_link_libraries(wombatvi_descriptor_live PRIVATE Threads::Threads)
 add_executable(desc5a_query_check query_check.cpp)
 add_executable(desc5a_allocator_check "${DESC1_SOURCE}/descriptor_allocator_check.cpp")
 add_executable(desc5bcd_virtual_check ../descriptor_virtual/descriptor_virtual_check.cpp)
 add_executable(desc5bcd_concurrent_check ../descriptor_virtual/descriptor_concurrent_check.cpp)
-foreach(t desc5a_query_check desc5a_allocator_check desc5bcd_virtual_check desc5bcd_concurrent_check)
+add_executable(rta_texture_registry_check ../texture_registry/texture_registry_check.cpp)
+add_executable(rta_texture_layout_check ../texture_layout/texture_layout_check.cpp)
+foreach(t desc5a_query_check desc5a_allocator_check desc5bcd_virtual_check desc5bcd_concurrent_check rta_texture_registry_check rta_texture_layout_check)
     target_link_libraries(${t} PRIVATE wombatvi_descriptor_live Threads::Threads)
 endforeach()
-foreach(t wombatvi_descriptor_live desc5a_query_check desc5a_allocator_check desc5bcd_virtual_check desc5bcd_concurrent_check)
-    target_compile_options(${t} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-O2;-fno-lto;-UNDEBUG;-Wall;-Wextra;-Werror>" "$<$<COMPILE_LANGUAGE:ASM>:-O2;-fno-lto>")
+foreach(t wombatvi_descriptor_live desc5a_query_check desc5a_allocator_check desc5bcd_virtual_check desc5bcd_concurrent_check rta_texture_registry_check rta_texture_layout_check)
+    target_compile_options(${t} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-O2;-fno-lto;-UNDEBUG;-Wall;-Wextra;-Werror>" "$<$<COMPILE_LANGUAGE:ASM>:-O2;-fno-lto>"
+        "$<$<COMPILE_LANGUAGE:Fortran>:-std=f2018;-O2;-fno-lto;-Wall;-Wextra;-Werror>")
     target_link_options(${t} PRIVATE -fno-lto)
 endforeach()
 include(CTest)
@@ -33,3 +53,6 @@ add_test(NAME desc5a_allocator COMMAND desc5a_allocator_check "${CMAKE_CURRENT_B
 
 add_test(NAME desc5bcd_virtual COMMAND desc5bcd_virtual_check)
 add_test(NAME desc5bcd_concurrent COMMAND desc5bcd_concurrent_check)
+add_test(NAME rta_texture_registry COMMAND rta_texture_registry_check)
+add_test(NAME rta_texture_layout COMMAND rta_texture_layout_check)
+set_tests_properties(rta_texture_layout PROPERTIES SKIP_RETURN_CODE 77)

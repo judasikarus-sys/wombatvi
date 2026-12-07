@@ -39,7 +39,7 @@ Converting them ahead of time from files is only a warm-up.
 | `victory-pipeline` | converter trait, content-addressed cache |
 | `victory-game` | the title-specific formats, build identities, hooks |
 | `apps/victory` | command-line front end |
-| `xtask` | asset-policy check, git hooks |
+| `native/tools` | asset-policy check (C; `scripts/install-hooks.ps1` installs the hook) |
 | `tests/fixtures/hle-probe` | a stand-in "title" (our own code) for loader tests |
 
 Everything except `victory-game` is platform-level and can be tested with

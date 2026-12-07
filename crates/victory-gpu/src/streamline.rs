@@ -94,7 +94,7 @@ impl Asked {
     /// The switches; an unknown mode or preset name is an error.
     pub fn from_env() -> Result<Self, String> {
         let var = |name: &str| std::env::var(name).ok();
-        let on = |name: &str| var(name).is_some_and(|v| v.trim() == "1");
+        let on = victory_formats::switch::on;
         let framegen = on("VICTORY_FRAMEGEN");
         let fsr_framegen = fsr::asked_from_env();
         let mode = match var("VICTORY_DLSS_MODE") {
@@ -118,9 +118,9 @@ impl Asked {
             dir: var("VICTORY_STREAMLINE_DIR").map_or_else(|| PathBuf::from(DEFAULT_DIR), PathBuf::from),
             jitter: plan::pair(var("VICTORY_DLSS_JITTER").as_deref()),
             mvec: plan::pair(var("VICTORY_DLSS_MV").as_deref()),
-            reactive: var("VICTORY_DLSS_REACTIVE").is_none_or(|v| v.trim() != "0"),
-            log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && v.trim() != "0").map(PathBuf::from),
-            hudless: var("VICTORY_FRAMEGEN_HUDLESS").is_none_or(|v| v.trim() != "0"),
+            reactive: victory_formats::switch::default_on("VICTORY_DLSS_REACTIVE"),
+            log_dir: var("VICTORY_STREAMLINE_LOG").filter(|v| !v.trim().is_empty() && !victory_formats::switch::value_off(v)).map(PathBuf::from),
+            hudless: victory_formats::switch::default_on("VICTORY_FRAMEGEN_HUDLESS"),
             present_hook: on("VICTORY_STREAMLINE_PRESENT"),
             fsr_framegen,
             fidelityfx_dir: fsr::dir_from_env(),
@@ -308,7 +308,7 @@ fn calls() -> std::sync::MutexGuard<'static, Calls> {
 /// present is the frame its markers are set for.
 fn title_markers() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FRAMEGEN_MARKERS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_FRAMEGEN_MARKERS"))
 }
 
 /// Of [`MARKED`], by the marker they keep.
@@ -594,7 +594,7 @@ fn unsafe_zeroed_requirements() -> abi::FeatureRequirements {
 /// Whether the switches turn the line of submissions on (frame generation
 /// presents from its thread, in order with the submissions).
 fn line_asked() -> bool {
-    let on = |name: &str| std::env::var_os(name).is_some_and(|v| v == "1");
+    let on = victory_formats::switch::on;
     on("VICTORY_THIN") || on("VICTORY_ASYNC_SUBMIT")
 }
 
@@ -1855,7 +1855,7 @@ static CHECK_DEVICE: AtomicBool = AtomicBool::new(false);
 /// 2.14.16). Nothing of Streamline is called afterwards.
 /// `VICTORY_CHECK_TEARDOWN=0`: left out.
 fn shut_down() -> Option<String> {
-    if !CHECK_DEVICE.load(Relaxed) || std::env::var("VICTORY_CHECK_TEARDOWN").is_ok_and(|v| v.trim() == "0") {
+    if !CHECK_DEVICE.load(Relaxed) || victory_formats::switch::off("VICTORY_CHECK_TEARDOWN") {
         return None;
     }
     let (sl, host) = (SL.get()?, crate::host::host()?);

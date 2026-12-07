@@ -27,7 +27,6 @@ There are **221,401 physical Rust lines in 249 files**, including tests, fixture
 | experimental-memory | 307 | — |
 | victory-pipeline | 277 | core |
 | victory-game | 243 | — |
-| xtask | 379 | — |
 | hle-probe fixture | 127 | Outside the host build |
 
 Direct external dependencies across the host are `anyhow`, `blake3`, `clap`, `memchr`, `mimalloc`, `object`, `opus-pure`, `serde`, `thiserror`, `toml`, `tracing`, `tracing-subscriber`, `walkdir`, `windows`, `windows-core`, `windows-sys`, and `zlib-rs`. Cargo.lock pins the full transitive graph. Reproduce the active graph with `cargo tree --offline --locked -p victory --features native-bc7,hybrid-preload --edges normal,build`.

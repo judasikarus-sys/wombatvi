@@ -28,7 +28,7 @@ In any form (files, string literals, fixtures, snapshots, docs):
 `crates/victory-formats/src/bcpack-tables.bin` (about 78 KB): the constant
 tables of the BCPack format. A BCPack stream cannot be decoded without
 exactly these tables, so they ship with the layer by the project owner's
-decision (2026-11-23), entered as an exception in `xtask/src/policy.rs`.
+decision (2026-11-23), entered as an exception in `native/tools/policy.c`.
 
 * The first 2,304 bytes, the 128 rANS probability models, are Microsoft's,
   published under the MIT licence in <https://github.com/microsoft/silicon-rans>
@@ -51,11 +51,11 @@ user's own copy), `test_titles`, and `cache_dir` for everything derived
 ## Enforcement
 
 1. `.gitignore` keeps common data types out of `git status`.
-2. `cargo xtask policy` (run by the pre-commit hook; install with
-   `cargo xtask install-hooks`) is an allowlist: files must have an allowed
+2. `wombatvi_policy` (native/tools/, built by CMake; run by the pre-commit
+   hook and CI; install with `scripts\install-hooks.ps1`) is an allowlist: files must have an allowed
    type, be under 640 KiB, contain no binary data or known binary
    signatures, and hold no long hex/base64 runs. Exceptions need an entry
-   with a reason in `xtask/src/policy.rs`.
+   with a reason in `native/tools/policy.c`.
 3. At runtime, everything that writes derived data calls
    `victory_core::ensure_outside_repo`.
 4. Tests that need real files take their paths from environment variables

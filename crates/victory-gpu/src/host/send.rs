@@ -24,7 +24,7 @@ use crate::shadow::Shadow;
 
 pub(super) fn own() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_OWN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_SEND_OWN"))
 }
 
 /// Runs up to this many bytes go as pairs.
@@ -57,7 +57,7 @@ pub(crate) fn goes_as_words(at: usize, len: usize) -> bool {
 /// same ([`crate::shadow::exact_back`]).
 pub(crate) fn words_under() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| own() && std::env::var_os("VICTORY_UNDER_WORDS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| own() && victory_formats::switch::default_on("VICTORY_UNDER_WORDS"))
 }
 
 const SCATTER: &str = r#"
@@ -133,7 +133,7 @@ fn kept() -> u64 {
 /// default.
 fn on_card() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_BAR").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_SEND_BAR"))
 }
 
 /// Whether submission send buffers use CPU write-back (`L0`) memory instead of
@@ -142,7 +142,7 @@ fn on_card() -> bool {
 /// write-back cached, so write-combined upload memory remains the default.
 fn writeback() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SEND_WB").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_SEND_WB"))
 }
 
 fn memory(host: &Host, size: u64) -> Option<Memory> {

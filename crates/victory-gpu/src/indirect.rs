@@ -278,7 +278,7 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 /// dispatch packets and group numbers are the same; D3D12 does not look at
 /// indirect counts. Other cards stay at 65,535.
 fn widest(amd: bool) -> u32 {
-    let on = std::env::var_os("VICTORY_INDIRECT_WIDE").is_none_or(|v| v != "0");
+    let on = victory_formats::switch::default_on("VICTORY_INDIRECT_WIDE");
     if amd && on { 1 << 20 } else { 65_535 }
 }
 
@@ -305,7 +305,7 @@ pub(crate) fn vendor(device: &ID3D12Device) -> Option<u32> {
 /// (`VICTORY_INDIRECT_REST=1`; off by default so one oversized record takes
 /// nothing and later valid draws still run).
 fn rest() -> u32 {
-    u32::from(std::env::var("VICTORY_INDIRECT_REST").is_ok_and(|v| v == "1"))
+    u32::from(victory_formats::switch::on("VICTORY_INDIRECT_REST"))
 }
 
 /// The clamp compiled from `source` (ours, or in the benchmark the one it
@@ -1152,7 +1152,7 @@ void main() {
     #[test]
     #[ignore]
     fn raw_loads_past_views() {
-        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
+        let Some(mut gpu) = WarpHarness::on(victory_formats::switch::on("VICTORY_BENCH_WARP")) else {
             return;
         };
         const SOURCE: &str = r#"
@@ -1322,7 +1322,7 @@ void main(uint3 id : SV_DispatchThreadID, uint g : SV_GroupIndex) {
     #[test]
     #[ignore]
     fn descriptors_written_under_readers() {
-        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
+        let Some(mut gpu) = WarpHarness::on(victory_formats::switch::on("VICTORY_BENCH_WARP")) else {
             return;
         };
         let seconds = std::env::var("VICTORY_BENCH_S").ok().and_then(|v| v.parse().ok()).unwrap_or(5u64);
@@ -1565,7 +1565,7 @@ void main(uint3 g : SV_GroupID, uint i : SV_GroupIndex) {
     #[test]
     #[ignore]
     fn textures_read_in_another_dimension() {
-        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
+        let Some(mut gpu) = WarpHarness::on(victory_formats::switch::on("VICTORY_BENCH_WARP")) else {
             return;
         };
         const SOURCE: &str = r#"
@@ -1727,7 +1727,7 @@ void main(uint3 t : SV_DispatchThreadID) {
     #[test]
     #[ignore]
     fn loads_far_outside_views() {
-        let Some(mut gpu) = WarpHarness::on(std::env::var_os("VICTORY_BENCH_WARP").is_some()) else {
+        let Some(mut gpu) = WarpHarness::on(victory_formats::switch::on("VICTORY_BENCH_WARP")) else {
             return;
         };
         const SOURCE: &str = r#"

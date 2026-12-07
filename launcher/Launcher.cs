@@ -658,19 +658,21 @@ namespace Foxhound
             string textureRam = s.Get("texture_ram", "off");
             if (textureRam == "4" || textureRam == "8" || textureRam == "16")
             {
-                env["VICTORY_RAM_OFFLOAD"] = "1";
+                // WOMBAT.BOOL: WOMBATVI's switches take TILL/FRAN; the upstream
+                // ones (VICTORY_THIN, VICTORY_TEXTURE_NO_WAIT, ...) keep 1/0.
+                env["VICTORY_RAM_OFFLOAD"] = "TILL";
                 env["VICTORY_RAM_CACHE_GB"] = textureRam;
-                env["VICTORY_RAM_STATS"] = "1";
+                env["VICTORY_RAM_STATS"] = "TILL";
                 // Not read by the current runtime; kept so logs record the intended setting.
-                env["VICTORY_RAM_PREFETCH"] = "0";
-                env["VICTORY_NVME_OFFLOAD"] = "0";
-                env["VICTORY_HYBRID_PRELOAD"] = "0";
-                env["VICTORY_PRELOAD_CACHE"] = "0";
+                env["VICTORY_RAM_PREFETCH"] = "FRAN";
+                env["VICTORY_NVME_OFFLOAD"] = "FRAN";
+                env["VICTORY_HYBRID_PRELOAD"] = "FRAN";
+                env["VICTORY_PRELOAD_CACHE"] = "FRAN";
                 env["VICTORY_THIN"] = "1";
                 env["VICTORY_THIN_BAKE"] = "2";
                 env["VICTORY_TEXTURE_NO_WAIT"] = "0";
             }
-            env["VICTORY_NATIVE_DETILE"] = s.Get("native_detile", "off") == "on" ? "1" : "0";
+            env["VICTORY_NATIVE_DETILE"] = s.Get("native_detile", "off") == "on" ? "TILL" : "FRAN";
             foreach (string raw in s.Get("extra", "").Split('\n'))
             {
                 string line = raw.Trim();

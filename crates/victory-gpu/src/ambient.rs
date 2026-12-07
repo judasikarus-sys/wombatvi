@@ -233,7 +233,7 @@ fn specular() -> Option<Specular> {
 /// it: shortcut, no albedo to tell the two apart.
 fn once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_AMBIENT_ONCE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_AMBIENT_ONCE"))
 }
 
 /// The most the air scatters, as a multiple of the light around

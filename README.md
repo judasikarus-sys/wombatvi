@@ -195,14 +195,25 @@ WOMBATVI currently retains inherited `VICTORY_` environment variables and experi
 | `VICTORY_DLSS_MODE` | DLSS operating mode |
 | `VICTORY_STREAMLINE_DIR` | External Streamline SDK location |
 
-### On/off switches
+### On/off switches (WOMBAT.BOOL)
 
-Experimental on/off switches (`VICTORY_BC7_NATIVE`, `VICTORY_BC7_COMPARE`, `VICTORY_HYBRID_PRELOAD`, `VICTORY_PRELOAD_CACHE`, `VICTORY_NATIVE_DETILE`/`WOMBATVI_NATIVE`, `VICTORY_RAM_OFFLOAD`/`WOMBATVI_RAM_OFFLOAD`, `VICTORY_RAM_STATS`, `VICTORY_NATIVE_RESIDENCY`, `VICTORY_TEXTURE_SCHEDULER_SHADOW`, `WOMBATVI_DXR`) share one parser, `victory_formats::switch`:
+WOMBATVI's on/off switches use `TILL` (on) and `FRAN` (off; `FRÅN` is accepted too). Case and surrounding spaces are ignored. They are `VICTORY_BC7_NATIVE`, `VICTORY_BC7_COMPARE`, `VICTORY_HYBRID_PRELOAD`, `VICTORY_PRELOAD_CACHE`, `VICTORY_NATIVE_DETILE`/`WOMBATVI_NATIVE`, `VICTORY_RAM_OFFLOAD`/`WOMBATVI_RAM_OFFLOAD`, `VICTORY_RAM_STATS`, `VICTORY_NATIVE_RESIDENCY`, `VICTORY_TEXTURE_SCHEDULER_SHADOW`, `VICTORY_TEXTURE_DIRECT_WATCHED`, `VICTORY_TEXTURE_REFRESH_PROFILE`, `VICTORY_GUEST_MAP`, `VICTORY_ALIAS_PLAN` (on unless `FRAN`) and `WOMBATVI_DXR`.
 
-- On: `1`, `on`, `true`, `yes`.
-- Off: `0`, `off`, `false`, `no`, unset, or anything unrecognised.
+- On: `TILL`. Off: `FRAN` or `FRÅN`. Unset or empty: the switch's default.
+- Legacy values still work but are not for new configurations: `1`/`0`, `on`/`off`, `true`/`false`, `yes`/`no`.
+- Any other value is rejected: it is reported once (on the console and in the log) and the switch keeps its default.
 
-Case and surrounding spaces are ignored. The older `TILL` (on) and `FRAN`/`FRÅN` (off) values are still accepted. Other `VICTORY_*` switches have their own parsers; check the implementation before relying on values other than `1` and `0`.
+The same rules are implemented in `victory_formats::switch` (Rust), `native/common/wombat_switch.h` (C/C++) and `scripts/WombatSwitch.ps1` (PowerShell). The launchers write `TILL`/`FRAN` for these switches.
+
+Since WOMBAT.BOOL.2 the inherited upstream `VICTORY_*` on/off switches are read by the same parser, so `FRAN`/`FRÅN` never turn one on and their documented `1`/`0` values keep their meaning. The launchers still write `1`/`0` for them. Fallback behaviour:
+
+- A rejected value leaves the switch at its default: off for most switches, on for those that are on unless turned off. Upstream, any value other than `0` (`2`, `x`, `FRAN`) turned many of these on. Such a value is now reported and has no effect.
+- Values are trimmed, so ` 0` is off (upstream read it as on).
+- A switch that upstream turned on merely by being set (for example `VICTORY_D3D12_DEBUG`, `VICTORY_GPU_TIMING`, `VICTORY_CAPTURE_WORLD`) now needs an on value.
+- `VICTORY_ROOT_SRV_DIRECT`: `TILL` (legacy `1`) selects root descriptors. `FRAN` keeps the bounded default; upstream, any set value selected root descriptors.
+- Multistate and numeric settings keep their own values and are never rejected. Examples: `VICTORY_STALE_TEXTURES`, `VICTORY_LATE_WAIT`, `VICTORY_PAGE_WRITES`, `VICTORY_DEPTH_TWINS=stencil`, `VICTORY_D3D12_DRED=light`, `VICTORY_WALLS_TRACE=2`, `VICTORY_RELAY=2`, `VICTORY_GUARD_REST=<µs>`, `VICTORY_HDR_INFO=<a,b,c>`, `VICTORY_FG_RECT`. `TILL`/`FRAN` stand for their `1`/`0` arms there. Purely numeric or text settings (`VICTORY_TEXTURE_BUDGET_MB`, `VICTORY_REPLAY_STEPS`, `VICTORY_REPLAY_VENDOR`, `VICTORY_HELPER_PRIORITY`, ...) are unchanged.
+
+Compatibility with older builds, checked from source at commits f0d17fe, a97f785 and 82a7d07: those builds read the launcher-written WOMBATVI switches as on only for `TILL` (82a7d07 also for `1`/`on`/`true`/`yes`), and as off for everything else. `TILL`/`FRAN` therefore mean the same to them. Legacy `1` does not turn these switches on before 82a7d07, so use `TILL`.
 
 ## NVIDIA Streamline setup
 

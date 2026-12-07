@@ -310,7 +310,7 @@ fn live() -> std::sync::MutexGuard<'static, Option<Live>> {
 
 /// `VICTORY_FSR_FRAMEGEN=1`.
 pub(crate) fn asked_from_env() -> bool {
-    std::env::var("VICTORY_FSR_FRAMEGEN").is_ok_and(|v| v.trim() == "1")
+    victory_formats::switch::on("VICTORY_FSR_FRAMEGEN")
 }
 
 /// `VICTORY_FIDELITYFX_DIR`, or a `fidelityfx` folder beside our exe.
@@ -459,7 +459,7 @@ pub(crate) fn swap_chain(
     SWAP_CHAIN.store(true, Release);
     // The colour without the interface is copied in front of the title's interface composite, as for DLSS
     // Frame Generation (`VICTORY_FRAMEGEN_HUDLESS=0`: not).
-    let hudless = std::env::var("VICTORY_FRAMEGEN_HUDLESS").map_or(true, |v| v.trim() != "0");
+    let hudless = victory_formats::switch::default_on("VICTORY_FRAMEGEN_HUDLESS");
     super::HUDLESS_WANTED.store(hudless, Release);
     tracing::info!(
         width = desc.Width,
@@ -788,7 +788,7 @@ fn create_flags(camera: &plan::Camera, format: DXGI_FORMAT) -> u32 {
 fn debug_flags() -> u32 {
     static FLAGS: OnceLock<u32> = OnceLock::new();
     *FLAGS.get_or_init(|| {
-        if std::env::var("VICTORY_FSR_FRAMEGEN_DEBUG").is_ok_and(|v| v.trim() == "1") {
+        if victory_formats::switch::on("VICTORY_FSR_FRAMEGEN_DEBUG") {
             FG_DRAW_DEBUG_TEAR_LINES | FG_DRAW_DEBUG_PACING_LINES
         } else {
             0

@@ -1,0 +1,268 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
+// Test vectors from crates/victory-formats/src/texture.rs (upstream,
+// GPL-3.0-or-later; addrlib-derived, MIT notice in texture_layout.f90).
+// RT.A5: unit tests of the Fortran layout engine. Layouts and element
+// addresses against AMD addrlib (the vectors of victory-formats'
+// `layouts_match_addrlib`, hand-checked tail and volume addresses), then
+// named alias plans, then a randomized check that every MATCHED plan entry
+// is element-for-element identical and every OUTSIDE one disjoint, using
+// the engine's own addressing as the brute-force model.
+#include "texture_layout.h"
+
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <random>
+#include <set>
+#include <vector>
+
+static int failures;
+#define CHECK(c)                                                                  \
+    do {                                                                          \
+        if (!(c)) {                                                               \
+            std::fprintf(stderr, "%s:%d: CHECK(%s) failed\n", __FILE__, __LINE__, #c); \
+            ++failures;                                                           \
+        }                                                                         \
+    } while (0)
+
+static wtl_desc desc(uint32_t dim, uint32_t w, uint32_t h, uint32_t d, uint32_t mips, uint32_t bpe, uint32_t blk,
+                     uint32_t swizzle, uint32_t samples = 1) {
+    return wtl_desc{dim, w, h, d, mips, bpe, blk, samples, swizzle, 0};
+}
+
+static wtl_layout layout(const wtl_desc &d) {
+    wtl_layout l;
+    std::memset(&l, 0xcd, sizeof l);
+    int rc = wombatvi_wtl_layout_v1(&d, &l);
+    CHECK(rc == WTL_OK);
+    return l;
+}
+
+static int64_t at(const wtl_layout &l, int mip, int x, int y, int z) {
+    int64_t a = -1;
+    int rc = wombatvi_wtl_offset_v1(&l, mip, x, y, z, &a);
+    return rc == WTL_OK ? a : rc;
+}
+
+static uint32_t slices_of(const wtl_layout &l, int mip) {
+    return l.desc.dimension == 3 ? l.mip[mip].depth : l.slices;
+}
+
+static void addrlib() {
+    struct Case { uint32_t sw, dim, bpe, blk, w, h, d, mips; uint64_t size; uint32_t tail; uint64_t hash; };
+    static const Case cases[] = {
+        {1, 2, 1, 1, 83, 31, 1, 6, 5120, 6, 0x435e9cad96ffdd81ull},
+        {2, 2, 16, 4, 109, 71, 1, 6, 13824, 6, 0xbc2bb84fc5287cb3ull},
+        {5, 2, 8, 1, 250, 175, 1, 8, 495616, 4, 0x1e8772404dcdc56eull},
+        {5, 2, 16, 1, 70, 70, 3, 4, 479232, 4, 0xf9486d1d511cd75cull},
+        {6, 2, 1, 1, 33, 17, 1, 6, 8192, 1, 0xaae10e3f15a1892eull},
+        {9, 2, 2, 1, 40, 9, 1, 3, 65536, 0, 0xf7a37fe641c2d565ull},
+        {9, 2, 4, 1, 100, 60, 6, 7, 786432, 1, 0xe6b750a0b65e09a3ull},
+        {9, 2, 8, 1, 65, 33, 1, 7, 131072, 1, 0xdf0a7ddb9b9341eeull},
+        {10, 2, 16, 4, 256, 256, 1, 9, 131072, 1, 0xe569763003d83e28ull},
+        {10, 2, 4, 1, 100, 60, 1, 7, 131072, 1, 0xb1db1641adaf77a6ull},
+        {10, 2, 1, 1, 255, 129, 2, 8, 262144, 1, 0xd70642f59a015115ull},
+        {0, 2, 4, 1, 30, 20, 1, 5, 10240, 5, 0x819a9c1281e640f2ull},
+        {0, 2, 2, 1, 17, 9, 3, 5, 15360, 5, 0xbf1a74f17803df62ull},
+        {0, 1, 4, 1, 1000, 1, 1, 10, 9216, 10, 0xd37ef9aca5decab4ull},
+        {5, 3, 4, 1, 64, 32, 16, 7, 188416, 3, 0xf06bd42a718390e6ull},
+        {5, 3, 4, 1, 4, 4, 16, 5, 8192, 0, 0xbf87001bad72d375ull},
+        {5, 3, 1, 1, 1, 1, 17, 2, 8192, 0, 0xcdf44ee333e5e03dull},
+        {9, 3, 4, 1, 16, 16, 64, 4, 262144, 0, 0x5d1aa7afc371e8e5ull},
+        {9, 3, 1, 1, 8, 8, 128, 4, 262144, 0, 0x8fecf01065426225ull},
+        {9, 3, 16, 1, 33, 17, 40, 6, 1966080, 3, 0xec9cfd44b89c2fd5ull},
+        {0, 3, 4, 1, 9, 7, 5, 3, 16640, 3, 0x6d5b351d4a3d7b5aull},
+    };
+    for (const Case &c : cases) {
+        wtl_layout l = layout(desc(c.dim, c.w, c.h, c.d, c.mips, c.bpe, c.blk, c.sw));
+        uint64_t h = 0xcbf29ce484222325ull;
+        bool ok = true;
+        for (uint32_t mip = 0; mip < l.mips; ++mip)
+            for (uint32_t z = 0; z < slices_of(l, mip); ++z)
+                for (uint32_t y = 0; y < l.mip[mip].height; ++y)
+                    for (uint32_t x = 0; x < l.mip[mip].width; ++x) {
+                        int64_t a = at(l, mip, x, y, z);
+                        ok &= a >= 0;
+                        for (int b = 0; b < 8; ++b) h = (h ^ ((uint64_t(a) >> (8 * b)) & 0xff)) * 0x100000001b3ull;
+                    }
+        CHECK(ok);
+        CHECK(l.size == c.size);
+        CHECK(l.first_tail_mip == c.tail);
+        if (h != c.hash) std::fprintf(stderr, "addrlib hash: sw %u %ux%ux%u\n", c.sw, c.w, c.h, c.d);
+        CHECK(h == c.hash);
+    }
+}
+
+static void hand_checked() {
+    // 256x256 BC7 in 64 KiB D: one tail block for mips 1-8, then mip 0.
+    wtl_layout l = layout(desc(2, 64, 64, 1, 9, 16, 1, 10));
+    CHECK(l.first_tail_mip == 1 && l.size == 2 * 65536 && l.mip[0].offset == 65536);
+    CHECK(l.mip[1].in_tail == 1 && l.mip[1].tail_offset == 32768 && l.mip[1].tail_x == 32 && l.mip[1].tail_y == 0);
+    CHECK(at(l, 1, 0, 0, 0) == 32768);
+    l = layout(desc(2, 64, 64, 1, 9, 16, 1, 5));
+    CHECK(l.first_tail_mip == 3 && l.mip[2].offset == 4096 && l.mip[1].offset == 8192 && l.mip[0].offset == 8192 + 16384);
+    // Deep volume: every slab's tail holds the chain.
+    l = layout(desc(3, 16, 16, 64, 4, 4, 1, 9));
+    CHECK(l.block[0] == 32 && l.block[1] == 32 && l.block[2] == 16 && l.first_tail_mip == 0 && l.size == 4 * 65536);
+    const int64_t v[][5] = {{0, 0, 0, 0, 32768}, {0, 0, 0, 15, 42128}, {0, 0, 0, 16, 65536 + 32768},
+        {0, 15, 15, 63, 3 * 65536 + 49148}, {1, 0, 0, 0, 16384}, {1, 0, 0, 16, 65536 + 16384},
+        {1, 0, 0, 31, 65536 + 25744}, {2, 0, 0, 0, 4096}, {3, 1, 1, 7, 3740}};
+    for (const auto &e : v) CHECK(at(l, int(e[0]), int(e[1]), int(e[2]), int(e[3])) == e[4]);
+    // Smaller mips need only the start; slices make it the whole texture.
+    l = layout(desc(2, 1024, 1024, 1, 9, 8, 4, 5));
+    CHECK(wombatvi_wtl_bytes_from_v1(&l, 0) == int64_t(l.size));
+    for (int m = 1; m < 9; ++m) CHECK(wombatvi_wtl_bytes_from_v1(&l, m) <= wombatvi_wtl_bytes_from_v1(&l, m - 1));
+    CHECK(wombatvi_wtl_bytes_from_v1(&l, 3) * 4 < int64_t(l.size));
+    l = layout(desc(2, 1024, 1024, 2, 9, 8, 4, 5));
+    CHECK(wombatvi_wtl_bytes_from_v1(&l, 4) == int64_t(l.size));
+    // Refusals.
+    wtl_layout bad;
+    wtl_desc d = desc(2, 0, 1, 1, 1, 4, 1, 9);
+    CHECK(wombatvi_wtl_layout_v1(&d, &bad) == WTL_INVALID);
+    d = desc(3, 8, 8, 8, 1, 4, 1, 10); // 3D D mode
+    CHECK(wombatvi_wtl_layout_v1(&d, &bad) == WTL_INVALID);
+    d = desc(2, 8, 8, 1, 2, 4, 1, 9, 4); // MSAA with mips
+    CHECK(wombatvi_wtl_layout_v1(&d, &bad) == WTL_INVALID);
+    l = layout(desc(2, 64, 64, 1, 1, 4, 1, 27)); // R_X: valid, not addressable
+    CHECK(l.pattern == -1 && at(l, 0, 0, 0, 0) == WTL_UNSUPPORTED && at(l, 0, 64, 0, 0) == WTL_INVALID);
+}
+
+static std::vector<wtl_copy> plan(const wtl_layout &t, int64_t ts, const wtl_layout &v, int64_t vs, int *matched) {
+    int32_t count = 0;
+    CHECK(wombatvi_wtl_plan_v1(&t, ts, &v, vs, nullptr, 0, &count) == WTL_CAPACITY || count == 0);
+    std::vector<wtl_copy> out(count);
+    *matched = wombatvi_wtl_plan_v1(&t, ts, &v, vs, out.data(), count, &count);
+    return out;
+}
+
+static void named_plans() {
+    int matched = 0;
+    // A view with fewer levels at the target's address: view mip i is
+    // target mip i + 1 (both in the tail block), never mip i.
+    wtl_layout t = layout(desc(2, 256, 256, 1, 9, 16, 4, 10));
+    wtl_layout v = layout(desc(2, 128, 128, 1, 8, 16, 4, 10));
+    auto p = plan(t, 0x10000, v, 0x10000, &matched);
+    CHECK(matched == 8 && p.size() == 8);
+    for (uint32_t i = 0; i < p.size(); ++i) CHECK(p[i].status == WTL_MATCHED && p[i].target_subresource == int32_t(i + 1));
+    // One slice of an array, placed at that slice.
+    t = layout(desc(2, 64, 64, 6, 7, 4, 1, 9));
+    v = layout(desc(2, 64, 64, 1, 7, 4, 1, 9));
+    p = plan(t, 0, v, 3 * int64_t(t.slice_size), &matched);
+    CHECK(matched == 7);
+    for (uint32_t i = 0; i < p.size(); ++i) CHECK(p[i].target_subresource == int32_t(i + 3 * 7));
+    // Two slices from slice 4 with their two smallest levels.
+    v = layout(desc(2, 2, 2, 2, 2, 4, 1, 9));
+    p = plan(t, 0, v, 4 * int64_t(t.slice_size), &matched);
+    CHECK(p.size() == 4);
+    // Other swizzle over the same bytes: the large mips have no
+    // bit-preserving copy; S and D coincide on the smallest ones (checked
+    // element by element), which do match.
+    v = layout(desc(2, 64, 64, 1, 7, 4, 1, 10));
+    p = plan(t, 0, v, 0, &matched);
+    CHECK(matched > 0 && matched < 7);
+    for (int i = 0; i < 3; ++i) CHECK(p[i].status == WTL_CONFLICT && p[i].target_subresource >= 0);
+    for (auto &e : p)
+        if (e.status == WTL_MATCHED) {
+            uint32_t m = e.view_subresource;
+            for (uint32_t y = 0; y < v.mip[m].height; ++y)
+                for (uint32_t x = 0; x < v.mip[m].width; ++x) CHECK(at(v, m, x, y, 0) == at(t, e.target_subresource, x, y, 0));
+        }
+    // Beyond the target.
+    v = layout(desc(2, 64, 64, 1, 7, 4, 1, 9));
+    p = plan(t, 0, v, int64_t(t.size), &matched);
+    CHECK(matched == 0);
+    for (auto &e : p) CHECK(e.status == WTL_OUTSIDE && e.target_subresource == -1);
+    // XOR modes: only the same slice at the same address.
+    t = layout(desc(2, 128, 128, 2, 1, 4, 1, 27));
+    v = layout(desc(2, 128, 128, 2, 1, 4, 1, 27));
+    p = plan(t, 0, v, 0, &matched);
+    CHECK(matched == 2 && p[1].target_subresource == 1);
+    v = layout(desc(2, 128, 128, 1, 1, 4, 1, 27));
+    p = plan(t, 0, v, int64_t(t.slice_size), &matched);
+    CHECK(matched == 0 && p[0].status == WTL_CONFLICT);
+    // 3D: identical only.
+    t = layout(desc(3, 32, 32, 32, 3, 4, 1, 9));
+    p = plan(t, 0, t, 0, &matched);
+    CHECK(matched == 3);
+    v = layout(desc(3, 16, 16, 16, 2, 4, 1, 9));
+    p = plan(t, 0, v, 0, &matched);
+    CHECK(matched == 0 && p[0].status == WTL_SUB_UNSUPPORTED);
+    // Batch equals one by one.
+    wtl_desc ds[3] = {desc(2, 64, 64, 1, 7, 4, 1, 9), desc(2, 0, 1, 1, 1, 4, 1, 9), desc(1, 300, 1, 4, 3, 2, 1, 0)};
+    wtl_layout ls[3];
+    int32_t st[3];
+    CHECK(wombatvi_wtl_layout_batch_v1(3, ds, ls, st) == 2);
+    CHECK(st[0] == 0 && st[1] == WTL_INVALID && st[2] == 0);
+    wtl_layout one = layout(ds[2]);
+    CHECK(std::memcmp(&one, &ls[2], sizeof one) == 0);
+}
+
+// Randomized: MATCHED means the same element bytes, OUTSIDE disjoint bytes.
+static void randomized() {
+    std::mt19937_64 rng(0x5eed1234);
+    auto pick = [&](std::initializer_list<uint32_t> s) { return *(s.begin() + rng() % s.size()); };
+    int pairs = 0, matched_total = 0;
+    for (int iter = 0; iter < 3000; ++iter) {
+        uint32_t sw = pick({0, 1, 2, 5, 6, 9, 10});
+        uint32_t bpe = pick({1, 2, 4, 8, 16}), blk = pick({1, 4});
+        uint32_t w = 1 + rng() % 70, h = 1 + rng() % 70, d = 1 + rng() % 4;
+        auto mk = [&](uint32_t ww, uint32_t hh, uint32_t dd, uint32_t mm) {
+            wtl_desc x = desc(2, ww, hh, dd, mm, bpe, blk, sw);
+            wtl_layout l;
+            return std::pair{wombatvi_wtl_layout_v1(&x, &l) == WTL_OK, l};
+        };
+        auto [ok_t, t] = mk(w, h, d, 1 + rng() % 7);
+        if (!ok_t) continue;
+        // A view: a smaller chain and/or slice range at a related address.
+        uint32_t shift = rng() % 3;
+        auto [ok_v, v] = mk(std::max(w >> shift, 1u), std::max(h >> shift, 1u), 1 + rng() % d, 1 + rng() % 5);
+        if (!ok_v) continue;
+        int64_t ts = 0x40000;
+        int64_t vs = ts + int64_t(rng() % 3 == 0 ? (rng() % d) * t.slice_size : (rng() % 4) * t.alignment);
+        int matched = 0;
+        auto p = plan(t, ts, v, vs, &matched);
+        ++pairs;
+        matched_total += matched;
+        std::set<int64_t> target_bytes;
+        for (uint32_t m = 0; m < t.mips; ++m)
+            for (uint32_t z = 0; z < t.slices; ++z)
+                for (uint32_t y = 0; y < t.mip[m].height; ++y)
+                    for (uint32_t x = 0; x < t.mip[m].width; ++x)
+                        for (uint32_t b = 0; b < bpe; ++b) target_bytes.insert(ts + at(t, m, x, y, z) + b);
+        for (const wtl_copy &e : p) {
+            uint32_t vm = e.view_subresource % v.mips, vz = e.view_subresource / v.mips;
+            if (e.status == WTL_MATCHED) {
+                uint32_t tm = uint32_t(e.target_subresource) % t.mips, tz = uint32_t(e.target_subresource) / t.mips;
+                bool same = v.mip[vm].width == t.mip[tm].width && v.mip[vm].height == t.mip[tm].height;
+                for (uint32_t y = 0; same && y < v.mip[vm].height; ++y)
+                    for (uint32_t x = 0; same && x < v.mip[vm].width; ++x)
+                        same = vs + at(v, vm, x, y, vz) == ts + at(t, tm, x, y, tz);
+                CHECK(same);
+            } else if (e.status == WTL_OUTSIDE) {
+                bool disjoint = true;
+                for (uint32_t y = 0; disjoint && y < v.mip[vm].height; ++y)
+                    for (uint32_t x = 0; disjoint && x < v.mip[vm].width; ++x)
+                        disjoint = !target_bytes.count(vs + at(v, vm, x, y, vz));
+                CHECK(disjoint);
+            } else {
+                CHECK(e.status == WTL_CONFLICT);
+            }
+        }
+    }
+    std::printf("randomized plans: %d pairs, %d matched subresources\n", pairs, matched_total);
+    CHECK(pairs > 1000 && matched_total > 500);
+}
+
+int main() {
+    if (!wombatvi_wtl_available_v1()) {
+        std::puts("texture layout engine not built (WOMBATVI_FORTRAN_LAYOUT=OFF)");
+        return 77;
+    }
+    addrlib();
+    hand_checked();
+    named_plans();
+    randomized();
+    if (failures) std::fprintf(stderr, "%d failures\n", failures);
+    else std::puts("texture layout: all checks passed");
+    return failures ? 1 : 0;
+}

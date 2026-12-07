@@ -83,7 +83,7 @@ pub(crate) static SAVED: AtomicU64 = AtomicU64::new(0);
 /// mapping. On by default; `VICTORY_LIBRARY_MAP=0` uses buffers, as before.
 fn mapped() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_MAP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_LIBRARY_MAP"))
 }
 
 /// Whether the mapped library file's handle is kept open while it is
@@ -92,7 +92,7 @@ fn mapped() -> bool {
 /// `VICTORY_LIBRARY_HANDLE=0` closes it after mapping, as before.
 fn holds() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_HANDLE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_LIBRARY_HANDLE"))
 }
 
 /// A whole file mapped into memory: read-only (the library's file) or
@@ -302,7 +302,7 @@ impl Drop for StaticSamplers {
 fn static_samplers_kept() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LIBRARY_STATIC_SAMPLERS").is_some_and(|v| v == "1")
+        victory_formats::switch::on("VICTORY_LIBRARY_STATIC_SAMPLERS")
     })
 }
 
@@ -421,7 +421,7 @@ pub(crate) fn trim() {
     let (at, len) = (VIEW[0].load(Ordering::Relaxed), VIEW[1].load(Ordering::Relaxed));
     if at == 0
         || TRIMMED.load(Ordering::Relaxed)
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_TRIM").is_none_or(|v| v != "0"))
+        || !*ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_LIBRARY_TRIM"))
     {
         return;
     }
@@ -478,7 +478,7 @@ fn same_name(name: &str) -> MutexGuard<'static, ()> {
 fn one_call() -> Option<MutexGuard<'static, ()>> {
     static ON: OnceLock<bool> = OnceLock::new();
     static CALLING: Mutex<()> = Mutex::new(());
-    ON.get_or_init(|| std::env::var_os("VICTORY_LIBRARY_LOCK").is_some_and(|v| v == "1"))
+    ON.get_or_init(|| victory_formats::switch::on("VICTORY_LIBRARY_LOCK"))
         .then(|| CALLING.lock().unwrap_or_else(|e| e.into_inner()))
 }
 
@@ -903,7 +903,7 @@ fn used() -> std::sync::MutexGuard<'static, Option<HashSet<String>>> {
 /// later runs.
 pub(crate) fn wanted_early(key: &str) -> bool {
     static ALL: OnceLock<bool> = OnceLock::new();
-    if *ALL.get_or_init(|| std::env::var_os("VICTORY_EARLY_ALL").is_some_and(|v| v == "1")) {
+    if *ALL.get_or_init(|| victory_formats::switch::on("VICTORY_EARLY_ALL")) {
         return true;
     }
     used().as_ref().is_some_and(|s| s.contains(key))

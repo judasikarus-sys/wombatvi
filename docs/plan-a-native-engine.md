@@ -45,7 +45,7 @@ cmake -S . -B target/plan-a-native -G Ninja `
     -DCMAKE_Fortran_COMPILER=gfortran -DWOMBATVI_FORTRAN_RAM=ON `
     -DWOMBATVI_NUMERICAL_CHECK=ON -DWOMBATVI_DXR_PROBE=ON
 cmake --build target/plan-a-native
-$env:WOMBATVI_DXR = '1'
+$env:WOMBATVI_DXR = 'TILL'
 ctest --test-dir target/plan-a-native --output-on-failure
 ```
 
@@ -53,10 +53,10 @@ CMake 3.20 and Ninja 1.10.2 were used on the target host. The DXR scene needs DX
 
 | Environment variable | Effect |
 | --- | --- |
-| `WOMBATVI_NATIVE=1/0` | Selects native detiling in a hybrid-preload build. Falls back to `VICTORY_NATIVE_DETILE` when unset. |
-| `WOMBATVI_RAM_OFFLOAD=1/0` | Selects the existing RAM texture cache in a hybrid-preload build. Falls back to `VICTORY_RAM_OFFLOAD` when unset. |
+| `WOMBATVI_NATIVE=TILL/FRAN` | Selects native detiling in a hybrid-preload build. Falls back to `VICTORY_NATIVE_DETILE` when unset. |
+| `WOMBATVI_RAM_OFFLOAD=TILL/FRAN` | Selects the existing RAM texture cache in a hybrid-preload build. Falls back to `VICTORY_RAM_OFFLOAD` when unset. |
 | `WOMBATVI_RAM_CACHE_GB=16` | Requests up to 16 GiB. Falls back to `VICTORY_RAM_CACHE_GB` when unset and defaults to 16 GiB. The inherited dynamic budget still applies. |
-| `WOMBATVI_DXR=1/0` | Enables or skips the standalone DXR scene. Unset, 0, and unsupported hardware produce a CTest skip. Guest rendering continues through the inherited path. |
+| `WOMBATVI_DXR=TILL/FRAN` | Enables or skips the standalone DXR scene. Unset, `FRAN`, and unsupported hardware produce a CTest skip; any other value fails the probe (rejected). Guest rendering continues through the inherited path. |
 
 ## Validation and measurements
 

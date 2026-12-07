@@ -1042,7 +1042,7 @@ pub(crate) fn without_skips(p: &Program, deep: bool) -> Option<Program> {
             return None;
         }
         if stalls(b, target, first, &inside) {
-            if std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+            if crate::switch::on("VICTORY_WAVE_WHY") {
                 eprintln!(
                     "WAVE64-SKIP kept at {:#x}: a loop behind it does not end with no lane left",
                     p.blocks[target].offset.min(p.blocks[first].offset)

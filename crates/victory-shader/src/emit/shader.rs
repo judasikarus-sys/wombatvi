@@ -37,7 +37,7 @@ pub const GUEST_MAP_COUNT: u32 = 1 << 21;
 pub fn guest_map_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     cfg!(all(windows, target_env = "msvc", target_arch = "x86_64"))
-        && *ON.get_or_init(|| std::env::var_os("VICTORY_GUEST_MAP").is_some_and(|v| v == "1"))
+        && *ON.get_or_init(|| crate::switch::on("VICTORY_GUEST_MAP"))
         && view_heap_limit() != 0
 }
 /// The bits of a [`SLOT_STRIDES`] dword that hold the stride.

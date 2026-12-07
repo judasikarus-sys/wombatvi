@@ -355,7 +355,7 @@ extern "C" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u32 {
 fn fsr_reset() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = std::env::var("VICTORY_FSR_RESET").as_deref() == Ok("1");
+        let on = victory_formats::switch::on("VICTORY_FSR_RESET");
         if on {
             tracing::info!("FidelityFX: the title's own upscaling runs with its history reset every frame (VICTORY_FSR_RESET=1)");
         }

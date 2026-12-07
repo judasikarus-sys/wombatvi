@@ -787,8 +787,7 @@ impl Player {
         };
         // `VICTORY_REPLAY_KEEP=<file>` with `VICTORY_REPLAY_LEAN=1`: only the resources the
         // file lists are made at all (a few commands on another vendor's card).
-        let lean: Option<HashSet<u32>> = std::env::var("VICTORY_REPLAY_LEAN")
-            .is_ok_and(|v| v.trim() == "1")
+        let lean: Option<HashSet<u32>> = victory_formats::switch::on("VICTORY_REPLAY_LEAN")
             .then(|| std::env::var_os("VICTORY_REPLAY_KEEP"))
             .flatten()
             .and_then(|f| {
@@ -3534,7 +3533,7 @@ fn make_device(frame: &Frame, debug: bool, breadcrumbs: bool) -> Result<(ID3D12D
                 Ok(()) => layer.iter().for_each(|l| {
                     l.EnableDebugLayer();
                     // Every shader access checked on the card: very slow.
-                    if std::env::var_os("VICTORY_REPLAY_GBV").is_some()
+                    if victory_formats::switch::on("VICTORY_REPLAY_GBV")
                         && let Ok(l) = l.cast::<ID3D12Debug1>()
                     {
                         l.SetEnableGPUBasedValidation(true);

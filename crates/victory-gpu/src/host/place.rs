@@ -40,7 +40,7 @@ use crate::shadow::Shadow;
 
 pub(super) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_COPIES_IN_PLACE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_COPIES_IN_PLACE"))
 }
 
 /// The most bytes copied out of memory shaders do not write.

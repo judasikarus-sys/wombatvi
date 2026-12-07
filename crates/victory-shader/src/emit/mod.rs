@@ -158,7 +158,7 @@ pub fn loop_limit() -> u32 {
 /// the shader cache keys on it.
 pub fn helper_own() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HELPER_OWN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::switch::default_on("VICTORY_HELPER_OWN"))
 }
 
 /// `DB_SHADER_CONTROL.DEPTH_BEFORE_SHADER` of a console pixel program: the
@@ -195,7 +195,7 @@ pub fn early_depth() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_EARLY_DEPTH").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_EARLY_DEPTH"))
 }
 
 /// What a pixel program gets of its console code's early depth test.
@@ -273,7 +273,7 @@ pub fn group_sync() -> u8 {
 /// translation: the shader cache keys on it.
 pub fn builder_fences() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_FENCES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::switch::default_on("VICTORY_BVH_FENCES"))
 }
 
 /// Whether the structure builder's accesses through its root views stay near
@@ -282,7 +282,7 @@ pub fn builder_fences() -> bool {
 /// cache keys on it.
 pub fn builder_bounds() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_BOUNDS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::switch::default_on("VICTORY_BVH_BOUNDS"))
 }
 
 /// The clean-up passes that run over a translated program before it is
@@ -598,7 +598,7 @@ pub fn emit(
     // on its own)
     let exact_only = matches!(&original, Err(ShaderError::Unsupported { what, .. }) if *what == lower::MASK_ELSEWHERE);
     if stuck && native.stage == HwStage::Cs && native.wave64 && lower::host_max_wave() == 32 {
-        let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+        let why = crate::switch::on("VICTORY_WAVE_WHY");
         if why {
             eprintln!("WAVE64-SHADER digest={:02x?}", c.digest);
         }
@@ -613,7 +613,7 @@ pub fn emit(
         let done = |r: &Result<(HostShader, Option<u32>), ShaderError>| matches!(r, Ok((_, wave)) if *wave != Some(64));
         // Each host wave as a wave of its own (`lower::with_local_waves`),
         // for programs still stopped where not every lane runs.
-        let local_on = std::env::var_os("VICTORY_WAVE_LOCAL").is_none_or(|v| v != "0");
+        let local_on = crate::switch::normalized("VICTORY_WAVE_LOCAL").map_or(true, |v| v != "0");
         // Where the wave operations are the allocation idiom
         // ([`lower::wave_local`]) that is exact. Other programs are taken
         // the same way last of all, each half-wave giving its own results
@@ -685,7 +685,7 @@ pub fn emit(
         // lost the card in a submission of two programs that had just moved to it
         // (`ptfx_CS_lightAtlas_Sprite` and `_Trail`). The 32-lane programs' form below, which
         // has no barrier, stays on.
-        let wide_option = std::env::var_os("VICTORY_WAVE_WIDE");
+        let wide_option = crate::switch::normalized("VICTORY_WAVE_WIDE").ok();
         // Both archived kernels use one logical wave per group and have
         // validated wave32 PSOs on RTX. Explicit policy wins.
         // The four transmission volumetrics kernels in the supported build also
@@ -737,7 +737,7 @@ pub fn emit(
                 // ([`ir::without_skips`], `deep`): most of the body is then code every
                 // lane runs, where the two host waves can exchange.
                 // (`VICTORY_WAVE_DEEP_SKIPS=0` and `VICTORY_WAVE_WIDE=0` turn the two off.)
-                let deep_on = std::env::var_os("VICTORY_WAVE_DEEP_SKIPS").is_none_or(|v| v != "0");
+                let deep_on = crate::switch::default_on("VICTORY_WAVE_DEEP_SKIPS");
                 let deep = if deep_on { form("without skips, scalars followed", ir::without_skips(p, true)) } else { None };
                 if let Some((p, st, io, res)) = &deep {
                     let again = emit_program(c, native, p, st, io, res);
@@ -817,9 +817,9 @@ pub fn emit(
         Err(ShaderError::Unsupported { what, .. })
             if native.stage == HwStage::Cs
                 && what == lower::LANE_MASK
-                && std::env::var_os("VICTORY_WAVE_WIDE").is_none_or(|v| v != "0") =>
+                && crate::switch::normalized("VICTORY_WAVE_WIDE").map_or(true, |v| v != "0") =>
         {
-            let again = widen(c, native, p, std::env::var_os("VICTORY_WAVE_WHY").is_some(), false, false);
+            let again = widen(c, native, p, crate::switch::on("VICTORY_WAVE_WHY"), false, false);
             match again {
                 Ok(_) => again,
                 Err(_) => emit_program(c, native, p, st, io, res),
@@ -1023,7 +1023,7 @@ fn emit_program(
         let res = resource::track(p, &native.layout, native.stage, Some(&st))?;
         emit_program_plain(c, native, p, &st, io, &res)
     });
-    let why = std::env::var_os("VICTORY_WAVE_WHY").is_some();
+    let why = crate::switch::on("VICTORY_WAVE_WHY");
     match again {
         // A host-loop retry that still needs wave64 on a wave32 host did
         // not solve the original lowering failure. Preserve the original

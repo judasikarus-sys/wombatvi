@@ -54,7 +54,7 @@ static ZEROED: AtomicU64 = AtomicU64::new(0);
 /// `VICTORY_PATCH_WAITS=0` emulates each time, as before.
 fn patches_waits() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_WAITS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::switch::default_on("VICTORY_PATCH_WAITS"))
 }
 
 /// What replaces the 3 bytes of a wait instruction.
@@ -73,7 +73,7 @@ fn wait_patch(what: ConsoleOnly) -> Option<[u8; 3]> {
 /// `VICTORY_PATCH_CLZERO=0` emulates each time, as before.
 fn patches_clzero() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PATCH_CLZERO").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::switch::default_on("VICTORY_PATCH_CLZERO"))
 }
 
 /// `jmp rel32` at `at` to `to`, if it reaches.
@@ -136,7 +136,12 @@ unsafe fn patch_clzero(at: usize, code: &[u8]) -> bool {
         return false;
     };
     let mut stubs = STUBS.lock().unwrap_or_else(|e| e.into_inner());
-    if stubs.is_none() {
+    // A stub is under 128 bytes. Room out of `jmp rel32` reach of `at` (code over 2 GiB away)
+    // or full: new room near `at`. The old room stays; code patched before jumps into it.
+    let fits = |&(place, used): &(usize, usize)| {
+        used + 128 <= STUBS_LEN && jump(at, place + used).is_some() && jump(place + used + 128, at + 12).is_some()
+    };
+    if !stubs.as_ref().is_some_and(fits) {
         *stubs = near(at).map(|place| (place, 0));
     }
     let Some((place, used)) = stubs.as_mut() else {

@@ -78,7 +78,7 @@ pub(crate) static STATS: [AtomicU64; 11] = [const { AtomicU64::new(0) }; 11];
 pub(crate) fn wanted() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        if !std::env::var_os("VICTORY_LEVELS_ON_DEMAND").is_some_and(|v| v == "1") {
+        if !victory_formats::switch::on("VICTORY_LEVELS_ON_DEMAND") {
             return false;
         }
         let Some(host) = host() else {
@@ -798,7 +798,7 @@ void look() {
         fn new() -> Option<Rig> {
             // SAFETY: plain object creation on a device of our own.
             unsafe {
-                let card = std::env::var_os("VICTORY_TILES_TEST_CARD").is_some_and(|v| v == "1");
+                let card = victory_formats::switch::on("VICTORY_TILES_TEST_CARD");
                 // The debug layer, before the device is made: a call that
                 // is not well formed is then refused and named by the
                 // runtime, not handed to the driver.

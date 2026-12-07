@@ -35,11 +35,11 @@ test run passed 19 cases, with one benchmark skipped.
 - BCPack stays on CPU, using the independently selected Rust or native BC7
   backend. The optional Fortran and assembly components are retained.
 
-Use the experimental launcher with -Preload On. Off (or the older FRAN) selects
+Use the experimental launcher with -Preload TILL. FRAN (legacy Off) selects
 the existing behaviour, which is the default. Keep the same backend, save,
 resolution, and cache across both runs.
 
-Add -PreloadCache On to enable the separate BC7 file cache under the
+Add -PreloadCache TILL to enable the separate BC7 file cache under the
 experimental cache directory. Lookups run on existing storage workers,
 and writes run on the Windows thread pool with up to eight pending entries.
 Versioned files carry a BLAKE3 input key and output checksum. Misses,
@@ -74,7 +74,7 @@ checks the descriptor key and current host generation. Failed or stale
 uploads make the slot due again. Staging stays leased until the batch fence
 completes or the device is removed.
 
-Use `-Backend Off -Preload On -PreloadCache Off` for initial validation.
+Use `-Backend FRAN -Preload TILL -PreloadCache FRAN` for initial validation.
 BC7 On remains independently selectable. The hybrid logs report preparation
 queue delay and detiling time, sampled and peak outstanding depth, reserved
 bytes, copy-fence time, and end-to-end completion time. Time with pending

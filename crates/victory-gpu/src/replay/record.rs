@@ -64,7 +64,7 @@ impl Settings {
             .ok()
             .and_then(|v| v.trim().parse().ok())
             .unwrap_or(1);
-        let always = std::env::var_os("VICTORY_RECORD_ALWAYS").is_some_and(|v| v == "1");
+        let always = victory_formats::switch::on("VICTORY_RECORD_ALWAYS");
         Some(Settings {
             folder,
             at,

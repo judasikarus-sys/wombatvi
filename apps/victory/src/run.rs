@@ -129,7 +129,7 @@ pub fn run(
     // `VICTORY_FSR_PATH=1`: the title's FidelityFX path at VICTORY_DLSS_MODE's
     // scale with its own FidelityFX upscaling (no Streamline): DLSS's
     // comparison, and on Series X what that path alone looks like.
-    let fsr_path = std::env::var_os("VICTORY_FSR_PATH").is_some_and(|v| v == "1");
+    let fsr_path = victory_formats::switch::on("VICTORY_FSR_PATH");
     let upscaler = (available.dlss || available.framegen || fsr_path).then_some(asked.mode);
     if fsr_path && !asked.any() {
         println!("upscaling      the title's own FidelityFX at the {} scale (VICTORY_FSR_PATH=1)", asked.mode.name());
@@ -158,10 +158,10 @@ pub fn run(
     // 2560x1440 (`VICTORY_NATIVE_1440P=1`, or `VICTORY_RENDER_1080P=1` for a
     // 1920x1080 scene scaled to 1440p) or 3440x1440 (`VICTORY_NATIVE_ULTRAWIDE=1`).
     // The patched image goes to a folder of its own, beside the stock one.
-    let render_1080p = std::env::var("VICTORY_RENDER_1080P").as_deref() == Ok("1");
-    let ultrawide = std::env::var("VICTORY_NATIVE_ULTRAWIDE").as_deref() == Ok("1");
+    let render_1080p = victory_formats::switch::on("VICTORY_RENDER_1080P");
+    let ultrawide = victory_formats::switch::on("VICTORY_NATIVE_ULTRAWIDE");
     let native_1440p =
-        render_1080p || ultrawide || std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1");
+        render_1080p || ultrawide || victory_formats::switch::on("VICTORY_NATIVE_1440P");
     let images = if native_1440p {
         anyhow::ensure!(matches!(console, Console::SeriesX), "1440p output needs the Series X profile");
         let width = if ultrawide { native_1440p::ULTRAWIDE_WIDTH } else { native_1440p::WIDTH };
@@ -447,7 +447,7 @@ fn watch(base: usize, size: usize) {
 #[cfg(all(windows, feature = "diagnostics"))]
 fn timers(base: usize, size: usize) {
     use victory_loader::frame_rate::{FRAME_US, LIMITER_ON, TIMERS};
-    if std::env::var("VICTORY_TIMER_LOG").ok().as_deref() != Some("1") {
+    if !victory_formats::switch::on("VICTORY_TIMER_LOG") {
         return;
     }
     if TIMERS.iter().chain([&FRAME_US, &LIMITER_ON]).any(|&rva| rva + 0x14 > size) {

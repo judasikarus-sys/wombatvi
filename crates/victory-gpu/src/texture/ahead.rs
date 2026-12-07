@@ -54,7 +54,7 @@ pub(crate) fn on() -> bool {
         return on;
     }
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_AHEAD").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_UPLOAD_AHEAD"))
 }
 
 /// An upload on its way.
@@ -65,6 +65,10 @@ pub(crate) struct Job {
     prepared_at: OnceLock<std::time::Instant>,
     charge: u64,
     resource: usize,
+    /// The texture's write epoch in the registry when the job was taken
+    /// (`super::registry`, 0: never written by the host): a newer host write
+    /// supersedes the job (RT.A4).
+    epoch: u64,
     urgent: bool,
     hybrid: bool,
     phase: AtomicU8,
@@ -143,6 +147,9 @@ static COPY_READY_US: AtomicU64 = AtomicU64::new(0);
 static GPU_IDLE_US: AtomicU64 = AtomicU64::new(0);
 static PEAK_DEPTH: AtomicUsize = AtomicUsize::new(0);
 static FAILED: AtomicU64 = AtomicU64::new(0);
+/// Jobs dropped before their copy because the host wrote the texture since
+/// they were taken (RT.A4).
+static SUPERSEDED: AtomicU64 = AtomicU64::new(0);
 /// Those on their way, by host copy ([`HostTexture::serial`]).
 static ON_THEIR_WAY: Mutex<Vec<(u64, Arc<Job>)>> = Mutex::new(Vec::new());
 static IN_FLIGHT: AtomicUsize = AtomicUsize::new(0);
@@ -253,6 +260,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
         prepared_at: OnceLock::new(),
         charge,
         resource: resource as usize,
+        epoch: super::registry::epoch(resource as usize),
         urgent: first == 0,
         hybrid,
         phase: AtomicU8::new(QUEUED),
@@ -382,6 +390,18 @@ pub(crate) fn listed(copy: &HostTexture) {
     }
 }
 
+/// A list records a host write (copy or resolve) into `resource` (RT.A4),
+/// after the registry gave it a new epoch: a job for it not yet copying is
+/// cancelled or dropped as superseded, and one copying already is waited for
+/// until its fence completes, so that its older bytes land before the write
+/// and never over it.
+pub(crate) fn written(resource: This) {
+    if let Some(copy) = crate::resource::made_copy(resource) {
+        listed(&copy);
+    }
+}
+
+
 /// The copy queue and its threads, made on first use.
 fn workers() -> Option<&'static ID3D12CommandQueue> {
     /// Free-threaded.
@@ -482,6 +502,16 @@ impl Worker {
             if let Some(snapshot) = shadow {
                 scheduler_shadow::observe(snapshot, jobs.len());
             }
+            // A host write recorded since a job was taken supersedes it; one
+            // recorded later waits for its fence (`written`).
+            jobs.retain(|job| {
+                let stale = job.superseded();
+                if stale {
+                    SUPERSEDED.fetch_add(1, Relaxed);
+                    finish(vec![job.clone()], false);
+                }
+                !stale
+            });
             if hybrid {
                 jobs.retain(|job| {
                     if job.advance(PREPARED, COPYING) && job.current() {
@@ -560,6 +590,12 @@ impl Job {
     fn advance(&self, from: u8, to: u8) -> bool {
         use std::sync::atomic::Ordering::AcqRel;
         self.phase.compare_exchange(from, to, AcqRel, Relaxed).is_ok()
+    }
+
+    /// The host wrote the texture since the job was taken: its title bytes
+    /// are older than what the texture holds and must not be copied over it.
+    fn superseded(&self) -> bool {
+        super::registry::epoch(self.resource) != self.epoch
     }
 
     fn current(&self) -> bool {
@@ -651,6 +687,7 @@ fn finish(jobs: Vec<Arc<Job>>, copied: bool) {
                     list_handoffs = LIST_HANDOFFS.load(Relaxed),
                     rejected = GPU_REJECTED.load(Relaxed),
                     failed_or_stale = FAILED.load(Relaxed),
+                    superseded_by_host_writes = SUPERSEDED.load(Relaxed),
                     "hybrid preload GPU totals"
                 );
             }
@@ -694,6 +731,47 @@ pub(crate) fn fresh() -> AtomicU8 {
 mod tests {
     use super::*;
 
+    /// RT.A4: an upload ahead taken before the host wrote its texture is
+    /// dropped, not copied: its title bytes are older than what the texture
+    /// holds. (A write recorded while a job is copying waits for the job's
+    /// fence instead: [`written`].)
+    #[test]
+    fn an_upload_ahead_superseded_by_a_host_write_is_not_copied() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
+        if crate::host::host().is_none() {
+            eprintln!("no host GPU (Shader Model 6.6); not run");
+            return;
+        }
+        // 256x256 BC7, nine levels, in memory of our own that stays.
+        let desc = [3u32, 0, 0, 0, 256, 0, 256, 0x9_0001, 98, 1, 0, 0x105, 0, 0];
+        let whole = crate::resource::placed_bytes(&desc).unwrap() as usize;
+        // SAFETY: a plain allocation.
+        let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) }.cast::<u8>();
+        assert!(!at.is_null());
+        // SAFETY: as above.
+        unsafe { (0..whole).for_each(|i| at.add(i).write((i * 7 + i / 311) as u8)) };
+        let texture = crate::resource::texture_at(at as u64, &desc).unwrap();
+        crate::resource::want_level(texture, 0);
+        let copy = crate::resource::host_copy(texture).unwrap();
+        if !crate::pool::fresh(&copy.texture) {
+            eprintln!("host copy not made in a block; not run");
+            return;
+        }
+        let Some(Taken::New(job)) = claim(texture, 0, u64::MAX) else { panic!("not taken") };
+        // A host write recorded now. (`texture::host_written` would also wait
+        // for this job, which is not sent yet.)
+        let id = texture as usize;
+        super::super::registry::mark(id, 0, 0, super::super::registry::HOST_WRITTEN, None);
+        assert!(super::super::registry::wrote(id) > job.epoch);
+        let before = SUPERSEDED.load(Relaxed);
+        let (told, heard) = std::sync::mpsc::channel();
+        job.then(move |ok| told.send(ok).unwrap());
+        send(&job);
+        assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(20)), Ok(false), "a superseded job does not copy");
+        assert!(SUPERSEDED.load(Relaxed) > before);
+        assert!(!there(texture));
+    }
+
     /// The texels of a placed texture arrive by the copy queue, all levels of
     /// them, and what waits for them is called then; a second asking finds the
     /// first on its way, and a later one is the list's.
@@ -701,7 +779,7 @@ mod tests {
     fn a_placed_texture_is_filled_ahead_of_the_lists() {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let Some(host) = crate::host::host() else { return };
-        let direct = crate::switch::on("VICTORY_TEXTURE_DIRECT_WATCHED");
+        let direct = victory_formats::switch::on("VICTORY_TEXTURE_DIRECT_WATCHED");
         const MEM_WRITE_WATCH: u32 = 0x20_0000;
         let allocation = MEM_RESERVE | MEM_COMMIT | if direct { MEM_WRITE_WATCH } else { 0 };
         // 256x256 BC7, nine levels.

@@ -54,7 +54,7 @@ fn texture_block() -> u64 {
 /// left to drain, so that they go back whole ([`texture_block`]'s reason).
 fn pack() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_PACK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_POOL_PACK"))
 }
 /// Bytes of a PC-memory texture block; smaller so commit pressure does not
 /// block pooling or force individual committed allocations.
@@ -122,7 +122,7 @@ fn now() -> u64 {
 
 pub(crate) fn on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_TEXTURE_POOL"))
 }
 
 /// How many blocks of textures are made ahead, so that one has been there
@@ -620,7 +620,7 @@ fn small_placement() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_POOL_SMALL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_POOL_SMALL"))
 }
 
 /// Diagnostics: whether the card reads a pooled texture inside the piece it
@@ -838,7 +838,7 @@ pub(crate) static HOLES_USED: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
 /// 0-2 to 50-75 ms, and the frame rate fell from 27 to 10.
 pub(crate) fn holes_first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PC_HOLES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_PC_HOLES"))
 }
 
 /// Like [`texture`], but backed by PC system memory (L0) when card VRAM is full.

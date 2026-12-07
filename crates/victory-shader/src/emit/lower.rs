@@ -604,7 +604,7 @@ pub(super) fn loop_branches(p: &Program, st: &Structured) -> HashSet<usize> {
 /// Whether accesses outside a program's own shared memory are done as the console does them
 /// (reads give 0, writes are dropped; `VICTORY_LDS_BOUNDS=0`: taken as inside, as before).
 fn lds_bounds() -> bool {
-    !std::env::var("VICTORY_LDS_BOUNDS").is_ok_and(|v| v.trim() == "0")
+    !crate::switch::off("VICTORY_LDS_BOUNDS")
 }
 
 /// Whether a refusal is of code that needs every lane of the wave where it stands (two host
@@ -1375,7 +1375,7 @@ fn f16_nearest_on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_F16_NEAREST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_F16_NEAREST"))
 }
 
 #[cfg(test)]
@@ -1404,7 +1404,7 @@ fn filter_3d_on() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FILTER_3D").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| crate::switch::on("VICTORY_FILTER_3D"))
 }
 
 /// Whether immediate sampler words filter linearly in both directions
@@ -1422,14 +1422,14 @@ fn linear_clamp_sampler(words: &[u32]) -> bool {
 /// `VICTORY_LDS_LOOP_ATOMICS=0`: they meet, as before 2026-11-27).
 fn loop_atomics_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LDS_LOOP_ATOMICS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::switch::default_on("VICTORY_LDS_LOOP_ATOMICS"))
 }
 
 /// `VICTORY_WAVE_OWN_BITS=0`: a wave OR where not every lane runs is refused as before
 /// ([`super::own_bits`]).
 fn own_bits_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAVE_OWN_BITS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| crate::switch::default_on("VICTORY_WAVE_OWN_BITS"))
 }
 
 /// What the translator was told of the host, for a cache's key: the widest
@@ -1851,7 +1851,7 @@ impl<'a> Lower<'a> {
                     }
                 }
                 // `VICTORY_WAVE_WHY=1`: why a program keeps 64-lane waves (one line per reason)
-                if wave == 64 && std::env::var_os("VICTORY_WAVE_WHY").is_some() {
+                if wave == 64 && crate::switch::on("VICTORY_WAVE_WHY") {
                     let mut why: Vec<&str> = Vec::new();
                     for i in insts() {
                         let n = i.name();
@@ -2031,7 +2031,7 @@ impl<'a> Lower<'a> {
                 // first half only the second half reads is gone before lowering.
                 // Only in the second translation of a program the first
                 // one refused for it ([`with_first_half_pairs`]).
-                if FIRST_HALF_PAIRS.get() && std::env::var_os("VICTORY_FIRST_HALF").is_none_or(|v| v != "0") {
+                if FIRST_HALF_PAIRS.get() && crate::switch::default_on("VICTORY_FIRST_HALF") {
                     for (_, i) in &x.io.interps {
                         if let Interp::Interpolated { first, .. } = i {
                             for s in first {
@@ -2064,7 +2064,7 @@ impl<'a> Lower<'a> {
             },
             own_bits: match &exchange {
                 Some((_, false, _)) if !LOCAL_WAVES.get() && own_bits_on() => {
-                    super::own_bits::find(p, x.st, std::env::var_os("VICTORY_WAVE_WHY").is_some())
+                    super::own_bits::find(p, x.st, crate::switch::on("VICTORY_WAVE_WHY"))
                 }
                 _ => Default::default(),
             },
@@ -5233,7 +5233,7 @@ impl<'a> Lower<'a> {
             // still emitted with the lower maxima (drivers take them);
             // refuse them here if one hangs.
             // Experiment (`VICTORY_MESH_OUTPUT_STRICT=1`): they are refused.
-            if !fits(mesh) && std::env::var_os("VICTORY_MESH_OUTPUT_STRICT").is_some() {
+            if !fits(mesh) && crate::switch::on("VICTORY_MESH_OUTPUT_STRICT") {
                 return Err("a mesh shader whose outputs pass the host's 32 KiB");
             }
             self.s.mesh = Some(mesh);
@@ -5517,7 +5517,7 @@ impl<'a> Lower<'a> {
         data: &[Operand],
         elements: &[(u32, u32)],
     ) -> Option<(V, Vec<(u32, u32)>)> {
-        if std::env::var("VICTORY_LDS_FIRST_INIT").is_ok_and(|v| v.trim() == "0") {
+        if crate::switch::off("VICTORY_LDS_FIRST_INIT") {
             return None;
         }
         let StageIo::Cs(cs) = self.x.native.io else { return None };
@@ -7255,7 +7255,7 @@ impl<'a> Lower<'a> {
                 }
                 return Ok(());
             }
-            if std::env::var_os("VICTORY_DESC_WHY").is_some() {
+            if crate::switch::on("VICTORY_DESC_WHY") {
                 eprintln!(
                     "DESC-WHY {:#x} {} scalar={:?} lane_copied={}",
                     inst.machine.offset,
@@ -9643,7 +9643,7 @@ impl<'a> Lower<'a> {
                         // the console wave (the ray-tracing builder's scans read a sum of
                         // scalars this way, inside a loop whose exit is per console wave).
                         static OWN: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-                        if *OWN.get_or_init(|| std::env::var_os("VICTORY_FIRSTLANE_OWN").is_some_and(|v| v == "1")) {
+                        if *OWN.get_or_init(|| crate::switch::on("VICTORY_FIRSTLANE_OWN")) {
                             return int(self, mine);
                         }
                         need(self.cur_ir);
@@ -13507,7 +13507,7 @@ impl<'a> Lower<'a> {
         // half of an interpolation", foliage mesh shaders); until those are
         // lowered they keep drawing with that zero.
         static STRICT: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let strict = *STRICT.get_or_init(|| std::env::var_os("VICTORY_STRICT_JOINS").is_some());
+        let strict = *STRICT.get_or_init(|| crate::switch::on("VICTORY_STRICT_JOINS"));
         let mut work: Vec<Value> = if strict {
             self.read_phis.iter().copied().collect()
         } else {
@@ -14104,8 +14104,8 @@ mod tests {
     #[cfg(all(windows, target_env = "msvc", target_arch = "x86_64"))]
     #[test]
     fn desc5bcd_b_guest_vs_physical_lowering() {
-        // Run in an isolated process with VICTORY_GUEST_MAP=1.
-        if std::env::var("VICTORY_GUEST_MAP").as_deref() != Ok("1") { return; }
+        // Run in an isolated process with VICTORY_GUEST_MAP=TILL.
+        if !crate::switch::on("VICTORY_GUEST_MAP") { return; }
         super::super::set_view_heap_limit(999999);
         let (layout, used) = texture_tables();
         let words = crate::resource::tests::WATERFALL_PICKED_WAVE32;

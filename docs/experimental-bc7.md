@@ -4,8 +4,8 @@ The package contains a Windows x64 release build, the GCC O2 native BC7 DLL with
 
 Use the package's launcher from PowerShell and point it at the title executable or its directory.
 
-    .\Launch-Foxhound-Experimental.ps1 -Game 'D:\Games\MyCopy' -Backend On
-    .\Launch-Foxhound-Experimental.ps1 -Game 'D:\Games\MyCopy' -Backend Off
+    .\Launch-Foxhound-Experimental.ps1 -Game 'D:\Games\MyCopy' -Backend TILL
+    .\Launch-Foxhound-Experimental.ps1 -Game 'D:\Games\MyCopy' -Backend FRAN
 
 Backend values are case-insensitive (the older TILL and FRAN are still accepted). Off is the default and selects the original Rust reference. On requests the C++ backend for BCPack BC7 requests. A native decode error falls back to Rust. Other formats use their existing paths. The executable links the bundled DLL, so keep it next to victory.exe when using either setting. Successful native decodes bypass the Rust reference counters. The DirectStorage BCPack log reports the selected backend and cumulative native success and fallback counts.
 

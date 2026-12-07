@@ -1,4 +1,5 @@
 $ErrorActionPreference = 'Stop'
+. (Join-Path $PSScriptRoot '../../../scripts/WombatSwitch.ps1')
 Push-Location (Split-Path -Parent $PSScriptRoot)
 try {
     $out = 'target/native-check'
@@ -20,7 +21,7 @@ try {
         Set-Content -Encoding utf8 -LiteralPath "$out/reference_test.rs"
     rustc +1.98.1 --edition 2024 --test -O "$out/reference_test.rs" --extern "experimental_memory=$out/libexperimental_memory.rlib" -o "$out/reference_test.exe"
     if ($LASTEXITCODE) { throw 'Reference fixture build failed' }
-    if ($env:FOX_BC7_BENCH) {
+    if (Get-WombatSwitch FOX_BC7_BENCH) {
         & "./$out/reference_test.exe" native_dispatch_matches_full_decode_and_falls_back --nocapture
     } elseif (Test-Path Env:VICTORY_BC7_NATIVE) {
         & "./$out/reference_test.exe" --nocapture

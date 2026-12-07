@@ -261,7 +261,7 @@ impl Plan {
 /// it plans and says so.
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_ASYNC_QUEUE").as_deref() {
+    *ON.get_or_init(|| match victory_formats::switch::normalized("VICTORY_ASYNC_QUEUE").as_deref() {
         Ok("plan") => {
             tracing::info!("submissions are planned for a compute queue beside the direct queue (VICTORY_ASYNC_QUEUE=plan); everything runs as before");
             true

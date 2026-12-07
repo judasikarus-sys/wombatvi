@@ -43,6 +43,12 @@ target_compile_options(fox_bc7_entropy PRIVATE
     "$<$<COMPILE_LANGUAGE:C,CXX>:-O2;-fno-lto;-Wall;-Wextra;-Werror>")
 target_link_options(fox_bc7_entropy PRIVATE -fno-lto -static-libgcc -static-libstdc++)
 
+# WOMBAT.BOOL: the native TILL/FRAN switch parser (header only) and its test.
+add_executable(wombatvi_switch_test native/common/wombat_switch_test.c)
+target_include_directories(wombatvi_switch_test PRIVATE native/common)
+target_compile_options(wombatvi_switch_test PRIVATE -O2 -Wall -Wextra -Werror)
+add_test(NAME wombatvi_switch_test COMMAND wombatvi_switch_test)
+
 if(WOMBATVI_FORTRAN_RAM)
     target_sources(fox_bc7_entropy PRIVATE ${native}/texture_ram.f90)
     target_compile_definitions(fox_bc7_entropy PRIVATE
@@ -103,6 +109,7 @@ if(WOMBATVI_DXR_PROBE)
     target_link_options(wombatvi_dxr_scene PRIVATE -fno-lto -static-libgcc -static-libstdc++)
     target_link_libraries(wombatvi_dxr_scene PRIVATE wombatvi_dxr_backend d3d12 dxgi)
     add_executable(wombatvi_dxr_probe native/dxr_probe.cpp)
+    target_include_directories(wombatvi_dxr_probe PRIVATE native/common)
     target_compile_options(wombatvi_dxr_probe PRIVATE -O2 -fno-lto -Wall -Wextra -Werror)
     target_link_options(wombatvi_dxr_probe PRIVATE -fno-lto -static-libgcc -static-libstdc++)
     target_link_libraries(wombatvi_dxr_probe PRIVATE wombatvi_dxr_scene d3d12 dxgi)
@@ -141,3 +148,6 @@ endif()
 
 # DESC.NUKE: mandatory Windows x64 native dynamic descriptor allocator.
 add_subdirectory(native/descriptor_integration)
+
+# Asset-policy checker (formerly the Rust xtask).
+add_subdirectory(native/tools)

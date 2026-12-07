@@ -1722,7 +1722,7 @@ mod tests {
         // Without it (`TEST_UNWATCHED=1`) the title's bytes cannot be put in
         // under a flight's writes: the flights that declared them are waited
         // for.
-        let write_watch = if std::env::var_os("TEST_UNWATCHED").is_some() { 0 } else { 0x20_0000 };
+        let write_watch = if victory_formats::switch::on("TEST_UNWATCHED") { 0 } else { 0x20_0000 };
         let Some(host) = host() else {
             return;
         };

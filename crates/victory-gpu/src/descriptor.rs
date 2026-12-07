@@ -359,7 +359,7 @@ fn mirror_range(dst: u64, count: u32, step: u64) {
 #[cfg(windows)]
 fn sync_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SYNC").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::normalized("VICTORY_HEAP_SYNC").map_or(true, |v| v != "0"))
 }
 
 /// Whether a submission's [`sync_heaps`] is done by a thread of its own
@@ -374,7 +374,7 @@ fn sync_on() -> bool {
 #[cfg(windows)]
 fn sync_aside() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| sync_on() && std::env::var_os("VICTORY_HEAP_SYNC_ASIDE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| sync_on() && victory_formats::switch::default_on("VICTORY_HEAP_SYNC_ASIDE"))
 }
 
 /// How long that thread waits for a submission before it makes a round of its
@@ -795,7 +795,7 @@ fn sync_in_place() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_IN_PLACE").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_SYNC_IN_PLACE"))
 }
 
 /// Of those mirrored, since the last frame line: no view, a view of an object,
@@ -850,7 +850,7 @@ fn sync_jobs() -> (usize, usize) {
         return if fine { (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE) } else { (SYNC_PAGES, SYNC_AT_A_TIME) };
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if *ON.get_or_init(|| std::env::var_os("VICTORY_SYNC_FINE").is_some_and(|v| v != "0")) {
+    if *ON.get_or_init(|| victory_formats::switch::on("VICTORY_SYNC_FINE")) {
         (SYNC_PAGES_FINE, SYNC_AT_A_TIME_FINE)
     } else {
         (SYNC_PAGES, SYNC_AT_A_TIME)
@@ -960,7 +960,7 @@ fn changed_slots(
 #[cfg(windows)]
 pub(crate) fn lent_heap() -> Option<usize> {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_LENT_HEAP").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_LENT_HEAP")) {
         return None;
     }
     let heaps = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
@@ -1340,7 +1340,7 @@ type Shape = (bool, [u32; 14], [u32; 14]);
 /// makes every view a table entry, as before.
 fn inline() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_INLINE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_VIEW_INLINE"))
 }
 
 /// Views named whole in their records since the start: constant buffer
@@ -1887,7 +1887,7 @@ pub(crate) extern "system" fn create_placed_uav(
 /// `VICTORY_PLACED_NORMAL=0`: kept as the title gave them, as before.
 fn normal_placed(unordered: bool, mut resource: [u32; 14], mut desc: [u32; 16]) -> ([u32; 14], [u32; 16]) {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_PLACED_NORMAL").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_PLACED_NORMAL")) {
         return (resource, desc);
     }
     resource[1] = 0;

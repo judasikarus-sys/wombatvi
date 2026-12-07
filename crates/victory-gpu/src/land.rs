@@ -43,7 +43,7 @@ const JOB: usize = 256 << 10;
 pub(crate) fn on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_LAND").is_none_or(|v| v != "0") && crate::safecopy::on() && crate::shadow::exact_back()
+        victory_formats::switch::default_on("VICTORY_LAND") && crate::safecopy::on() && crate::shadow::exact_back()
     })
 }
 
@@ -59,14 +59,14 @@ fn threads() -> usize {
 /// Whether views of the title's pages are written through one of ours.
 fn beside_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_BESIDE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_LAND_BESIDE"))
 }
 
 /// Whether pieces an earlier fetch holds as they are now are left out
 /// ([`Had`]; `VICTORY_LAND_SKIP=1`, off by default: counted either way).
 pub(crate) fn skip_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_SKIP").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_LAND_SKIP"))
 }
 
 /// Since the last frame-rate line; microseconds first.
@@ -472,7 +472,7 @@ impl Had {
 /// fences are signalled after the landing).
 fn anytime() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_ANYTIME").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_LAND_ANYTIME"))
 }
 
 /// What a job wrote beside the guards, to be noted ([`Notes::flush`]).
@@ -508,7 +508,7 @@ unsafe impl Send for Notes {}
 /// same bytes into both. Only where one copy alone landed in the block.
 fn taken() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAND_TAKEN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_LAND_TAKEN"))
 }
 
 /// Since the last frame-rate line: blocks landed in beside the guards, and

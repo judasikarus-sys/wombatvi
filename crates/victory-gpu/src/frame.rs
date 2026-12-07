@@ -196,7 +196,7 @@ pub(crate) extern "system" fn wait(
     // time-out shorter than a tick) answer as before.
     // `VICTORY_LATE_WAITS=1` sleeps to the next tick, as before.
     static SLEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*SLEEP.get_or_init(|| std::env::var_os("VICTORY_LATE_WAITS").is_some_and(|v| v == "1"))
+    if !*SLEEP.get_or_init(|| victory_formats::switch::on("VICTORY_LATE_WAITS"))
         && limit >= wait
         && tick > last(kind).load(Ordering::Relaxed) + 1
     {
@@ -272,7 +272,7 @@ mod pace {
 
     fn on() -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        *ON.get_or_init(|| std::env::var("VICTORY_TIMER_LOG").is_ok_and(|v| v.trim() == "1"))
+        *ON.get_or_init(|| victory_formats::switch::on("VICTORY_TIMER_LOG"))
     }
 
     pub(super) fn begun() {

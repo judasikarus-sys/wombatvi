@@ -14,15 +14,15 @@ Read `native_bc7_requested()` once during setup and pass the result to `decode_b
 
 | `VICTORY_BC7_NATIVE` | Selected backend |
 |---|---|
-| `1` | Request the native backend in a Windows build with `native-entropy` |
-| `0` or unset | Rust reference |
+| `TILL` | Request the native backend in a Windows build with `native-entropy` |
+| `FRAN` (or `FRÅN`) or unset | Rust reference |
 
-`on`/`off` and the older `TILL`/`FRAN` also work (see `switch`). Unrecognised values use the Rust reference. This setting applies to the test harness and to Foxhound DirectStorage when built with native-bc7. See ../../docs/experimental-bc7.md for the separate launcher.
+Legacy `1`/`0` (and `on`/`off`, `true`/`false`, `yes`/`no`) still work (see `switch`, WOMBAT.BOOL). Any other value is rejected (reported) and the Rust reference is used. This setting applies to the test harness and to Foxhound DirectStorage when built with native-bc7. See ../../docs/experimental-bc7.md for the separate launcher.
 
 ```powershell
-$env:VICTORY_BC7_NATIVE = '1'
+$env:VICTORY_BC7_NATIVE = 'TILL'
 .\tests\compare-reference.ps1
-$env:VICTORY_BC7_NATIVE = '0'
+$env:VICTORY_BC7_NATIVE = 'FRAN'
 .\tests\compare-reference.ps1
 ```
 
@@ -32,7 +32,7 @@ In PowerShell with the MSYS2 UCRT64 compiler directory on PATH, run:
 
 ```powershell
 .\tests\compare-reference.ps1
-$env:FOX_BC7_BENCH = '1'
+$env:FOX_BC7_BENCH = 'TILL'
 .\tests\compare-reference.ps1
 ```
 

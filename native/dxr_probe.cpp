@@ -3,6 +3,7 @@
 #include <dxgi1_2.h>
 #include <wrl/client.h>
 #include "dxr_scene.h"
+#include "wombat_switch.h"
 #include <chrono>
 #include <memory>
 
@@ -14,18 +15,6 @@
 using Microsoft::WRL::ComPtr;
 
 namespace {
-// Same values as victory_formats::switch: 1/on/true/yes, legacy TILL.
-bool switch_on(const char* value) {
-    if (!value) return false;
-    std::string_view v(value);
-    while (!v.empty() && v.front() == ' ') v.remove_prefix(1);
-    while (!v.empty() && v.back() == ' ') v.remove_suffix(1);
-    for (std::string_view on : {"1", "on", "true", "yes", "till"}) {
-        if (v.size() == on.size() && _strnicmp(v.data(), on.data(), on.size()) == 0) return true;
-    }
-    return false;
-}
-
 // Standalone harness only: renderer test uses its own existing queue/fence.
 bool validate_dxr_scene(ID3D12Device* device) {
     ComPtr<ID3D12CommandQueue> queue;
@@ -93,8 +82,16 @@ bool validate_dxr_scene(ID3D12Device* device) {
 int main()
 {
     constexpr int skipped = 77;
-    if (!switch_on(std::getenv("WOMBATVI_DXR"))) {
-        std::puts("DXR probe disabled. Set WOMBATVI_DXR=1 to opt in.");
+    const char* asked = std::getenv("WOMBATVI_DXR");
+    switch (wombat_switch_parse(asked)) {
+    case WOMBAT_SWITCH_ON:
+        break;
+    case WOMBAT_SWITCH_INVALID:
+        // Rejected, not taken as off: a typo must not pass as a skip.
+        std::fprintf(stderr, "WOMBATVI_DXR=\"%s\" is not an on/off value: use TILL or FRAN (legacy 1/0 accepted).\n", asked);
+        return 2;
+    default:
+        std::puts("DXR probe disabled. Set WOMBATVI_DXR=TILL to opt in.");
         return skipped;
     }
 

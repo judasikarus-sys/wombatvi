@@ -195,7 +195,7 @@ fn early_budgets() -> (u64, u64) {
 /// wait for title memory that is being remapped (`crate::texture` `BAKING`).
 fn bake_exact() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_EXACT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_BAKE_EXACT"))
 }
 
 /// Whether a texture found changed with nothing to tell of it is looked at
@@ -203,7 +203,7 @@ fn bake_exact() -> bool {
 /// before).
 fn recheck_soon() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RECHECK_SOON").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_RECHECK_SOON"))
 }
 
 /// Frames ahead the pass before a bake takes slots from that are due only
@@ -370,7 +370,7 @@ pub(crate) static EARLY_TEXTURE_PASSES: [AtomicU64; 2] = [AtomicU64::new(0), Ato
 /// every such range, as before.
 fn write_skip() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WRITE_SKIP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_WRITE_SKIP"))
 }
 
 /// A run of indirect records clamped in one pass ([`windows`]): the host
@@ -437,7 +437,7 @@ const WINDOW_MOST: u64 = 64;
 /// before, at the next submission.
 fn windows() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_WINDOW").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_INDIRECT_WINDOW"))
 }
 
 /// Whether indirect executions of one record are clamped in batches
@@ -469,7 +469,7 @@ fn windows() -> bool {
 /// to wait that do not pass through its lists' methods is not known.
 fn batches() -> u8 {
     static ON: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| match std::env::var("VICTORY_INDIRECT_BATCH").as_deref() {
+    *ON.get_or_init(|| match victory_formats::switch::normalized("VICTORY_INDIRECT_BATCH").as_deref() {
         Ok("0") => 0,
         Ok("2") => 2,
         _ => 1,
@@ -739,7 +739,7 @@ const HEAP_ROUND: u64 = 16;
 /// looked at as often as before.
 fn heap_spread() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_SPREAD").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_HEAP_SPREAD"))
 }
 
 /// The host copy and range the buffer view of each of a heap's slots reads
@@ -952,7 +952,7 @@ pub(crate) static HEAP_TEXTURES_REUPLOADED_FULL: AtomicU64 = AtomicU64::new(0);
 /// card has room is the same either way.
 fn full_card_pass() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FULL_CARD_PASS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_FULL_CARD_PASS"))
 }
 
 /// Whether a texture that has its host copy is still brought up to date
@@ -960,14 +960,14 @@ fn full_card_pass() -> bool {
 /// no).
 fn reupload_when_full() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REUPLOAD_WHEN_FULL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_REUPLOAD_WHEN_FULL"))
 }
 
 /// Whether textures picked by index are looked at again after their upload
 /// (`VICTORY_HEAP_RECHECK=0`: no).
 fn heap_recheck() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_RECHECK").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_HEAP_RECHECK"))
 }
 /// Times a placed texture's slot was passed over because its memory is not
 /// mapped.
@@ -1067,7 +1067,7 @@ fn outcome(which: usize) {
 /// and asked at its turn, a take of the queue's lock each, as before).
 fn queue_batch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_BATCH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_QUEUE_BATCH"))
 }
 
 /// What the pass over textures picked by index found of its slots, told to
@@ -1644,7 +1644,7 @@ impl State {
         });
         let now = (keys, dsv.as_ref().map(|(texture, record)| (texture.as_raw() as usize, record.key())));
         static CACHE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if *CACHE.get_or_init(|| std::env::var("VICTORY_BIND_CACHE").map_or(true, |v| v != "0"))
+        if *CACHE.get_or_init(|| victory_formats::switch::default_on("VICTORY_BIND_CACHE"))
             && self.host_targets.as_ref() == Some(&now)
         {
             return;
@@ -2884,7 +2884,7 @@ impl State {
         sync: &mut BakeSync,
     ) -> Option<[u64; BAKE_SOURCE_COUNTS]> {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_BAKE_SOURCES").is_none_or(|v| v != "0")) {
+        if !*ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_BAKE_SOURCES")) {
             return None;
         }
         let mut n = [0u64; BAKE_SOURCE_COUNTS];
@@ -3143,7 +3143,7 @@ impl State {
         room: bool,
     ) {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_CARD_ACCOUNTING").is_some_and(|v| v == "1")) {
+        if !*ON.get_or_init(|| victory_formats::switch::on("VICTORY_CARD_ACCOUNTING")) {
             return;
         }
         // When the next line is due (0: none yet, the card has had room).
@@ -3225,7 +3225,7 @@ impl State {
         mut sync: Option<&mut BakeSync>,
     ) -> bool {
         static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ON.get_or_init(|| std::env::var_os("VICTORY_HEAP_TEXTURES").is_none_or(|v| v != "0")) {
+        if !*ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_HEAP_TEXTURES")) {
             return true;
         }
         /// Marks this thread as the pass's while it runs
@@ -3372,7 +3372,7 @@ impl State {
         // surfaces at 192 MB a frame) gets three times the bytes and the time until it
         // drains; `VICTORY_TEXTURE_CATCHUP=0` keeps the plain budget.
         static CATCHUP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        let catchup = *CATCHUP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_CATCHUP").is_none_or(|v| v != "0"));
+        let catchup = *CATCHUP.get_or_init(|| victory_formats::switch::default_on("VICTORY_TEXTURE_CATCHUP"));
         let pressured = crate::residency::pressured();
         let catchup_active = catchup && on_time >= 1024 && room && !pressured;
         let (per_frame, span) = if catchup_active { (per_frame * 3, span * 3) } else { (per_frame, span) };
@@ -4026,7 +4026,7 @@ impl State {
         // On again by default (2026-11-27): those dark patches were water tiles the tile
         // list had dropped (`VICTORY_LOOPS_WAVE`), not this; without it glass in a dark room
         // mirrors the bright sky (run fix2, spectacles 75 s into the first scene). `=0`: off.
-        let alpha_too = !std::env::var("VICTORY_AMBIENT_SPECULAR_ALPHA").is_ok_and(|v| v.trim() == "0");
+        let alpha_too = !victory_formats::switch::off("VICTORY_AMBIENT_SPECULAR_ALPHA");
         if role == Role::Miss
             && !(layer == crate::ambient::MISS_OPAQUE || (alpha_too && layer == crate::ambient::MISS_ALPHA))
         {
@@ -5150,7 +5150,7 @@ impl State {
     /// (`State::native_frontend_viewport`, GPL-3.0-or-later).
     fn native_frontend_viewport(&self) -> Option<D3D12_VIEWPORT> {
         static ENABLED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-        if !*ENABLED.get_or_init(|| std::env::var("VICTORY_NATIVE_1440P").as_deref() == Ok("1"))
+        if !*ENABLED.get_or_init(|| victory_formats::switch::on("VICTORY_NATIVE_1440P"))
             || self.depth != 0
         {
             return None;
@@ -5735,7 +5735,7 @@ const THREAD_DIMENSIONS: u32 = 0x20;
 /// `VICTORY_THREAD_DIMENSIONS=0`: such counts are taken for groups, as before.
 fn thread_dimensions() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_THREAD_DIMENSIONS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_THREAD_DIMENSIONS"))
 }
 
 /// The groups of `size` threads that hold `threads`.
@@ -6022,7 +6022,7 @@ impl RecordHash {
     }
 }
 
-fn readable(list: &HostList, kind: ResourceType, view: &View) {
+pub(crate) fn readable(list: &HostList, kind: ResourceType, view: &View) {
     const UNORDERED_ACCESS: u32 = 0x8;
     let placed = crate::descriptor::host::placed_texture(view);
     let view = placed.as_ref().unwrap_or(view);
@@ -6051,8 +6051,12 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
             // A view the title placed, in another format, in the memory of
             // a texture the host writes: that texture's texels, copied on
             // the host (title memory does not have them).
-            let aliased = crate::resource::alias_of(*resource as This)
-                .is_some_and(|source| crate::texture::alias(list, *resource as This, source));
+            // A plan that covers every level and layer is all the view
+            // needs; one that does not (RT.A3) is copied after the upload of
+            // the rest from title memory, so the host's texels come last.
+            let alias = crate::resource::alias_of(*resource as This);
+            let complete = alias.as_ref().is_some_and(|a| a.complete);
+            let aliased = complete && alias.as_ref().is_some_and(|a| crate::texture::alias(list, *resource as This, a));
             let copy = crate::resource::host_copy(*resource as This);
             if !aliased
                 && let Some(t) = copy.as_deref()
@@ -6066,6 +6070,9 @@ fn readable(list: &HostList, kind: ResourceType, view: &View) {
                     _ => 0,
                 };
                 crate::texture::upload_from(list, *resource as This, first);
+            }
+            if !complete && let Some(a) = &alias {
+                crate::texture::alias(list, *resource as This, a);
             }
             // A depth texture shaders also write: what they wrote, first.
             list.twin_use(*resource as This, false, false);

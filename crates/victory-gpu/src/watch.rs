@@ -51,7 +51,7 @@ const WHOLE: u16 = u16::MAX;
 /// cpu-2). What is checked is as before, a page.
 fn parts_on() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PAGE_PARTS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_PAGE_PARTS"))
 }
 
 impl Journal {
@@ -696,7 +696,7 @@ pub(crate) fn once() -> bool {
     // On by default since run 81 (with card buffers: 375-450 ms a frame
     // against 573-647, the picture unchanged over four minutes);
     // `VICTORY_ASK_ONCE=0` asks per range, as before.
-    *ON.get_or_init(|| std::env::var_os("VICTORY_ASK_ONCE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_ASK_ONCE"))
 }
 
 /// With [`once`]: asks about `ranges` (everything a submission's lists
@@ -733,7 +733,7 @@ pub(crate) fn ask_once(ranges: &[(usize, usize)]) {
 /// asked there.
 pub(crate) fn first() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| once() && std::env::var_os("VICTORY_ASK_FIRST").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| once() && victory_formats::switch::on("VICTORY_ASK_FIRST"))
 }
 
 /// A submission's one asking, begun by [`ask_first`]: whether it is made.
@@ -1177,7 +1177,7 @@ const BLOCK: usize = PAGE;
 /// of all threads' time (run record-1), most of it waiting.
 pub(crate) fn light() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LIGHT_REFRESH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_LIGHT_REFRESH"))
 }
 
 /// A bit per block of the address space, in pieces made when first needed
@@ -1395,7 +1395,7 @@ static OPEN_DONE: Bits = Bits::new();
 /// before; off by default: [`OPEN_DONE`] and [`again`]).
 fn fault_asks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FAULT_ASK").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_FAULT_ASK"))
 }
 
 thread_local! {
@@ -1722,7 +1722,7 @@ fn publish(pages: &[usize]) {
 /// 111 ms a frame of all threads' time went into waiting for that lock.
 fn known_holes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KNOWN_HOLES").is_none_or(|v| v != "0") && light())
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_KNOWN_HOLES") && light())
 }
 
 /// Whether `block` lies in a placeholder: a reservation in which pages come
@@ -2000,7 +2000,7 @@ fn rest() -> std::time::Duration {
     #[cfg(not(test))]
     {
         static US: std::sync::OnceLock<u64> = std::sync::OnceLock::new();
-        if !crate::toggled!("VICTORY_GUARD_REST") {
+        if !crate::toggled!("VICTORY_GUARD_REST", values) {
             return std::time::Duration::ZERO;
         }
         let us = *US.get_or_init(|| {
@@ -2371,7 +2371,7 @@ fn guard(start: usize, end: usize) -> Option<Vec<usize>> {
     // `VICTORY_GUARD_ASK=1` asks every time, as before.
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let (first, last) = (start / BLOCK, end.div_ceil(BLOCK));
-    let known = !*ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1"))
+    let known = !*ASK.get_or_init(|| victory_formats::switch::on("VICTORY_GUARD_ASK"))
         && (PROTECTED.any(first, first + 1) || {
             let g = guards_timed();
             g.protected.contains(first) || g.absent.contains(first)
@@ -2498,7 +2498,7 @@ fn guard_locked(
 /// before).
 fn guard_batch() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_GUARD_BATCH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_GUARD_BATCH"))
 }
 
 /// For the ranges `(start, end)` a submission refreshes of copies of view memory: what [`writes`]
@@ -2519,7 +2519,7 @@ fn guard_batch() -> bool {
 /// held ([`Askings`]) until its pages are noted and published, as [`writes`] holds it.
 pub(crate) fn guard_ahead(ranges: &[(usize, usize)]) {
     static ASK: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !guard_batch() || !light() || *ASK.get_or_init(|| std::env::var_os("VICTORY_GUARD_ASK").is_some_and(|v| v == "1")) {
+    if !guard_batch() || !light() || *ASK.get_or_init(|| victory_formats::switch::on("VICTORY_GUARD_ASK")) {
         return;
     }
     let mut pieces: Vec<(usize, usize)> = ranges
@@ -2588,7 +2588,7 @@ fn is_view(start: usize, end: usize) -> bool {
         MEM_COMMIT, MEM_MAPPED, MEMORY_BASIC_INFORMATION, VirtualQuery,
     };
     static HOLES: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let holes = *HOLES.get_or_init(|| std::env::var_os("VICTORY_GUARD_HOLES").is_none_or(|v| v != "0"));
+    let holes = *HOLES.get_or_init(|| victory_formats::switch::default_on("VICTORY_GUARD_HOLES"));
     let mut at = start;
     loop {
         // SAFETY: plain data filled in by the query.
@@ -2635,7 +2635,7 @@ pub(crate) const MANY_VIEWS: usize = 64;
 /// (`VICTORY_VIEW_GUARD`).
 fn view_guard() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_GUARD").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_VIEW_GUARD"))
 }
 
 /// Diagnostics: blocks guarded together with their other views, blocks
@@ -2978,7 +2978,7 @@ impl Drop for KernelWrite {
 /// queue in an earlier form: still asked for by name.)
 pub(crate) fn page_writes() -> u8 {
     static MODE: std::sync::OnceLock<u8> = std::sync::OnceLock::new();
-    *MODE.get_or_init(|| match std::env::var("VICTORY_PAGE_WRITES").as_deref().map(str::trim) {
+    *MODE.get_or_init(|| match victory_formats::switch::normalized("VICTORY_PAGE_WRITES").as_deref() {
         Ok("0") => 0,
         Ok("1") => 3,
         Ok("slots") => 2,

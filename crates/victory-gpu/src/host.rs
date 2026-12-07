@@ -196,7 +196,7 @@ pub(crate) fn vram_keep_below(budget: u64, used: u64, line: u64) -> (u64, u64) {
 /// `VICTORY_TEXTURE_KEEP=0`: 5 s there too, as before.
 pub(crate) fn vram_idle_ms(video_memory: Option<[u64; 4]>) -> u64 {
     static KEEP: OnceLock<bool> = OnceLock::new();
-    let keep = *KEEP.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_KEEP").is_none_or(|v| v != "0"));
+    let keep = *KEEP.get_or_init(|| victory_formats::switch::default_on("VICTORY_TEXTURE_KEEP"));
     vram_idle_for(video_memory, keep)
 }
 
@@ -237,7 +237,7 @@ fn vram_idle_for(video_memory: Option<[u64; 4]>, keep: bool) -> u64 {
 /// lay in a texture made in the same tenth of a second, in a new block).
 fn wait_resident() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WAIT_RESIDENT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_WAIT_RESIDENT"))
 }
 
 /// The flag memory is made with that [`resident`] waits for.
@@ -384,7 +384,7 @@ static RESIDENT: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic:
 /// scratch chunks.
 pub(crate) fn keep_freed() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_FREED").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_KEEP_FREED"))
 }
 
 /// Effective idle timeout (in milliseconds) for system-RAM caches (staging
@@ -445,7 +445,7 @@ fn sweep() {
     // The in-place probe and census, if asked for (`VICTORY_INPLACE_PROBE`).
     crate::inplace::tick();
     static ON: OnceLock<bool> = OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_SWEEP").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_SWEEP")) {
         return;
     }
     static LAST: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
@@ -575,7 +575,7 @@ fn bury(finished: u64) {
     // runs opt5-tl, opt6-w8. The bound is far now, the priority normal.)
     static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>>> = OnceLock::new();
     let aside = ASIDE.get_or_init(|| {
-        if std::env::var_os("VICTORY_BURY_ASIDE").is_some_and(|v| v == "0") {
+        if victory_formats::switch::off("VICTORY_BURY_ASIDE") {
             return None;
         }
         let (sender, receiver) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
@@ -701,7 +701,7 @@ const TRAIL_MOST: usize = 96;
 
 fn trail_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TRAIL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_TRAIL"))
 }
 
 /// Microseconds since the first call.
@@ -1028,6 +1028,9 @@ pub(crate) fn host() -> Option<&'static Host> {
 }
 
 fn create() -> windows::core::Result<Host> {
+    // WOMBAT.BOOL: switch values that are neither TILL nor FRAN (nor a
+    // legacy spelling) go to the log too, those read so far and later ones.
+    victory_formats::switch::set_reporter(|text| tracing::error!("{text}"));
     // SAFETY: plain D3D12 object creation with valid descriptions.
     unsafe {
         // The debug layer only in builds with diagnostics.
@@ -1119,7 +1122,9 @@ fn create() -> windows::core::Result<Host> {
             crate::tdr::log();
         }
         let device = device.ok_or_else(windows::core::Error::empty)?;
-        require_direct_heaps(&device);
+        if !require_direct_heaps(&device) {
+            return Err(windows::core::Error::empty());
+        }
         // Before anything is made with it (`VICTORY_RECORD`).
         #[cfg(feature = "diagnostics")]
         crate::replay::record::from_env(&device);
@@ -1137,7 +1142,7 @@ fn create() -> windows::core::Result<Host> {
         // stopped (run 54, 08:32:01 to 08:32:06). Left as it is by default:
         // whether the card is slower with the shaders it then keeps is not
         // known.
-        if std::env::var_os("VICTORY_D3D12_BACKGROUND").is_some_and(|v| v == "0")
+        if victory_formats::switch::off("VICTORY_D3D12_BACKGROUND")
             && let Ok(device6) = device.cast::<ID3D12Device6>()
         {
             let set = device6.SetBackgroundProcessingMode(
@@ -1541,7 +1546,7 @@ const PRELUDES_KEPT: usize = 256;
 
 fn prelude_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_PRELUDE_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_PRELUDE_POOL"))
 }
 
 /// Preludes alive (held by a list or kept), for the memory line.
@@ -1553,7 +1558,7 @@ pub(crate) static PRELUDES_ALIVE: std::sync::atomic::AtomicU64 = std::sync::atom
 /// runs on the card is the same: those lists are empty either way.
 fn fresh_open() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_FRESH_OPEN").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_FRESH_OPEN"))
 }
 
 /// Since the last frame line: host lists left open ([`fresh_open`]), the
@@ -1580,7 +1585,7 @@ fn fresh_open_line(frames: f64) {
 /// `VICTORY_LAZY_PRELUDE=0`: made with the list, as before.
 fn lazy_prelude() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_PRELUDE").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_LAZY_PRELUDE"))
 }
 
 /// Timestamps per list (diagnostics); commands past them are not timed.
@@ -1759,7 +1764,7 @@ fn composer_aside_on() -> bool {
     *ON.get_or_init(|| match std::env::var("VICTORY_COMPOSER_ASIDE").ok().as_deref().map(str::trim) {
         Some("1") => true,
         Some("0") => false,
-        _ => std::env::var("VICTORY_FRAMEGEN").is_ok_and(|v| v.trim() == "1"),
+        _ => victory_formats::switch::on("VICTORY_FRAMEGEN"),
     })
 }
 
@@ -2085,7 +2090,7 @@ fn record_twin_copy(
 /// builds).
 pub(crate) fn dred_on() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| cfg!(feature = "diagnostics") && crate::switch::on("VICTORY_D3D12_DRED") && !dred_faults() && !dred_light())
+    *ON.get_or_init(|| cfg!(feature = "diagnostics") && victory_formats::switch::normalized("VICTORY_D3D12_DRED").is_ok_and(|v| v != "0" && !v.is_empty()) && !dred_faults() && !dred_light())
 }
 
 /// Breadcrumbs and the faulting address, but no markers and no texts
@@ -2155,7 +2160,7 @@ static BUDGET_NOTES: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::ato
 /// crosses the bus.
 fn card_budget() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_INDIRECT_CARD_BUDGET").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_INDIRECT_CARD_BUDGET"))
 }
 
 /// Whether each list of a submission runs and is timed on its own, slow
@@ -2304,7 +2309,7 @@ const SPARE_KEPT: u64 = 1 << 30;
 /// `VICTORY_SCRATCH_POOL=0`: chunks of 4 MiB kept by their list, as before.
 fn scratch_pool() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_POOL").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_SCRATCH_POOL"))
 }
 
 /// Things of some sizes that nothing holds now, kept for whoever next asks
@@ -2349,7 +2354,7 @@ static SPARE: Mutex<Spare<Chunk>> = Mutex::new(Spare::new());
 /// and command translation latency while staying coherent for GPU reads.
 fn scratch_wb() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SCRATCH_WB").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_SCRATCH_WB"))
 }
 
 /// A scratch chunk of `size` bytes: one kept ([`SPARE`]) or a new one.
@@ -2686,7 +2691,7 @@ void main(uint3 id : SV_GroupID, uint thread : SV_GroupIndex) {
 /// `card_pass` as before).
 fn card_batch() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_BATCH").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_CARD_BATCH"))
 }
 
 /// Dispatches `count` pre-written `[piece, out_at_bytes]` entries starting at
@@ -2734,7 +2739,7 @@ unsafe fn card_batch_pass(
 /// a fetch that finds nothing and loses no shader write.
 fn rehash_runs() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_CARD_REHASH_RUNS").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_CARD_REHASH_RUNS"))
 }
 
 /// Since the last frame-rate line, of our own passes over copies in the
@@ -2753,7 +2758,7 @@ static CARD_PASSES: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atom
 /// landings do not come here: `crate::land` has threads of its own.)
 fn wide_merge() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_MERGE").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_WIDE_MERGE"))
 }
 
 /// One declared range of a copy in the card's memory, in a submission.
@@ -3054,14 +3059,14 @@ fn late_stage() -> u8 {
         // preceding synchronous submission completed. Check raw opt-in here:
         // view-limit probing may not have happened yet.
         if cfg!(all(windows, target_env = "msvc", target_arch = "x86_64"))
-            && std::env::var_os("VICTORY_GUEST_MAP").is_some_and(|v| v == "1") {
+            && victory_formats::switch::on("VICTORY_GUEST_MAP") {
             tracing::info!("DESC5BCD-C guest map requires synchronous submissions; late wait disabled");
             return 0;
         }
-        if std::env::var_os("VICTORY_GPU_TIMING").is_some() {
+        if victory_formats::switch::on("VICTORY_GPU_TIMING") {
             return 0;
         }
-        match std::env::var("VICTORY_LATE_WAIT").as_deref() {
+        match victory_formats::switch::normalized("VICTORY_LATE_WAIT").as_deref() {
             Ok("1") => 1,
             Ok("2") => 2,
             Ok("3") => 3,
@@ -3182,7 +3187,7 @@ fn relay_exact() -> bool {
 /// may be in what is fetched, as before.
 fn relay_copy() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RELAY_COPY").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_RELAY_COPY"))
 }
 
 /// Told when something joins [`LINE`], for the thread that lands flights
@@ -3297,7 +3302,7 @@ fn late_most() -> usize {
 /// such a value from one that does not).
 fn late_writes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LATE_WAIT_WRITES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_LATE_WAIT_WRITES"))
 }
 
 /// Per host copy, the ranges a submission's shaders may write, as declared
@@ -3727,7 +3732,7 @@ fn late_blocked(runs: &[&HostList]) -> Option<usize> {
 fn fill_is_titles(src: usize, len: usize) -> bool {
     const SMALL: usize = 64 << 10;
     static ON: OnceLock<bool> = OnceLock::new();
-    let on = *ON.get_or_init(|| std::env::var_os("VICTORY_FILL_TITLE").is_some_and(|v| v == "1"));
+    let on = *ON.get_or_init(|| victory_formats::switch::on("VICTORY_FILL_TITLE"));
     on && len <= SMALL && (crate::watch::written_since_taken(src, len) || !crate::watch::landed_lately(src, len, 600))
 }
 
@@ -4764,7 +4769,7 @@ mod late_tests {
 /// only the copy that held it did.
 fn join_copies() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_JOIN_COPIES").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_JOIN_COPIES"))
 }
 
 /// Since the last frame-rate line: title buffer copies recorded, and those
@@ -4788,7 +4793,7 @@ fn continues(last: (usize, usize, usize), next: (usize, usize, usize)) -> bool {
 /// See [`HostList::defer_gpu_write`].
 fn declare_once() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_DECLARE_ONCE").map_or(true, |v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_DECLARE_ONCE"))
 }
 
 /// The ranges the shaders of `runs` may write, per host copy, as declared.
@@ -4828,7 +4833,7 @@ fn declared_writes(runs: &[&HostList]) -> Vec<Declared> {
 /// runtime, the read requests that fail (with 2: every request).
 pub(crate) fn walls_trace() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WALLS_TRACE").is_some_and(|v| v == "1" || v == "2"))
+    *ON.get_or_init(|| victory_formats::switch::normalized("VICTORY_WALLS_TRACE").is_ok_and(|v| v == "1" || v == "2"))
 }
 
 /// After `list` has run: the texels its read-backs copied into host
@@ -9675,7 +9680,7 @@ thread_local! {
 /// 6.5 ms (session play-1125-0203).
 fn ahead_of_writes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_REFRESH_AHEAD").is_none_or(|v| v != "0") && wide_refresh() && crate::watch::light())
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_REFRESH_AHEAD") && wide_refresh() && crate::watch::light())
 }
 
 /// Whether everything a submission refreshes is brought up to date in one go,
@@ -9859,7 +9864,7 @@ mod written_spans_tests {
 /// submission goes on from its steps.
 fn wide_fills() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_FILLS").is_none_or(|v| v != "0") && wide_refresh())
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_WIDE_FILLS") && wide_refresh())
 }
 
 /// Whether a submission's textures are brought up to date on several
@@ -9877,7 +9882,7 @@ fn wide_fills() -> bool {
 /// is then uploaded by a later list too, once more than needed.
 fn wide_textures() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_WIDE_TEXTURES").is_none_or(|v| v != "0") && wide_refresh())
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_WIDE_TEXTURES") && wide_refresh())
 }
 
 impl Batch {
@@ -10384,7 +10389,7 @@ pub(crate) fn copy_mapped(dst: *mut u8, src: *const u8, len: usize, title_dst: b
     // `VICTORY_COPY_ASK=1` asks first, as before.
     static ASK: OnceLock<bool> = OnceLock::new();
     let ask_first = title_dst
-        && *ASK.get_or_init(|| std::env::var_os("VICTORY_COPY_ASK").is_some_and(|v| v == "1"));
+        && *ASK.get_or_init(|| victory_formats::switch::on("VICTORY_COPY_ASK"));
     if ask_first && !crate::texture::committed(dst, len) {
         return;
     }
@@ -10622,7 +10627,7 @@ unsafe extern "system" {
 /// (run 24). On by default; `VICTORY_DIRECT_WRITES=0` writes as before.
 fn direct_writes() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_DIRECT_WRITES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_DIRECT_WRITES"))
 }
 
 /// Copies host memory into title memory after a submission (what shaders
@@ -10893,7 +10898,7 @@ struct Presenter {
 /// a focused window's present (independent flip) waits for the refresh. Port of
 /// VIctory-NVIDIA 8fc22547 (author trustno1-coder): about 2 fps more there.
 fn tearing(factory: &IDXGIFactory2) -> bool {
-    if std::env::var("VICTORY_TEARING").is_ok_and(|v| v.trim() == "0") {
+    if victory_formats::switch::off("VICTORY_TEARING") {
         return false;
     }
     let Ok(factory) = factory.cast::<IDXGIFactory5>() else {
@@ -12368,8 +12373,10 @@ pub(crate) fn transition(
 /// flags ("Unsupported bit-flag set (root signature flags c00)"): no pipeline
 /// could be made, and the title failed a few seconds later with nothing said
 /// of why (RTX 2080 Ti and RTX 2070 reports, Windows 10, 2026-11-27). Said
-/// plainly here, and the process ends.
-fn require_direct_heaps(device: &ID3D12Device) {
+/// plainly here, and the process ends. In this crate's tests it does not:
+/// there is then no host (`host()` is `None`), as without a GPU, and the
+/// GPU tests take that path (false).
+fn require_direct_heaps(device: &ID3D12Device) -> bool {
     let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
     // SAFETY: the feature query writes the structure of the given size.
     let asked = unsafe {
@@ -12378,7 +12385,7 @@ fn require_direct_heaps(device: &ID3D12Device) {
     let model_ok = asked.is_ok() && model.HighestShaderModel.0 >= D3D_SHADER_MODEL_6_6.0;
     let root_ok = root_with_direct_heaps(device);
     if model_ok && root_ok {
-        return;
+        return true;
     }
     let text = format!(
         "Error: this PC's Direct3D 12 cannot run the translated shaders: they need Shader Model 6.6 with directly indexed descriptor heaps (highest shader model here {:#x}; such a root signature was {}). Windows 10's built-in Direct3D 12 does not have it, Windows 11 does: on Windows 10 put Microsoft's newer runtime (scripts\\get-d3d12.ps1) in a D3D12 folder beside victory.exe. A current graphics driver is needed too.",
@@ -12387,6 +12394,9 @@ fn require_direct_heaps(device: &ID3D12Device) {
     );
     tracing::error!("{text}");
     println!("{text}");
+    if cfg!(test) {
+        return false;
+    }
     std::process::exit(3);
 }
 
@@ -12947,7 +12957,7 @@ mod refresh_tests {
         };
         // What was last written so, by offset.
         let mut undeclared = std::collections::HashMap::new();
-        let exact = std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0");
+        let exact = victory_formats::switch::on("VICTORY_SEND_CHANGED");
         let stop = AtomicBool::new(false);
         // Also when an assertion fails on one of the threads.
         struct Stop<'a>(&'a AtomicBool);
@@ -13233,7 +13243,7 @@ mod refresh_tests {
         }
         copy.update(region, 4 * PAGE);
         let written = copy.take_dirty();
-        if std::env::var_os("VICTORY_SEND_CHANGED").is_some_and(|v| v != "0") {
+        if victory_formats::switch::on("VICTORY_SEND_CHANGED") {
             assert_eq!(again, []);
             assert_eq!(written, [(2 * PAGE + 128, 2 * PAGE + 132), (2 * PAGE + 136, 2 * PAGE + 144)]);
         } else {
@@ -13257,7 +13267,7 @@ mod refresh_tests {
         const BIG: usize = 174 << 20;
         let watched = title(3000 * EACH, false);
         // `VICTORY_BENCH_HOLES=0`: views without holes.
-        let holes = std::env::var_os("VICTORY_BENCH_HOLES").is_none_or(|v| v != "0");
+        let holes = victory_formats::switch::default_on("VICTORY_BENCH_HOLES");
         let views = if holes { with_holes(1400 * EACH / PAGE) } else { title(1400 * EACH, true) };
         let there = |at: usize| !holes || (at - views) / PAGE % 4 != 3;
         let big = title(BIG, true);

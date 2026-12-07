@@ -73,7 +73,7 @@ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -
     let before = (!floats.is_null())
         // SAFETY: the title passes its struct of three floats or null.
         .then(|| unsafe { [floats.read_unaligned(), floats.add(1).read_unaligned(), floats.add(2).read_unaligned()] });
-    let wanted = std::env::var("VICTORY_HDR_INFO").ok().and_then(|v| {
+    let wanted = victory_formats::switch::normalized("VICTORY_HDR_INFO").ok().and_then(|v| {
         if v.trim() == "1" {
             return Some([0.01, 1000.0, 1000.0]);
         }
@@ -86,7 +86,7 @@ extern "system" fn try_enable_hdr(_: This, preference: u32, info: *mut c_void) -
             unsafe { floats.add(k).write_unaligned(*x) };
         }
     }
-    let enabled = std::env::var("VICTORY_HDR_ENABLED").is_ok_and(|v| v.trim() == "1");
+    let enabled = victory_formats::switch::on("VICTORY_HDR_ENABLED");
     tracing::info!(preference, ?before, written = ?wanted, enabled, "HDR mode asked for (we present SDR)");
     if enabled { 1 } else { 2 }
 }

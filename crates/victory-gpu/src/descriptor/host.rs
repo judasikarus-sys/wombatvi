@@ -26,7 +26,7 @@ use guest_map::VersionHold;
 /// carried in CuteBooty/victory-8gb.
 fn raw_view_clamp() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEW_CLAMP").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_RAW_VIEW_CLAMP"))
 }
 
 /// A set of a heap's slots, a bit for each: no lock (a pass that went through
@@ -264,7 +264,7 @@ fn spans_quick() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SPANS_QUICK").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_SPANS_QUICK"))
 }
 
 /// The spans of every view heap made ([`HostHeap::placed`]), for the
@@ -344,7 +344,7 @@ struct Flip {
 /// second.
 pub(crate) fn show_after() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_AFTER").is_some_and(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_SHOW_AFTER"))
 }
 
 /// Whether a title slot that would show a texture made while submissions
@@ -368,7 +368,7 @@ pub(crate) fn show_new_later() -> bool {
         return on;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_SHOW_NEW_LATER").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_SHOW_NEW_LATER"))
 }
 
 /// Slots [`show_new_later`] holds back now: heap, slot, record. (A slot
@@ -935,7 +935,7 @@ pub(crate) static STALE: [std::sync::atomic::AtomicU64; 5] =
 /// until run 188.
 fn stale_rule() -> Rule {
     static RULE: std::sync::OnceLock<Rule> = std::sync::OnceLock::new();
-    *RULE.get_or_init(|| match std::env::var("VICTORY_STALE_TEXTURES").as_deref() {
+    *RULE.get_or_init(|| match victory_formats::switch::normalized("VICTORY_STALE_TEXTURES").as_deref() {
         Ok("0") => Rule::Never,
         Ok("overlap") => Rule::Overlap,
         _ => Rule::Start,
@@ -1044,7 +1044,7 @@ fn tabled_out() -> bool {
 /// analysis 6.12).
 pub(crate) fn tabled_reread() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_TABLED_REREAD").is_some_and(|v| v == "1"))
+    *ON.get_or_init(|| victory_formats::switch::on("VICTORY_TABLED_REREAD"))
 }
 
 type FastMap<K, V> = std::collections::HashMap<K, V, std::hash::BuildHasherDefault<crate::host::AddressHash>>;
@@ -1153,7 +1153,7 @@ impl QueueMarks {
 /// (`VICTORY_QUEUE_MARKS=0`: not).
 fn queue_marks() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_MARKS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_QUEUE_MARKS"))
 }
 
 /// The queue's lock was not taken at place `site` (`super::queue_site`), as
@@ -1196,7 +1196,7 @@ fn not_taken(site: usize) {
 /// bake's pass is asked less often (the queue's write count).
 pub(crate) fn queue_host_textures() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUEUE_HOST_TEXTURES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_QUEUE_HOST_TEXTURES"))
 }
 
 /// Records of textures the host writes left out of the queue
@@ -2027,7 +2027,7 @@ fn twinned(view: &View) -> bool {
 /// default; `VICTORY_VIEW_BYTES=0` leaves them null, as before.
 fn view_bytes() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_BYTES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_VIEW_BYTES"))
 }
 
 /// The copy the buffer view of `[start, start + len)` is made on: `shadow`, the one
@@ -2191,7 +2191,7 @@ const RAW_TWINS: u32 = 1 << 21;
 /// heaps of 2^22 views.
 fn raw_twins() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_RAW_VIEWS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_RAW_VIEWS"))
 }
 
 /// Picks, once, the null slot at the end of every host view heap and tells
@@ -2293,7 +2293,7 @@ fn capped_dynamic(null: u32) -> u32 {
 
 fn constant_host_and_holds() -> Option<(&'static crate::host::Host, bool)> {
     static HOLDS: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let holds = *HOLDS.get_or_init(|| std::env::var_os("VICTORY_SLOT_HOLDS").is_none_or(|v| v != "0"));
+    let holds = *HOLDS.get_or_init(|| victory_formats::switch::default_on("VICTORY_SLOT_HOLDS"));
     Some((host()?, holds))
 }
 
@@ -4996,7 +4996,7 @@ fn staged(sampler: bool, which: u32) -> Option<D3D12_CPU_DESCRIPTOR_HANDLE> {
     }
     let stage = STAGE
         .get_or_init(|| {
-            if std::env::var_os("VICTORY_VIEW_COPY").is_some_and(|v| v == "0") {
+            if victory_formats::switch::off("VICTORY_VIEW_COPY") {
                 return None;
             }
             let host = host()?;
@@ -5147,7 +5147,7 @@ pub(crate) fn buffer_extent(view: &View) -> Option<(u64, u64)> {
 /// copy up by the view's range alone, as before.
 fn view_extent() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_VIEW_EXTENT").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_VIEW_EXTENT"))
 }
 
 /// The host copy buffer view `view` reads, and the title range (address,
@@ -5987,7 +5987,7 @@ pub(crate) static KEPT_VIEWS: std::sync::atomic::AtomicU64 = std::sync::atomic::
 /// `VICTORY_KEEP_VIEWS=0` makes it null at once, as before.
 fn keep_views() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_VIEWS").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_KEEP_VIEWS"))
 }
 
 /// What the texture view a slot is written with has to do with the one it
@@ -6148,7 +6148,7 @@ pub(crate) fn pop_causes() -> [u64; 4] {
 /// (`VICTORY_QUICK_MIRROR=0`: with it, as before).
 fn quick_mirror() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_QUICK_MIRROR").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_QUICK_MIRROR"))
 }
 
 /// The records last seen of a heap, held ([`HostHeap::copied_begin`]).
@@ -7979,14 +7979,14 @@ mod tests {
         use super::super::{HeapDesc, Placement, HEAP_IIDS, create_heap, copy_simple, record, sync_heaps};
         use crate::object::{This, S_OK, slot};
         // Needs a real GPU with Shader Model 6.6 (Agility); the validation harness sets this.
-        if std::env::var("VICTORY_GUEST_MAP").as_deref() != Ok("1") {
-            println!("DESC5BCD-D SKIPPED: set VICTORY_GUEST_MAP=1 on a real GPU");
+        if !victory_formats::switch::on("VICTORY_GUEST_MAP") {
+            println!("DESC5BCD-D SKIPPED: set VICTORY_GUEST_MAP=TILL on a real GPU");
             return;
         }
         let h = host().expect("real GPU required");
         // Separate test process only: exercise the raw-twin layout on an
         // RTX whose production heap cap otherwise disables raw twins.
-        let force_twins = std::env::var_os("WOMBATVI_DESC_D_TEST_TWINS").is_some_and(|v| v == "1");
+        let force_twins = victory_formats::switch::on("WOMBATVI_DESC_D_TEST_TWINS");
         if force_twins {
             probe_view_limit();
             victory_shader::emit::set_raw_views(1 << 18);
@@ -8154,7 +8154,7 @@ mod tests {
 
     #[test]
     fn desc5bcd_b_live_map_binding_storage() {
-        if std::env::var("VICTORY_GUEST_MAP").as_deref() != Ok("1") { return; }
+        if !victory_formats::switch::on("VICTORY_GUEST_MAP") { return; }
         let heap = HostHeap::new(false, 4).expect("real view heap required");
         assert!(victory_shader::emit::guest_map_enabled());
         let map = heap.guest_map().expect("live map allocation");
@@ -8169,8 +8169,8 @@ mod tests {
     #[test]
     fn desc5bcd_c_submission_map() {
         // Needs a real GPU with Shader Model 6.6 (Agility); the validation harness sets this.
-        if std::env::var("VICTORY_GUEST_MAP").as_deref() != Ok("1") {
-            println!("DESC5BCD-C SKIPPED: set VICTORY_GUEST_MAP=1 on a real GPU");
+        if !victory_formats::switch::on("VICTORY_GUEST_MAP") {
+            println!("DESC5BCD-C SKIPPED: set VICTORY_GUEST_MAP=TILL on a real GPU");
             return;
         }
         let h = host().expect("real GPU required");

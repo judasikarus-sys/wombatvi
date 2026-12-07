@@ -14,6 +14,11 @@ pub mod gfx10;
 pub mod io;
 pub mod ir;
 pub mod native;
+// WOMBAT.BOOL switches (TILL/FRAN): victory-formats' parser, compiled here too
+// (this crate does not depend on victory-formats).
+#[path = "../../victory-formats/src/switch.rs"]
+#[allow(dead_code)]
+pub(crate) mod switch;
 pub mod resource;
 pub mod spill;
 pub mod structure;

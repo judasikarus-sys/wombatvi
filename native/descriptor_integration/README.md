@@ -43,7 +43,7 @@ to HostHeap descriptor writes, HostList submission, or shader translation.
 
 ## DESC.5BCD-B — live identity/null lookup (experimental)
 
-`VICTORY_GUEST_MAP=1` enables a native-filled immutable 8 MiB map per view heap
+`VICTORY_GUEST_MAP=TILL` enables a native-filled immutable 8 MiB map per view heap
 on Windows x64 MSVC. The shader compiler translates ResourceHeap leaves only,
 before descriptor phis/selects. Physical tables, raw-address memory and samplers
 retain their inherited paths. The map is bound as root SRV t251 in ROOT_CBV_SPACE;
@@ -80,7 +80,7 @@ allocations or a fixed reduction of the pool. A native map owns only its own
 reservations and live/retired slots. The map holds the allocator alive through
 an Arc. Production high-index descriptor writers are NOT connected yet.
 
-With VICTORY_GUEST_MAP=1, the live list retains each map it binds. The direct
+With VICTORY_GUEST_MAP=TILL, the live list retains each map it binds. The direct
 queue submission deduplicates maps, freezes each after heap synchronization
 and make_waiting, executes, signals, checks the event and completed fence,
 then registers and collects the native snapshot. Repeated list submissions
@@ -112,7 +112,7 @@ fence registration before deleting superseded production paths.
 
 ## DESC.5BCD-D — high guest write/residency candidate (opt-in)
 
-`VICTORY_GUEST_MAP=1` now extends logical guest tracking beyond the capped
+`VICTORY_GUEST_MAP=TILL` now extends logical guest tracking beyond the capped
 identity prefix. Descriptor API writes/copies, pending replay, write-watch
 byte copies, buffer sweeps, texture publication/remakes/flips and invalidation
 use the high overlay. `HostHeap::count()` is still the contiguous physical

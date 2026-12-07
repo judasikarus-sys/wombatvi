@@ -39,7 +39,7 @@ enum Kind {
 
 fn low() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_UPLOAD_LOW").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_UPLOAD_LOW"))
 }
 
 /// The first place of `n` free blocks side by side.

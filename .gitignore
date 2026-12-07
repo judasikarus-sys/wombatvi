@@ -6,7 +6,7 @@
 #
 # Everything is built from legally obtained, user-supplied files at runtime.
 # This file is the first line of defence.
-# `cargo xtask policy` and the pre-commit hook in .githooks/ are authoritative.
+# `wombatvi_policy` (native/tools) and the pre-commit hook in .githooks/ are authoritative.
 #
 # See docs/asset-policy.md.
 # ---------------------------------------------------------------------------

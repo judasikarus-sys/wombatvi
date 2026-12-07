@@ -304,7 +304,7 @@ fn of_builder(shaders: &[Arc<Shader>]) -> bool {
 #[cfg(windows)]
 pub(crate) fn builder_quarantined(this: This) -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
-    is_builder(this) && *ON.get_or_init(|| std::env::var_os("VICTORY_BVH_QUARANTINE").is_some_and(|v| v == "1"))
+    is_builder(this) && *ON.get_or_init(|| victory_formats::switch::on("VICTORY_BVH_QUARANTINE"))
 }
 
 /// Whether the title's pipeline `this` is one of the structure builder's.
@@ -330,7 +330,7 @@ pub(crate) fn builder_rests(why: &'static str) {
 #[cfg(windows)]
 pub(crate) fn builder_runs() -> bool {
     static ALLOWED: OnceLock<bool> = OnceLock::new();
-    if !*ALLOWED.get_or_init(|| std::env::var_os("VICTORY_BVH_BUILDER").is_some_and(|v| v == "1")) {
+    if !*ALLOWED.get_or_init(|| victory_formats::switch::on("VICTORY_BVH_BUILDER")) {
         return false;
     }
     let mut b = BUILDER.lock().unwrap_or_else(|e| e.into_inner());
@@ -493,7 +493,7 @@ pub(crate) fn hold_present() -> bool {
     static SINCE: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
     static HELD: AtomicU64 = AtomicU64::new(0);
     static HOLDING: AtomicBool = AtomicBool::new(false);
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_FIRST_HOLD").is_none_or(|v| v != "0")) || !library::cold_start() {
+    if !*ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_FIRST_HOLD")) || !library::cold_start() {
         return false;
     }
     let waiting = make::waiting();

@@ -758,7 +758,7 @@ pub(super) fn on() -> bool {
     }
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        (std::env::var_os("VICTORY_ASYNC_SUBMIT").is_some_and(|v| v == "1") || crate::list::thin::wanted()) && started()
+        (victory_formats::switch::on("VICTORY_ASYNC_SUBMIT") || crate::list::thin::wanted()) && started()
     })
 }
 

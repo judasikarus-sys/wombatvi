@@ -27,7 +27,7 @@ const LOCAL_SITES: [(usize, u32, u32); 3] =
     [(0x4d20, 0xBE86_244A, 0xBE86_047E), (0x5128, 0xBE98_244A, 0xBE98_047E), (0x55a8, 0xBE98_244A, 0xBE98_047E)];
 
 pub(super) fn on() -> bool {
-    std::env::var("VICTORY_WATER_ALL_WRITE").map_or(true, |v| v.trim() != "0")
+    crate::switch::default_on("VICTORY_WATER_ALL_WRITE")
 }
 
 /// Patches `native` if it is one of the two programs, as built for the console; else leaves it.

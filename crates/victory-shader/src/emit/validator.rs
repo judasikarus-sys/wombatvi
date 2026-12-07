@@ -27,6 +27,16 @@ const IID_IDXC_VALIDATOR: Guid = Guid(
     0x4826,
     [0x98, 0x11, 0x28, 0x57, 0xe7, 0x97, 0xf4, 0x9a],
 );
+const IID_IDXC_VERSION_INFO: Guid = Guid(
+    0xb04f_5b50,
+    0x2059,
+    0x4f12,
+    [0xa8, 0xff, 0xa1, 0xe0, 0xcd, 0xe1, 0xcc, 0x7e],
+);
+/// Shader Model 6.6's validator (directly indexed heaps, 64-bit heap atomics), which every
+/// translated shader needs. Older ones are refused: SDK 10.0.19041's (validator 1.5) crashes
+/// in `Validate` on 64-bit heap atomics (`atomic_tests`) instead of rejecting them.
+const MIN_VERSION: (u32, u32) = (1, 6);
 /// `DxcValidatorFlags_InPlaceEdit`: sign the container we pass.
 const IN_PLACE_EDIT: u32 = 1;
 
@@ -155,9 +165,36 @@ impl Validator {
             if hr < 0 || object.is_null() {
                 return Err(format!("DxcCreateInstance(validator) failed: {hr:#x}"));
             }
-            Ok(Validator {
+            let validator = Validator {
                 object: object.cast(),
-            })
+            };
+            match validator.version() {
+                Some(v) if v >= MIN_VERSION => Ok(validator),
+                v => Err(format!(
+                    "{} is validator {v:?}; Shader Model 6.6 needs {MIN_VERSION:?} or newer (VICTORY_DXIL names another)",
+                    String::from_utf16_lossy(&name[..name.len() - 1])
+                )),
+            }
+        }
+    }
+
+    /// The validator's (major, minor) version (`IDxcVersionInfo::GetVersion`).
+    pub fn version(&self) -> Option<(u32, u32)> {
+        type Qi = unsafe extern "system" fn(Object, *const Guid, *mut *mut c_void) -> Hresult;
+        type GetVersion = unsafe extern "system" fn(Object, *mut u32, *mut u32) -> Hresult;
+        // SAFETY: IUnknown::QueryInterface (slot 0) on our object; then
+        // IDxcVersionInfo::GetVersion (slot 3) and Release on the reference it gave.
+        unsafe {
+            let mut info: *mut c_void = std::ptr::null_mut();
+            let hr = method::<Qi>(self.object, 0)(self.object, &IID_IDXC_VERSION_INFO, &mut info);
+            if hr < 0 || info.is_null() {
+                return None;
+            }
+            let info: Object = info.cast();
+            let (mut major, mut minor) = (0, 0);
+            let hr = method::<GetVersion>(info, 3)(info, &mut major, &mut minor);
+            release(info);
+            (hr >= 0).then_some((major, minor))
         }
     }
 

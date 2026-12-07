@@ -251,7 +251,7 @@ fn keep_awake() {
         SetThreadExecutionState, ES_CONTINUOUS, ES_DISPLAY_REQUIRED, ES_SYSTEM_REQUIRED,
     };
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_KEEP_AWAKE").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_KEEP_AWAKE")) {
         return;
     }
     // SAFETY: a plain power request on the calling thread.
@@ -338,7 +338,7 @@ fn tell_launcher(wparam: WPARAM, lparam: LPARAM) -> bool {
         _ => return false,
     };
     // Held keys repeat: only the first press.
-    if lparam & (1 << 30) != 0 || !*ON.get_or_init(|| std::env::var_os("VICTORY_LAUNCHER_KEYS").is_some_and(|v| v == "1")) {
+    if lparam & (1 << 30) != 0 || !*ON.get_or_init(|| victory_formats::switch::on("VICTORY_LAUNCHER_KEYS")) {
         return false;
     }
     // SAFETY: plain calls: any process may take the front until the next

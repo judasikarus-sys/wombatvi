@@ -1,3 +1,6 @@
 #!/bin/sh
-# Enforces the asset policy on every commit. Install with: cargo xtask install-hooks
-exec cargo xtask policy --staged
+# Enforces the asset policy on every commit. Install with: scripts/install-hooks.ps1
+# (which configures target/policy; the build remembers its compiler).
+cmake --build target/policy --target wombatvi_policy >/dev/null ||
+    { echo "pre-commit: cannot build the policy checker; run scripts/install-hooks.ps1" >&2; exit 1; }
+exec target/policy/wombatvi_policy --staged

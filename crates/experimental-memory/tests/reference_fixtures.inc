@@ -103,7 +103,7 @@
         assert_eq!(output, expected);
         eprintln!("BC7 native {}", if used_reference { "off" } else { "on" });
 
-        if std::env::var_os("FOX_BC7_BENCH").is_some() {
+        if experimental_memory::switch::on("FOX_BC7_BENCH") {
             let iterations = 300;
             for native in [false, true] {
                 let started = std::time::Instant::now();

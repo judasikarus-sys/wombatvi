@@ -460,7 +460,7 @@ fn twin_texture(
         return None;
     }
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_DEPTH_TWINS").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| victory_formats::switch::normalized("VICTORY_DEPTH_TWINS").map_or(true, |v| v != "0")) {
         return None;
     }
     // R32G8X24 and R24G8 typeless: depth with a stencil plane, whose twin
@@ -1342,7 +1342,7 @@ struct Hosted {
 pub(crate) fn held_only() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        std::env::var_os("VICTORY_HELD_LEVELS").is_none_or(|v| v != "0") && !crate::tiles::wanted()
+        victory_formats::switch::default_on("VICTORY_HELD_LEVELS") && !crate::tiles::wanted()
     })
 }
 
@@ -1487,13 +1487,25 @@ fn textures() -> std::sync::MutexGuard<'static, std::collections::BTreeSet<usize
     TEXTURES.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-/// The title textures the host renders to or writes (targets, depth,
-/// unordered access), by the address of their memory: what a view the
-/// title places in that memory in another format shows ([`alias_of`]). A
-/// texture leaves the table before it is freed.
+/// What the native texture registry ([`crate::texture::registry`]) compares
+/// of a texture described by `desc`: its alias matching (`alias_of`) and its
+/// diagnostics. `element` is bytes * 16 + texels per element (0: unknown).
 #[cfg(windows)]
-static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+pub(crate) fn registry_shape(desc: &ResourceDesc) -> crate::texture::registry::Shape {
+    let element = element(desc.format).map_or(0, |(bytes, texels)| (bytes * 16 + texels) as u32);
+    crate::texture::registry::Shape::new(
+        desc.dimension,
+        desc.width,
+        desc.height,
+        u32::from(desc.depth_or_array_size),
+        u32::from(desc.mip_levels),
+        desc.format,
+        desc.sample_count,
+        desc.flags,
+        element,
+        target_format(desc.format) == desc.format,
+    )
+}
 
 /// For `this`, a texture made for a view the title placed in memory
 /// ([`texture_at`]): the title texture the host writes that lies in the
@@ -1513,20 +1525,33 @@ static TARGETS_AT: std::sync::Mutex<std::collections::BTreeMap<u64, usize>> =
 /// one layer were found at first, and the programs behind the others read
 /// the title's unwritten memory - the sky light cache's second stage wrote
 /// all zeros from a first stage that held light (run 88).
+/// Several targets placed at one address (heap aliasing): the one written
+/// last is authoritative (RT.A2; the address map this replaced kept only the
+/// newest made, and lost the others once that one was released).
+/// RT.A3: a view that is not like the target (fewer or other levels, one
+/// layer of an array, placed inside the target's memory, another texel
+/// layout) is planned by the Fortran layout engine from both guest layouts:
+/// each view level and layer whose guest bytes are exactly a target
+/// level's and layer's is copied from it (the native executor,
+/// `crate::texture::alias`); the others are filled from title memory (outside
+/// the target, where it is the contents) or, over the target's bytes with no
+/// exact source, said and counted ([`AliasStats`]): no copy keeps their bits.
 /// `VICTORY_ALIAS_COPY=0`: none is found, as before; `=1`: only textures
-/// of one level and one layer, as at first.
+/// of one level and one layer, as at first. `VICTORY_ALIAS_PLAN=FRAN`: like textures only,
+/// as before RT.A3 (`TILL` or unset: on; WOMBAT.BOOL).
 #[cfg(windows)]
-pub(crate) fn alias_of(this: This) -> Option<This> {
+pub(crate) fn alias_of(this: This) -> Option<Alias> {
+    use crate::texture::registry::{self, Plan, WtlCopy};
     use std::sync::atomic::Ordering::Relaxed;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     if this.is_null()
-        || !*ON.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "0"))
+        || !*ON.get_or_init(|| victory_formats::switch::normalized("VICTORY_ALIAS_COPY").map_or(true, |v| v != "0"))
     {
         return None;
     }
     static WHOLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let whole =
-        *WHOLE.get_or_init(|| std::env::var_os("VICTORY_ALIAS_COPY").is_none_or(|v| v != "1"));
+        *WHOLE.get_or_init(|| victory_formats::switch::normalized("VICTORY_ALIAS_COPY").map_or(true, |v| v != "1"));
     let r = resource(this);
     // A level count of 0 asks for a full chain: not counted here.
     let one = |d: &ResourceDesc| {
@@ -1539,47 +1564,125 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
     if !r.host.placed.load(Relaxed) || !fills(&r.desc) || !one(&r.desc) {
         return None;
     }
-    // Under the table's lock: a texture leaves it before it is freed.
-    let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-    let other = *targets.get(&(r.data() as u64))? as This;
-    let o = resource(other);
-    const DEPTH: u32 = 0x2;
-    let same = one(&o.desc)
-        && o.desc.dimension == r.desc.dimension
-        && o.desc.width == r.desc.width
-        && o.desc.height == r.desc.height
-        && o.desc.mip_levels == r.desc.mip_levels
-        && o.desc.depth_or_array_size == r.desc.depth_or_array_size
-        && o.desc.flags & DEPTH == 0
-        && target_format(o.desc.format) == o.desc.format
-        && element(o.desc.format).is_some_and(|e| e.1 == 1 && Some(e) == element(r.desc.format));
-    if !same && r.desc.sample_count <= 1 {
-        // What shaders wrote there is on the card in the other texture; this
-        // one is filled from title memory, which they never reached. Each
-        // kind of pair is said once.
-        static SAID: std::sync::Mutex<std::collections::BTreeSet<[u32; 6]>> =
-            std::sync::Mutex::new(std::collections::BTreeSet::new());
-        let pair = [
-            r.desc.width as u32,
-            r.desc.height,
-            r.desc.format,
-            o.desc.width as u32,
-            o.desc.height,
-            o.desc.format,
-        ];
-        let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
-        if said.len() < 64 && said.insert(pair) {
-            tracing::warn!(
-                view = ?this,
-                texture = ?other,
-                "a placed texture lies where a texture the host writes does, and is not like it (width, height, format of each): {pair:?}, levels {} and {}, layers {} and {}",
-                r.desc.mip_levels, o.desc.mip_levels, r.desc.depth_or_array_size, o.desc.depth_or_array_size
-            );
+    let partial = whole && alias_plans();
+    let (start, shape) = (r.data() as u64, registry_shape(&r.desc));
+    let mut out = [WtlCopy::default(); ALIAS_ENTRIES];
+    // The view's guest layout is worked out only when a target is there
+    // and is not like it (the common reads have no target or the identity).
+    let mut planned = registry::plan(start, &shape, None, whole, partial, &mut out);
+    if partial
+        && let Plan::Unplanned = planned
+        && let Some(guest) = guest_layout(&r.desc)
+    {
+        planned = registry::plan(start, &shape, Some(&guest), whole, partial, &mut out);
+    }
+    let (target, count, matched, engine) = match planned {
+        Plan::None => return None,
+        Plan::Unplanned => {
+            ALIAS_STATS.unplanned.fetch_add(1, Relaxed);
+            said_once(this, r, "is not like it and has no copy plan (VICTORY_ALIAS_PLAN off, no guest layout, or the layout engine is not built); it is filled from title memory");
+            return None;
+        }
+        Plan::Found { target, count, matched, engine } => (target, count, matched, engine),
+    };
+    let copies = &out[..count];
+    if engine == registry::PLAN_LAYOUT {
+        static FIRST: std::sync::Once = std::sync::Once::new();
+        FIRST.call_once(|| tracing::info!(matched, parts = count, "alias copy plans: the Fortran layout engine plans views that are not like their target (VICTORY_ALIAS_PLAN)"));
+        let n = ALIAS_STATS.layout_plans.fetch_add(1, Relaxed) + 1;
+        if n.is_power_of_two() && n >= 1024 {
+            let [identity, layout, entries, unplanned] = registry::plan_stats();
+            tracing::info!(identity, layout, entries, unplanned, "alias copy plans so far (identity, by the layout engine, entries it matched, targets without a plan)");
         }
     }
-    same.then_some(other)
+    let conflicts = copies.iter().filter(|c| matches!(c.status, registry::CONFLICT | registry::SUB_UNSUPPORTED)).count();
+    if conflicts > 0 {
+        ALIAS_STATS.conflict_parts.fetch_add(conflicts as u64, Relaxed);
+        said_once(this, r, "has levels or layers over its bytes that no copy reproduces bit for bit (another texel layout, or a partial 3D view); they are filled from title memory");
+    }
+    if matched == 0 {
+        return None;
+    }
+    Some(Alias {
+        source: target as This,
+        complete: matched == count,
+        copies: copies.into(),
+    })
 }
 
+/// The most view levels times layers a plan covers.
+#[cfg(windows)]
+const ALIAS_ENTRIES: usize = 256;
+
+/// RT.A3: the target a view the title placed reads ([`alias_of`]) and how.
+#[cfg(windows)]
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct Alias {
+    /// The authoritative target.
+    pub(crate) source: This,
+    /// One entry per view level and layer (D3D12 subresource order).
+    pub(crate) copies: Box<[crate::texture::registry::WtlCopy]>,
+    /// Every level and layer has an exact source: nothing of the view comes
+    /// from title memory.
+    pub(crate) complete: bool,
+}
+
+/// Counters of [`alias_of`] (RT.A3).
+#[cfg(windows)]
+pub(crate) struct AliasStats {
+    pub(crate) layout_plans: std::sync::atomic::AtomicU64,
+    pub(crate) conflict_parts: std::sync::atomic::AtomicU64,
+    pub(crate) unplanned: std::sync::atomic::AtomicU64,
+}
+
+#[cfg(windows)]
+pub(crate) static ALIAS_STATS: AliasStats = AliasStats {
+    layout_plans: std::sync::atomic::AtomicU64::new(0),
+    conflict_parts: std::sync::atomic::AtomicU64::new(0),
+    unplanned: std::sync::atomic::AtomicU64::new(0),
+};
+
+/// Whether views unlike their target are planned (`VICTORY_ALIAS_PLAN`: on
+/// unless `FRAN`; legacy `0` accepted), said once with whether the DLL has the layout
+/// engine (`WOMBATVI_FORTRAN_LAYOUT`; without it no plan is made).
+#[cfg(windows)]
+fn alias_plans() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = !victory_formats::switch::off("VICTORY_ALIAS_PLAN");
+        let engine = crate::texture::registry::layout_engine();
+        tracing::info!(plans = victory_formats::switch::spelling(on), fortran_layout_engine = engine, "alias copy plans (VICTORY_ALIAS_PLAN=TILL/FRAN; layout engine built: WOMBATVI_FORTRAN_LAYOUT)");
+        on
+    })
+}
+
+/// The guest layout of a texture's first plane, for the layout engine.
+#[cfg(windows)]
+pub(crate) fn guest_layout(desc: &ResourceDesc) -> Option<crate::texture::registry::WtlDesc> {
+    texture_layout(desc).map(|t| crate::texture::registry::WtlDesc::of(&t.planes[0].layout.desc))
+}
+
+/// Says once per kind of pair (at most 64) what [`alias_of`] found for a view
+/// over a target it cannot read whole.
+#[cfg(windows)]
+fn said_once(this: This, r: &Resource, what: &str) {
+    static SAID: std::sync::Mutex<std::collections::BTreeSet<[u32; 6]>> =
+        std::sync::Mutex::new(std::collections::BTreeSet::new());
+    // The target's shape as the registry keeps it (the target itself may be
+    // let go meanwhile on another thread).
+    let o = crate::texture::registry::containing(r.data() as u64, crate::texture::registry::TARGET, false)
+        .map(|hit| hit.shape)
+        .unwrap_or_default();
+    let pair = [r.desc.width as u32, r.desc.height, r.desc.format, o.width as u32, o.height, o.format];
+    let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
+    if said.len() < 64 && said.insert(pair) {
+        tracing::warn!(
+            view = ?this,
+            "a placed texture lies where a texture the host writes does, and {what} (width, height, format of each): {pair:?}, levels {} and {}, layers {} and {}",
+            r.desc.mip_levels, o.levels, r.desc.depth_or_array_size, o.layers
+        );
+    }
+}
 /// Says (once per kind of pair, at most 64 lines) that the texture the
 /// title placed at `address` ([`texture_at`]), `this`, lies inside the
 /// memory of a texture the host renders to or writes without starting
@@ -1588,22 +1691,15 @@ pub(crate) fn alias_of(this: This) -> Option<This> {
 /// filled from title memory, which the host's writes never reach: what
 /// lay there before (another texture's bytes) or zeros. Diagnostics for
 /// textures that read as noise or black where the title rendered them.
+/// (Every target whose range holds the address counts, the newest written
+/// first: the address map this replaced looked at the nearest start below
+/// it alone, RT.A2.)
 #[cfg(windows)]
 fn placed_inside_target(address: u64, this: This) {
-    let hit = {
-        let targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-        targets.range(..address).next_back().map(|(&start, &other)| (start, other))
-    };
-    let Some((start, other)) = hit else {
+    let Some(hit) = crate::texture::registry::containing(address, crate::texture::registry::TARGET, true) else {
         return;
     };
-    let (r, o) = (resource(this), resource(other as This));
-    let Some(size) = footprint(&o.desc).map(|f| f.size) else {
-        return;
-    };
-    if address >= start.saturating_add(size) {
-        return;
-    }
+    let (r, o) = (resource(this), hit.shape);
     static SAID: std::sync::Mutex<std::collections::BTreeSet<[u32; 8]>> =
         std::sync::Mutex::new(std::collections::BTreeSet::new());
     let pair = [
@@ -1611,19 +1707,19 @@ fn placed_inside_target(address: u64, this: This) {
         r.desc.height,
         r.desc.format,
         u32::from(r.desc.mip_levels),
-        o.desc.width as u32,
-        o.desc.height,
-        o.desc.format,
-        u32::from(o.desc.mip_levels),
+        o.width as u32,
+        o.height,
+        o.format,
+        o.levels,
     ];
     let mut said = SAID.lock().unwrap_or_else(|e| e.into_inner());
     if said.len() < 64 && said.insert(pair) {
         tracing::warn!(
             view = ?this,
-            texture = ?other,
-            offset = format_args!("{:#x}", address - start),
-            target_bytes = size,
-            target_flags = format_args!("{:#x}", o.desc.flags),
+            texture = format_args!("{:#x}", hit.id),
+            offset = format_args!("{:#x}", address - hit.start),
+            target_bytes = hit.bytes,
+            target_flags = format_args!("{:#x}", o.flags),
             "a placed texture lies inside the memory of a texture the host writes, not at its start: it is filled from title memory, which the host's writes never reach (width, height, format, levels of each): {pair:?}"
         );
     }
@@ -1635,7 +1731,7 @@ fn placed_inside_target(address: u64, this: This) {
 #[cfg(windows)]
 fn lazy() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("VICTORY_LAZY_TEXTURES").is_none_or(|v| v != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_LAZY_TEXTURES"))
 }
 
 /// Whether a texture described by `desc` takes its contents from title
@@ -2462,7 +2558,7 @@ pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var_os("VICTORY_TEXTURE_SWEEP").is_none_or(|v| v != "0")) {
+    if !*ON.get_or_init(|| victory_formats::switch::normalized("VICTORY_TEXTURE_SWEEP").map_or(true, |v| v != "0")) {
         return;
     }
     // Copies replaced by ones with more levels, as any let go.
@@ -2479,7 +2575,7 @@ pub(crate) fn let_go_idle() {
     let memory = crate::host::host().and_then(|h| h.video_memory());
     static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     let keep = *KEEP
-        .get_or_init(|| !matches!(std::env::var("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
+        .get_or_init(|| !matches!(victory_formats::switch::normalized("VICTORY_TEXTURE_KEEP").as_deref(), Ok("0") | Ok("1")));
     let (idle_ms, most) = match memory {
         Some([budget, used, ..]) if keep => {
             let used = used.saturating_sub(crate::pool::texture_room())
@@ -2610,7 +2706,7 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
     const IDLE_MS: u64 = 2_000;
     const IDLE_FRAMES: u64 = 4;
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    if !*ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_BACK").map_or(true, |v| v.trim() != "0")) {
+    if !*ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_TEXTURES_BACK")) {
         return;
     }
     let Some([budget, used, ..]) = memory else { return };
@@ -2978,7 +3074,7 @@ pub(crate) fn made_copy(this: This) -> Option<std::sync::Arc<HostTexture>> {
 #[cfg(windows)]
 pub(crate) fn textures_in_pc() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var("VICTORY_TEXTURES_IN_PC").map_or(true, |v| v.trim() != "0"))
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_TEXTURES_IN_PC"))
 }
 
 /// Whether a texture may be made in the PC's memory now ([`textures_in_pc`]):
@@ -3407,11 +3503,21 @@ fn hand_out_resource(
         let at = std::ptr::from_ref::<Resource>(&resource) as usize;
         textures().insert(at);
         crate::texback::replaced(resource.data() as usize);
+        // A texture the host renders to or writes: where it lies, for views
+        // the title places in its memory ([`alias_of`], [`placed_inside_target`]).
         if !fills(&desc) {
-            TARGETS_AT
-                .lock()
-                .unwrap_or_else(|e| e.into_inner())
-                .insert(resource.data() as u64, at);
+            let bytes = footprint(&desc).map_or(1, |f| f.size.max(1));
+            crate::texture::registry::mark(
+                at,
+                resource.data() as u64,
+                bytes,
+                crate::texture::registry::TARGET,
+                Some(&registry_shape(&desc)),
+            );
+            // RT.A3: its guest layout, for plans of views unlike it.
+            if let Some(guest) = guest_layout(&desc) {
+                crate::texture::registry::describe(at, &guest);
+            }
         }
         if !lazy() {
             let _ = hosted(at as This, true);
@@ -3434,13 +3540,8 @@ impl Drop for Resource {
             let address = std::ptr::from_ref::<Resource>(self) as usize;
             crate::texback::released(address);
             textures().remove(&address);
-            if !fills(&self.desc) {
-                let mut targets = TARGETS_AT.lock().unwrap_or_else(|e| e.into_inner());
-                let at = self.data() as u64;
-                if targets.get(&at) == Some(&(std::ptr::from_ref::<Resource>(self) as usize)) {
-                    targets.remove(&at);
-                }
-            }
+            // Before it is freed: no view finds it as the texture it shows.
+            crate::texture::registry::forget(address);
         }
         let made = self
             .host
@@ -3766,7 +3867,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     #[cfg(feature = "diagnostics")]
     let raw = *desc;
     let mut key = *desc;
-    if !*KEPT.get_or_init(|| std::env::var_os("VICTORY_PLACED_FILLER").is_some_and(|v| v == "1")) {
+    if !*KEPT.get_or_init(|| victory_formats::switch::on("VICTORY_PLACED_FILLER")) {
         key[1] = 0;
         key[13] = 0;
     }
@@ -3815,11 +3916,14 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     }
     map.insert((address, *desc), out as usize);
     crate::texture::placed_in_host_written(address, desc);
-    placed_inside_target(address, out);
     resource(out)
         .host
         .placed
         .store(true, std::sync::atomic::Ordering::Relaxed);
+    // (RT.A3: a view inside a target that has an exact source is copied.)
+    if alias_of(out).is_none() {
+        placed_inside_target(address, out);
+    }
     Some(out)
 }
 
@@ -4685,6 +4789,927 @@ mod tests {
         for row in 0..4 {
             let at = row * 256;
             assert_eq!(read[at..at + 16], bytes[at..at + 16], "row {row}");
+        }
+    }
+
+    /// RT.A2: two render targets placed at one heap offset, and a view the
+    /// title places there in another format: the view shows the target
+    /// written last (the newest made until one is written), and releasing
+    /// one leaves the other. (The address map this replaced kept the newest
+    /// made alone: once that one was released, the older target was lost
+    /// and the view was filled from title memory.)
+    #[cfg(windows)]
+    #[test]
+    fn a_view_shows_the_target_written_last_at_its_address() {
+        let null = std::ptr::null();
+        let heap = heap(4 * KIB_64);
+        let target = ResourceDesc { flags: 0x1, ..texture(64, 64, 28, 1) };
+        let place = |desc: &ResourceDesc| {
+            let mut out = null;
+            assert_eq!(create_placed(null, heap, 0, desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut out), S_OK);
+            out
+        };
+        let (a, b) = (place(&target), place(&target));
+        let address = texture_memory(a).unwrap().0 as u64;
+        assert_eq!(texture_memory(b).unwrap().0 as u64, address);
+        // The view: the same texels as UINT (format 30), filled by the title.
+        let view_desc = texture(64, 64, 30, 1);
+        // SAFETY: 56 bytes in the description's layout.
+        let words = unsafe { std::ptr::from_ref(&view_desc).cast::<[u32; 14]>().read_unaligned() };
+        let view = texture_at(address, &words).expect("a placed view");
+        assert_eq!(alias_of(view).map(|a| a.source), Some(b), "the newest made");
+        assert_eq!(slot::<Release>(b, 0x10)(b), 0);
+        assert_eq!(alias_of(view).map(|a| a.source), Some(a), "the other target stays found");
+        let c = place(&target);
+        assert_eq!(alias_of(view).map(|a| a.source), Some(c));
+        crate::texture::host_written(a);
+        assert_eq!(alias_of(view).map(|a| a.source), Some(a), "written last");
+        assert_eq!(slot::<Release>(a, 0x10)(a), 0);
+        assert_eq!(alias_of(view).map(|a| a.source), Some(c));
+        assert_eq!(slot::<Release>(c, 0x10)(c), 0);
+        assert_eq!(alias_of(view), None);
+    }
+
+    /// RT.A5: what [`alias_of`] costs per call on the production path (the
+    /// registry lookup, and the Fortran plan for a view unlike its target),
+    /// and the executor's measuring pass (`cargo test --release -p
+    /// victory-gpu --lib ... -- --ignored alias_planning_cost --nocapture`).
+    /// Synthetic: not gameplay.
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "benchmark"]
+    fn alias_planning_cost() {
+        use std::hint::black_box;
+        use std::time::Instant;
+        let null = std::ptr::null();
+        let target_desc = ResourceDesc { flags: 0x4, depth_or_array_size: 4, ..texture(64, 64, 42, 7) };
+        let slice = texture_layout(&target_desc).unwrap().planes[0].layout.slice_size;
+        let heap = heap((8 * slice).next_multiple_of(KIB_64));
+        let mut target = null;
+        assert_eq!(create_placed(null, heap, 0, &target_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut target), S_OK);
+        let start = texture_memory(target).unwrap().0 as u64;
+        let words = |d: &ResourceDesc| {
+            // SAFETY: 56 bytes in the description's layout.
+            unsafe { std::ptr::from_ref(d).cast::<[u32; 14]>().read_unaligned() }
+        };
+        let cases = [
+            ("no target there", 6 * slice, texture(64, 64, 30, 7)),
+            ("a target like it (identity)", 0, ResourceDesc { flags: 0, ..texture(64, 64, 42, 7) }),
+            ("layout plan, 7 levels at layer 2", 2 * slice, texture(64, 64, 30, 7)),
+            ("layout plan, 2 layers past the end", 3 * slice, ResourceDesc { depth_or_array_size: 2, ..texture(64, 64, 30, 7) }),
+        ];
+        let n = 20_000u32;
+        let host = crate::host::host();
+        for (name, at, desc) in &cases {
+            let view = texture_at(start + at, &words(desc)).expect("a placed view");
+            let found = alias_of(view);
+            let began = Instant::now();
+            for _ in 0..n {
+                black_box(alias_of(black_box(view)));
+            }
+            let plan_ns = began.elapsed().as_nanos() as f64 / f64::from(n);
+            let measure_ns = found.as_ref().zip(host).and_then(|(a, host)| {
+                let (from, to) = (host_resource(a.source)?, host_resource(view)?);
+                let began = Instant::now();
+                for _ in 0..n {
+                    black_box(crate::texture::registry::alias_copy(&host.device, None, from, to, None, &a.copies));
+                }
+                Some(began.elapsed().as_nanos() as f64 / f64::from(n))
+            });
+            let entries = found.as_ref().map_or(0, |a| a.copies.len());
+            println!("{name}: alias_of {plan_ns:.0} ns ({entries} entries); executor measuring pass {measure_ns:.0?} ns");
+            assert_eq!(slot::<Release>(view, 0x10)(view), 0);
+        }
+        assert_eq!(slot::<Release>(target, 0x10)(target), 0);
+        assert_eq!(slot::<Release>(heap, 0x10)(heap), 0);
+    }
+
+    /// RT.A3.H / RT.A5: views the title places over a target written on the
+    /// GPU are read from it bit for bit through the production path:
+    /// [`alias_of`] plans them (the Fortran layout engine for views unlike
+    /// the target) and `crate::texture::alias` records the native copies. The
+    /// target (R32_UINT, 64x64, 7 levels, 4 layers, unordered access) is
+    /// written by a compute shader with a value unique to every level, layer
+    /// and texel; each view (RGBA8_UINT) is read back through a shader
+    /// resource view and compared word for word with the level and layer its
+    /// plan names. Every plan entry is checked against a brute-force model
+    /// on the Rust layout (the exact element addresses of both). Covered: the
+    /// whole chain of a layer at another layer's offset, a smaller texture
+    /// at the start (partial), one level of one layer at its own offset, a
+    /// view past the target's end (partial; the outside layer is title
+    /// memory), and a view of another swizzle mode (conflict: no copy).
+    #[cfg(windows)]
+    #[test]
+    fn placed_views_read_the_targets_levels_and_layers_exactly() {
+        use crate::texture::registry::{CONFLICT, MATCHED, OUTSIDE};
+        use std::sync::atomic::Ordering::Relaxed;
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::s;
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU (Shader Model 6.6); not run");
+            return;
+        };
+        if !crate::texture::registry::layout_engine() {
+            eprintln!("the DLL has no layout engine (WOMBATVI_FORTRAN_LAYOUT=OFF); not run");
+            return;
+        }
+        const LAYERS: u32 = 4;
+        const MIPS: u16 = 7;
+        let null = std::ptr::null();
+        let target_desc = ResourceDesc { flags: 0x4, depth_or_array_size: LAYERS as u16, ..texture(64, 64, 42, MIPS) };
+        let layout_of = |d: &ResourceDesc| texture_layout(d).expect("a guest layout").planes.remove(0).layout;
+        let target_layout = layout_of(&target_desc);
+        let slice = target_layout.slice_size;
+        let heap = heap((6 * slice).next_multiple_of(KIB_64));
+        let mut target = null;
+        assert_eq!(create_placed(null, heap, 0, &target_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut target), S_OK);
+        let start = texture_memory(target).unwrap().0 as u64;
+        let target_host = host_resource(target).expect("the target's host copy").clone();
+
+        // One shader-visible heap: the target's level UAVs, then a view's SRV.
+        let code = crate::host::compile(include_str!("texture/alias_check.hlsl"), s!("fill"), s!("cs_5_1")).unwrap();
+        let read = crate::host::compile(include_str!("texture/alias_check.hlsl"), s!("read"), s!("cs_5_1")).unwrap();
+        // SAFETY: plain creation calls with descriptions of ours.
+        let (signature, fill_pso, read_pso, descriptors) = unsafe {
+            let signature: ID3D12RootSignature = host.device.CreateRootSignature(0, &code[..]).unwrap();
+            let pso = |bytes: &[u8]| -> ID3D12PipelineState {
+                host.device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&signature),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                        ..Default::default()
+                    })
+                    .unwrap()
+            };
+            let descriptors: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 16,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            (signature.clone(), pso(&code), pso(&read), descriptors)
+        };
+        // SAFETY: plain queries of a live heap.
+        let (cpu0, gpu0, step) = unsafe {
+            (
+                descriptors.GetCPUDescriptorHandleForHeapStart().ptr,
+                descriptors.GetGPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+            )
+        };
+        let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0 + (i * step) as usize };
+        let gpu = |i: u32| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0 + u64::from(i * step) };
+        let srv = |resource: Option<&ID3D12Resource>, mips: u32, layers: u32| {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UINT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: mips, FirstArraySlice: 0, ArraySize: layers, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+                },
+            };
+            // SAFETY: a live resource (or a null descriptor) and a slot of ours.
+            unsafe { host.device.CreateShaderResourceView(resource, Some(&desc), cpu(8)) };
+        };
+        srv(None, 1, 1);
+        let result_bytes = 64 * 64 * 4 * 2 * 4 / 3 + 4096;
+        let result = host.uav_buffer(result_bytes).expect("a result buffer");
+        // SAFETY: a live buffer.
+        let result_va = unsafe { result.GetGPUVirtualAddress() };
+        let bind = |l: &ID3D12GraphicsCommandList, pso: &ID3D12PipelineState| {
+            // SAFETY: an open list and live objects.
+            unsafe {
+                l.SetDescriptorHeaps(&[Some(descriptors.clone())]);
+                l.SetComputeRootSignature(&signature);
+                l.SetPipelineState(pso);
+                l.SetComputeRootDescriptorTable(0, gpu(0));
+                l.SetComputeRootDescriptorTable(1, gpu(8));
+                l.SetComputeRootUnorderedAccessView(3, result_va);
+            }
+        };
+
+        // The pattern: every level of every layer of the target, on the GPU.
+        let fill = host.new_list().unwrap();
+        assert!(fill.transition(target, 0x8).is_none(), "the first use: the prelude moves it");
+        bind(&fill.list, &fill_pso);
+        for mip in 0..u32::from(MIPS) {
+            let side = (64u32 >> mip).max(1);
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: 0, ArraySize: LAYERS, PlaneSlice: 0 },
+                },
+            };
+            // SAFETY: as above; one descriptor slot per level.
+            unsafe {
+                host.device.CreateUnorderedAccessView(&target_host, None::<&ID3D12Resource>, Some(&desc), cpu(mip));
+                fill.list.SetComputeRootDescriptorTable(0, gpu(mip));
+                let level = [mip, LAYERS, side, side];
+                fill.list.SetComputeRoot32BitConstants(2, 4, level.as_ptr().cast(), 0);
+                fill.list.Dispatch(side.div_ceil(8), side.div_ceil(8), LAYERS);
+            }
+        }
+        fill.close();
+        host.execute(&[&fill]);
+        crate::texture::host_written(target);
+
+        let words = |d: &ResourceDesc| {
+            // SAFETY: 56 bytes in the description's layout.
+            unsafe { std::ptr::from_ref(d).cast::<[u32; 14]>().read_unaligned() }
+        };
+        let pattern = |mip: u32, layer: u32, x: u32, y: u32| mip << 28 | layer << 24 | y << 12 | x;
+        // The plan the brute-force model gives a view subresource: the
+        // target level and layer whose every element lies at the address of
+        // the view's element of that position.
+        let model = |view: &victory_formats::texture::Layout, delta: u64, vm: u32, vl: u32| -> Option<i32> {
+            let m = view.mips[vm as usize];
+            if view.offset(vm, 0, 0, vl).is_err() {
+                return None;
+            }
+            (0..u32::from(MIPS)).flat_map(|tm| (0..LAYERS).map(move |tl| (tm, tl))).find_map(|(tm, tl)| {
+                let t = target_layout.mips[tm as usize];
+                let same = t.width == m.width
+                    && t.height == m.height
+                    && (0..m.height).all(|y| {
+                        (0..m.width).all(|x| {
+                            target_layout.offset(tm, x, y, tl).ok() == view.offset(vm, x, y, vl).ok().map(|o| o + delta)
+                        })
+                    });
+                same.then_some((tm + tl * u32::from(MIPS)) as i32)
+            })
+        };
+
+        struct Case {
+            name: &'static str,
+            at: u64,
+            desc: ResourceDesc,
+        }
+        let rgba = |side: u64, mips: u16, layers: u16| ResourceDesc { depth_or_array_size: layers, ..texture(side, side as u32, 30, mips) };
+        let level_1 = target_layout.mips[1].offset;
+        let cases = [
+            Case { name: "a whole layer at layer 2", at: 2 * slice, desc: rgba(64, MIPS, 1) },
+            Case { name: "a smaller texture at the start", at: 0, desc: rgba(32, 6, 1) },
+            Case { name: "level 1 of layer 1", at: slice + level_1, desc: rgba(32, 1, 1) },
+            Case { name: "two layers from layer 3, past the end", at: 3 * slice, desc: rgba(64, MIPS, 2) },
+            Case { name: "another swizzle mode at the start", at: 0, desc: ResourceDesc { layout: 0x106, ..rgba(64, 1, 1) } },
+        ];
+        let plans_before = crate::texture::registry::plan_stats()[1];
+        let conflicts_before = ALIAS_STATS.conflict_parts.load(Relaxed);
+        let mut views = Vec::new();
+        let (mut compared, mut partial) = (0usize, 0usize);
+        for case in &cases {
+            let view = texture_at(start + case.at, &words(&case.desc)).expect("a placed view");
+            views.push(view);
+            let view_layout = layout_of(&case.desc);
+            let (vmips, vlayers) = (u32::from(case.desc.mip_levels), u32::from(case.desc.depth_or_array_size));
+            let Some(alias) = alias_of(view) else {
+                // Only the conflict case has no exact source at all.
+                assert_eq!(case.desc.layout, 0x106, "{}: no plan", case.name);
+                for vl in 0..vlayers {
+                    for vm in 0..vmips {
+                        assert_eq!(model(&view_layout, case.at, vm, vl), None, "{}: level {vm} layer {vl}", case.name);
+                    }
+                }
+                assert!(ALIAS_STATS.conflict_parts.load(Relaxed) > conflicts_before, "{}: counted", case.name);
+                continue;
+            };
+            assert_eq!(alias.source, target, "{}", case.name);
+            assert_eq!(alias.copies.len() as u32, vmips * vlayers, "{}", case.name);
+            // The plan against the model, entry by entry.
+            for (i, c) in alias.copies.iter().enumerate() {
+                let (vm, vl) = (i as u32 % vmips, i as u32 / vmips);
+                assert_eq!(c.view_subresource, i as u32, "{}", case.name);
+                let past_end = case.at + view_layout.slice_size * u64::from(vl + 1) > target_layout.size;
+                let want = model(&view_layout, case.at, vm, vl);
+                match c.status {
+                    MATCHED => assert_eq!(Some(c.target_subresource), want, "{}: level {vm} layer {vl}", case.name),
+                    OUTSIDE => assert!(past_end && want.is_none(), "{}: level {vm} layer {vl}", case.name),
+                    CONFLICT => assert_eq!(want, None, "{}: level {vm} layer {vl}", case.name),
+                    other => panic!("{}: level {vm} layer {vl}: status {other}", case.name),
+                }
+            }
+            partial += usize::from(!alias.complete);
+            let matched = alias.copies.iter().filter(|c| c.status == MATCHED).count();
+            eprintln!("{}: {matched} of {} levels and layers matched", case.name, alias.copies.len());
+            if case.at + view_layout.size > target_layout.size {
+                assert!(!alias.complete, "{}: a layer outside the target", case.name);
+            }
+
+            // The production copy, then a shader reads the view.
+            let list = host.new_list().unwrap();
+            assert!(crate::texture::alias(&list, view, &alias), "{}: copied", case.name);
+            let view_host = host_resource(view).expect("the view's host copy").clone();
+            if let Some((texture, before)) = list.transition(view, 0x40) {
+                let barrier = crate::host::transition(texture, D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE);
+                // SAFETY: an open list and a live texture.
+                unsafe { list.list.ResourceBarrier(&[barrier]) };
+            }
+            srv(Some(&view_host), vmips, vlayers);
+            bind(&list.list, &read_pso);
+            let mut regions = Vec::new();
+            let mut offset = 0u64;
+            // SAFETY: an open list, live objects; the regions fit the buffer.
+            unsafe {
+                list.list.ResourceBarrier(&[crate::host::transition(&result, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+                for vm in 0..vmips {
+                    let side = (case.desc.width as u32 >> vm).max(1);
+                    regions.push(offset);
+                    list.list.SetComputeRootUnorderedAccessView(3, result_va + offset);
+                    let level = [vm, vlayers, side, side];
+                    list.list.SetComputeRoot32BitConstants(2, 4, level.as_ptr().cast(), 0);
+                    list.list.Dispatch(side.div_ceil(8), side.div_ceil(8), vlayers);
+                    offset += u64::from(side * side * vlayers * 4).next_multiple_of(256);
+                }
+                assert!(offset <= result_bytes);
+                list.list.ResourceBarrier(&[crate::host::transition(&result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            }
+            let readback_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let readback_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: offset,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut readback: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation; an open list and live buffers.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &readback_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback)
+                    .unwrap();
+                list.list.CopyBufferRegion(readback.as_ref().unwrap(), 0, &result, 0, offset);
+                list.list.ResourceBarrier(&[crate::host::transition(&result, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+            }
+            list.close();
+            host.execute(&[&list]);
+            let readback = readback.unwrap();
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: the list ran (execute waits); `offset` bytes.
+            let read = unsafe {
+                readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: offset as usize }), Some(&mut mapped)).unwrap();
+                std::slice::from_raw_parts(mapped.cast::<u32>(), offset as usize / 4)
+            };
+            for c in alias.copies.iter().filter(|c| c.status == MATCHED) {
+                let (vm, vl) = (c.view_subresource % vmips, c.view_subresource / vmips);
+                let (tm, tl) = (c.target_subresource as u32 % u32::from(MIPS), c.target_subresource as u32 / u32::from(MIPS));
+                let side = (case.desc.width as u32 >> vm).max(1);
+                let base = regions[vm as usize] as usize / 4 + (vl * side * side) as usize;
+                for y in 0..side {
+                    for x in 0..side {
+                        let got = read[base + (y * side + x) as usize];
+                        assert_eq!(got, pattern(tm, tl, x, y), "{}: view level {vm} layer {vl} texel ({x}, {y}), from level {tm} layer {tl}", case.name);
+                    }
+                }
+                compared += 1;
+            }
+            // SAFETY: mapped above.
+            unsafe { readback.Unmap(0, None) };
+        }
+        // The production path planned with the Fortran engine: one plan per
+        // view unlike the target that has a source (the conflict has none,
+        // and is counted as a conflict).
+        let plans = crate::texture::registry::plan_stats()[1] - plans_before;
+        assert!(plans >= 4, "layout engine plans: {plans}");
+        assert!(compared >= MIPS as usize + 2, "subresources compared: {compared}");
+        assert!(partial >= 1, "partial plans: {partial}");
+        eprintln!("alias GPU check: {compared} subresources exact, {partial} partial plans, {plans} layout-engine plans");
+        for v in views {
+            assert_eq!(slot::<Release>(v, 0x10)(v), 0);
+        }
+        assert_eq!(slot::<Release>(target, 0x10)(target), 0);
+        assert_eq!(slot::<Release>(heap, 0x10)(heap), 0);
+    }
+
+    /// RT.A3: the alias copy buffers under memory pressure. Every view the
+    /// title places over a GPU-written target with an exact source (checked
+    /// against the brute-force model) keeps a device-local copy
+    /// buffer of its own (`crate::texture::alias`): one per view, sized to its
+    /// plan, made once and reused by later lists. When the card has no room
+    /// for one (failure injected on this thread only), the copy is not
+    /// recorded and the caller fills the view from title memory, with no
+    /// buffer kept; a view that already has its buffer still copies. A
+    /// released view gives its buffer back, while the lists that recorded
+    /// copies through it hold it until they ran (no use after free on the
+    /// card: the device must not be removed). Synthetic: not gameplay.
+    #[cfg(windows)]
+    #[test]
+    fn alias_buffers_are_one_per_view_reused_and_released_under_pressure() {
+        use crate::texture::{THROUGH_FAILS, through_of};
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU (Shader Model 6.6); not run");
+            return;
+        };
+        if !crate::texture::registry::layout_engine() {
+            eprintln!("the DLL has no layout engine (WOMBATVI_FORTRAN_LAYOUT=OFF); not run");
+            return;
+        }
+        const MIPS: u16 = 7;
+        let null = std::ptr::null();
+        let target_desc = ResourceDesc { flags: 0x4, depth_or_array_size: 4, ..texture(64, 64, 42, MIPS) };
+        let slice = texture_layout(&target_desc).unwrap().planes[0].layout.slice_size;
+        let heap = heap((6 * slice).next_multiple_of(KIB_64));
+        let mut target = null;
+        assert_eq!(create_placed(null, heap, 0, &target_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut target), S_OK);
+        let start = texture_memory(target).unwrap().0 as u64;
+        // Its host copy, written on the host (contents do not matter here).
+        host_resource(target).expect("the target's host copy");
+        crate::texture::host_written(target);
+        let words = |d: &ResourceDesc| {
+            // SAFETY: 56 bytes in the description's layout.
+            unsafe { std::ptr::from_ref(d).cast::<[u32; 14]>().read_unaligned() }
+        };
+        let rgba = |side: u64, mips: u16| ResourceDesc { depth_or_array_size: 1, ..texture(side, side as u32, 30, mips) };
+        let layout_of = |d: &ResourceDesc| texture_layout(d).expect("a guest layout").planes.remove(0).layout;
+        let target_layout = layout_of(&target_desc);
+        // The brute-force model (as in the test above): whether a target
+        // level and layer has every element at the address of the view
+        // level's element of that position.
+        let exact = |view: &victory_formats::texture::Layout, delta: u64, vm: u32| {
+            let m = view.mips[vm as usize];
+            (0..u32::from(MIPS)).flat_map(|tm| (0..4).map(move |tl| (tm, tl))).any(|(tm, tl)| {
+                let t = target_layout.mips[tm as usize];
+                t.width == m.width
+                    && t.height == m.height
+                    && (0..m.height).all(|y| (0..m.width).all(|x| target_layout.offset(tm, x, y, tl).ok() == view.offset(vm, x, y, 0).ok().map(|o| o + delta)))
+            })
+        };
+
+        // The first 1..=7 levels of each of the 4 layers: a copy buffer for
+        // every view the model says has exact sources.
+        let mut views = Vec::new();
+        let mut without = 0;
+        for layer in 0..4u64 {
+            for mips in 1..=MIPS {
+                let view = texture_at(start + layer * slice, &words(&rgba(64, mips))).expect("a placed view");
+                let view_layout = layout_of(&rgba(64, mips));
+                let sources = (0..u32::from(mips)).filter(|&vm| exact(&view_layout, layer * slice, vm)).count();
+                let Some(alias) = alias_of(view) else {
+                    // (One or two levels at a layer's start: another guest
+                    // layout than the target's chain there.)
+                    assert_eq!(sources, 0, "layer {layer}, {mips} levels: no plan, but the model has exact sources");
+                    without += 1;
+                    assert_eq!(slot::<Release>(view, 0x10)(view), 0);
+                    continue;
+                };
+                assert_eq!(sources, usize::from(mips), "layer {layer}, {mips} levels: the model");
+                assert!(alias.complete, "layer {layer}, {mips} levels");
+                views.push((view, alias));
+            }
+        }
+        let first = host.new_list().unwrap();
+        let mut held = Vec::new();
+        let mut total = 0u64;
+        for (view, alias) in &views {
+            assert!(crate::texture::alias(&first, *view, alias), "copied");
+            let (bytes, buffer) = through_of(*view).expect("a copy buffer for the view");
+            assert!(bytes > 0);
+            assert!(held.iter().all(|b| *b != buffer), "a buffer of its own");
+            total += bytes;
+            held.push(buffer);
+        }
+        // Again in another list: the same buffers, none made.
+        let again = host.new_list().unwrap();
+        for ((view, alias), buffer) in views.iter().zip(&held) {
+            assert!(crate::texture::alias(&again, *view, alias), "copied again");
+            assert_eq!(through_of(*view).map(|t| t.1).as_ref(), Some(buffer), "reused");
+        }
+        // No room on the card: a new view is not copied and keeps nothing; one
+        // with its buffer still copies.
+        let pressed = host.new_list().unwrap();
+        let late = texture_at(start, &words(&rgba(32, 6))).expect("a placed view");
+        let late_alias = alias_of(late).expect("a plan");
+        THROUGH_FAILS.set(true);
+        let refused = crate::texture::alias(&pressed, late, &late_alias);
+        let kept = crate::texture::alias(&pressed, views[0].0, &views[0].1);
+        THROUGH_FAILS.set(false);
+        assert!(!refused, "no copy without a buffer: the caller fills the view from title memory");
+        assert!(through_of(late).is_none(), "nothing kept after the failure");
+        assert!(kept, "a view with its buffer needs no new one");
+        assert!(crate::texture::alias(&pressed, late, &late_alias), "copied once there is room");
+        assert!(through_of(late).is_some());
+        // Released before the lists run: the buffers leave the map, the lists
+        // hold them until the card is done.
+        views.push((late, late_alias));
+        for (view, _) in &views {
+            assert_eq!(slot::<Release>(*view, 0x10)(*view), 0);
+            assert!(through_of(*view).is_none(), "a released view's buffer is given back");
+        }
+        drop(held);
+        for list in [&first, &again, &pressed] {
+            list.close();
+        }
+        host.execute(&[&first, &again, &pressed]);
+        // SAFETY: a plain query of a live device.
+        unsafe { host.device.GetDeviceRemovedReason() }.expect("the device after the copies");
+        assert!(views.len() >= 16, "views with copy buffers: {}", views.len());
+        eprintln!("alias buffers: {} views ({without} without an exact source, as the model says), {} KiB of copy buffers, reused, refused under pressure, released", views.len(), total >> 10);
+        assert_eq!(slot::<Release>(target, 0x10)(target), 0);
+        assert_eq!(slot::<Release>(heap, 0x10)(heap), 0);
+    }
+
+    /// RT.A3: a partial plan through the draw path. A shader resource view the
+    /// title placed over the last layer of a GPU-written target and one layer
+    /// past its end is prepared by the renderer's own `draw::readable` (as
+    /// for a draw), then read by a shader. The layer over the target must be
+    /// the target's texels bit for bit, although the upload from title memory
+    /// brought zeros there first (the alias copy comes after it: the host's
+    /// texels come last); the layer past the end must be title memory's texels.
+    /// Synthetic: not gameplay.
+    #[cfg(windows)]
+    #[test]
+    fn a_drawn_partial_view_reads_the_target_and_title_memory_exactly() {
+        use crate::texture::registry::{MATCHED, OUTSIDE};
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::Win32::Graphics::Dxgi::Common::*;
+        use windows::core::s;
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU (Shader Model 6.6); not run");
+            return;
+        };
+        if !crate::texture::registry::layout_engine() {
+            eprintln!("the DLL has no layout engine (WOMBATVI_FORTRAN_LAYOUT=OFF); not run");
+            return;
+        }
+        const LAYERS: u32 = 4;
+        const MIPS: u16 = 7;
+        let null = std::ptr::null();
+        let target_desc = ResourceDesc { flags: 0x4, depth_or_array_size: LAYERS as u16, ..texture(64, 64, 42, MIPS) };
+        let layout_of = |d: &ResourceDesc| texture_layout(d).expect("a guest layout").planes.remove(0).layout;
+        let target_layout = layout_of(&target_desc);
+        let slice = target_layout.slice_size;
+        let heap = heap((6 * slice).next_multiple_of(KIB_64));
+        let mut target = null;
+        assert_eq!(create_placed(null, heap, 0, &target_desc, 0, null.cast(), &RESOURCE_IIDS[0], &mut target), S_OK);
+        let start = texture_memory(target).unwrap().0 as u64;
+        let target_host = host_resource(target).expect("the target's host copy").clone();
+
+        let code = crate::host::compile(include_str!("texture/alias_check.hlsl"), s!("fill"), s!("cs_5_1")).unwrap();
+        let read = crate::host::compile(include_str!("texture/alias_check.hlsl"), s!("read"), s!("cs_5_1")).unwrap();
+        // SAFETY: plain creation calls with descriptions of ours.
+        let (signature, fill_pso, read_pso, descriptors) = unsafe {
+            let signature: ID3D12RootSignature = host.device.CreateRootSignature(0, &code[..]).unwrap();
+            let pso = |bytes: &[u8]| -> ID3D12PipelineState {
+                host.device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&signature),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: bytes.as_ptr().cast(), BytecodeLength: bytes.len() },
+                        ..Default::default()
+                    })
+                    .unwrap()
+            };
+            let descriptors: ID3D12DescriptorHeap = host
+                .device
+                .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                    Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                    NumDescriptors: 16,
+                    Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                    ..Default::default()
+                })
+                .unwrap();
+            (signature.clone(), pso(&code), pso(&read), descriptors)
+        };
+        // SAFETY: plain queries of a live heap.
+        let (cpu0, gpu0, step) = unsafe {
+            (
+                descriptors.GetCPUDescriptorHandleForHeapStart().ptr,
+                descriptors.GetGPUDescriptorHandleForHeapStart().ptr,
+                host.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV),
+            )
+        };
+        let cpu = |i: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: cpu0 + (i * step) as usize };
+        let gpu = |i: u32| D3D12_GPU_DESCRIPTOR_HANDLE { ptr: gpu0 + u64::from(i * step) };
+        let result_bytes = 64 * 64 * 4 * 2 * 4 / 3 + 4096;
+        let result = host.uav_buffer(result_bytes).expect("a result buffer");
+        // SAFETY: a live buffer.
+        let result_va = unsafe { result.GetGPUVirtualAddress() };
+        let bind = |l: &ID3D12GraphicsCommandList, pso: &ID3D12PipelineState| {
+            // SAFETY: an open list and live objects.
+            unsafe {
+                l.SetDescriptorHeaps(&[Some(descriptors.clone())]);
+                l.SetComputeRootSignature(&signature);
+                l.SetPipelineState(pso);
+                l.SetComputeRootDescriptorTable(0, gpu(0));
+                l.SetComputeRootDescriptorTable(1, gpu(8));
+                l.SetComputeRootUnorderedAccessView(3, result_va);
+            }
+        };
+        let srv = |resource: Option<&ID3D12Resource>, mips: u32, layers: u32| {
+            let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                Format: DXGI_FORMAT_R8G8B8A8_UINT,
+                ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2DARRAY,
+                Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_SRV { MostDetailedMip: 0, MipLevels: mips, FirstArraySlice: 0, ArraySize: layers, PlaneSlice: 0, ResourceMinLODClamp: 0.0 },
+                },
+            };
+            // SAFETY: a live resource (or a null descriptor) and a slot of ours.
+            unsafe { host.device.CreateShaderResourceView(resource, Some(&desc), cpu(8)) };
+        };
+        srv(None, 1, 1);
+
+        // The target's pattern, written on the GPU.
+        let fill = host.new_list().unwrap();
+        assert!(fill.transition(target, 0x8).is_none(), "the first use: the prelude moves it");
+        bind(&fill.list, &fill_pso);
+        for mip in 0..u32::from(MIPS) {
+            let side = (64u32 >> mip).max(1);
+            let desc = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+                Format: DXGI_FORMAT_R32_UINT,
+                ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2DARRAY,
+                Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 {
+                    Texture2DArray: D3D12_TEX2D_ARRAY_UAV { MipSlice: mip, FirstArraySlice: 0, ArraySize: LAYERS, PlaneSlice: 0 },
+                },
+            };
+            // SAFETY: as above; one descriptor slot per level.
+            unsafe {
+                host.device.CreateUnorderedAccessView(&target_host, None::<&ID3D12Resource>, Some(&desc), cpu(mip));
+                fill.list.SetComputeRootDescriptorTable(0, gpu(mip));
+                let level = [mip, LAYERS, side, side];
+                fill.list.SetComputeRoot32BitConstants(2, 4, level.as_ptr().cast(), 0);
+                fill.list.Dispatch(side.div_ceil(8), side.div_ceil(8), LAYERS);
+            }
+        }
+        fill.close();
+        host.execute(&[&fill]);
+        crate::texture::host_written(target);
+
+        // The view: two layers from the target's last one. Title memory under
+        // the target holds what the title left there (zeros: no texel of the
+        // target's pattern is 0), past its end texels of its own. (Writing
+        // title memory over the target would be the title replacing it.)
+        let view_desc = ResourceDesc { depth_or_array_size: 2, ..texture(64, 64, 30, MIPS) };
+        let at = 3 * slice;
+        let view_layout = layout_of(&view_desc);
+        let title = |vm: u32, x: u32, y: u32| 0xF000_0000 | vm << 16 | y << 8 | x;
+        {
+            let vl = 1;
+            for vm in 0..u32::from(MIPS) {
+                let side = (64u32 >> vm).max(1);
+                for y in 0..side {
+                    for x in 0..side {
+                        let offset = view_layout.offset(vm, x, y, vl).expect("an element address");
+                        assert!(at + offset >= target_layout.size, "past the target");
+                        // SAFETY: inside the heap (6 slices; the view ends at 5).
+                        unsafe { ((start + at + offset) as *mut u32).write_unaligned(title(vm, x, y)) };
+                    }
+                }
+            }
+        }
+        let words = {
+            // SAFETY: 56 bytes in the description's layout.
+            unsafe { std::ptr::from_ref(&view_desc).cast::<[u32; 14]>().read_unaligned() }
+        };
+        let view = texture_at(start + at, &words).expect("a placed view");
+        let plan = alias_of(view).expect("a plan");
+        assert!(!plan.complete, "a layer past the end: partial");
+        let vmips = u32::from(MIPS);
+        for (i, c) in plan.copies.iter().enumerate() {
+            let (vm, vl) = (i as u32 % vmips, i as u32 / vmips);
+            if vl == 0 {
+                assert_eq!((c.status, c.target_subresource), (MATCHED, (vm + 3 * vmips) as i32), "level {vm} of the first layer");
+            } else {
+                assert_eq!(c.status, OUTSIDE, "level {vm} of the layer past the end");
+            }
+        }
+
+        // The draw path prepares the view, then a shader reads it.
+        let list = host.new_list().unwrap();
+        crate::draw::readable(&list, victory_shader::ResourceType::Srv, &crate::descriptor::View::Shader(view as usize, None));
+        let view_host = host_resource(view).expect("the view's host copy").clone();
+        srv(Some(&view_host), vmips, 2);
+        bind(&list.list, &read_pso);
+        let mut regions = Vec::new();
+        let mut offset = 0u64;
+        // SAFETY: an open list, live objects; the regions fit the buffer.
+        unsafe {
+            list.list.ResourceBarrier(&[crate::host::transition(&result, D3D12_RESOURCE_STATE_COMMON, D3D12_RESOURCE_STATE_UNORDERED_ACCESS)]);
+            for vm in 0..vmips {
+                let side = (64u32 >> vm).max(1);
+                regions.push(offset);
+                list.list.SetComputeRootUnorderedAccessView(3, result_va + offset);
+                let level = [vm, 2, side, side];
+                list.list.SetComputeRoot32BitConstants(2, 4, level.as_ptr().cast(), 0);
+                list.list.Dispatch(side.div_ceil(8), side.div_ceil(8), 2);
+                offset += u64::from(side * side * 2 * 4).next_multiple_of(256);
+            }
+            assert!(offset <= result_bytes);
+            list.list.ResourceBarrier(&[crate::host::transition(&result, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+        }
+        let readback_desc = D3D12_RESOURCE_DESC {
+            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+            Width: offset,
+            Height: 1,
+            DepthOrArraySize: 1,
+            MipLevels: 1,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+            ..Default::default()
+        };
+        let mut readback: Option<ID3D12Resource> = None;
+        // SAFETY: plain creation; an open list and live buffers.
+        unsafe {
+            host.device
+                .CreateCommittedResource(&D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() }, D3D12_HEAP_FLAG_NONE, &readback_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback)
+                .unwrap();
+            list.list.CopyBufferRegion(readback.as_ref().unwrap(), 0, &result, 0, offset);
+            list.list.ResourceBarrier(&[crate::host::transition(&result, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_COMMON)]);
+        }
+        list.close();
+        host.execute(&[&list]);
+        let readback = readback.unwrap();
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: the list ran (execute waits); `offset` bytes.
+        let got = unsafe {
+            readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: offset as usize }), Some(&mut mapped)).unwrap();
+            std::slice::from_raw_parts(mapped.cast::<u32>(), offset as usize / 4)
+        };
+        let pattern = |mip: u32, layer: u32, x: u32, y: u32| mip << 28 | layer << 24 | y << 12 | x;
+        let mut texels = [0usize; 2];
+        for vl in 0..2u32 {
+            for vm in 0..vmips {
+                let side = (64u32 >> vm).max(1);
+                let base = regions[vm as usize] as usize / 4 + (vl * side * side) as usize;
+                for y in 0..side {
+                    for x in 0..side {
+                        let want = if vl == 0 { pattern(vm, 3, x, y) } else { title(vm, x, y) };
+                        assert_eq!(got[base + (y * side + x) as usize], want, "view level {vm} layer {vl} texel ({x}, {y})");
+                        texels[vl as usize] += 1;
+                    }
+                }
+            }
+        }
+        // SAFETY: mapped above.
+        unsafe { readback.Unmap(0, None) };
+        eprintln!("drawn partial view: {} texels from the target, {} from title memory, exact", texels[0], texels[1]);
+        assert_eq!(slot::<Release>(view, 0x10)(view), 0);
+        assert_eq!(slot::<Release>(target, 0x10)(target), 0);
+        assert_eq!(slot::<Release>(heap, 0x10)(heap), 0);
+    }
+    /// RT.A3: the native texture registry under contention from the host's
+    /// own (Rust, Win32) threads: 8 threads each mark their own ids, read them
+    /// back and forget them. Every mark must be seen at once. With the
+    /// registry's former std::shared_mutex (winpthreads' rwlock on this
+    /// toolchain) this deadlocked, crashed or lost entries (4 runs: 2 passed,
+    /// 1 hung, 1 access violation; in the GPU tests a target's entry went
+    /// missing); the native check with its own threads never showed it.
+    #[cfg(windows)]
+    #[test]
+    fn the_texture_registry_takes_concurrent_host_threads() {
+        use crate::texture::registry::{TARGET, flags, forget, mark};
+        use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+        static LOST: AtomicU64 = AtomicU64::new(0);
+        static LEFT: AtomicU64 = AtomicU64::new(0);
+        let (done, finished) = std::sync::mpsc::channel();
+        for t in 0..8u64 {
+            let done = done.clone();
+            std::thread::spawn(move || {
+                for i in 0..20_000u64 {
+                    let id = (0x7000_0000_0000 + (t << 32) + (i << 8)) as usize;
+                    mark(id, 0x6000_0000_0000 + (t << 36) + (i << 16), 4096, TARGET, None);
+                    if flags(id) & TARGET == 0 {
+                        LOST.fetch_add(1, Relaxed);
+                    }
+                    forget(id);
+                    if flags(id) != 0 {
+                        LEFT.fetch_add(1, Relaxed);
+                    }
+                }
+                let _ = done.send(());
+            });
+        }
+        for _ in 0..8 {
+            finished.recv_timeout(std::time::Duration::from_secs(60)).expect("registry threads still waiting after 60 s (deadlock)");
+        }
+        assert_eq!((LOST.load(Relaxed), LEFT.load(Relaxed)), (0, 0), "marks lost, forgotten entries left");
+    }
+    /// RT.RESIDENCY.1: what the host GPU wrote into a texture is never
+    /// replaced by title memory (which it never reached; zeros here). For a
+    /// render target and for a texture the title fills that a copy wrote:
+    /// three rounds of a new pattern copied in and, in the same list, the
+    /// texture copied on as a source (the path that uploads a source the
+    /// title fills first). Both host copies must read back as the round's
+    /// pattern, and neither texture may be one the sweeps let go and make
+    /// again from title memory.
+    #[cfg(windows)]
+    #[test]
+    fn host_written_textures_keep_their_contents() {
+        use windows::Win32::Graphics::Direct3D12::*;
+        use windows::core::Interface;
+        let Some(host) = crate::host::host() else {
+            eprintln!("no host GPU (Shader Model 6.6); not run");
+            return;
+        };
+        let null = std::ptr::null();
+        let iid = &RESOURCE_IIDS[0];
+        const COPY_DEST: u32 = 0x400;
+        const COPY_SOURCE: u32 = 0x800;
+        #[repr(C)]
+        struct Location {
+            resource: This,
+            kind: u32,
+            footprint: PlacedFootprint,
+        }
+        let rows = PlacedFootprint { offset: 0, format: 28, width: 4, height: 4, depth: 1, row_pitch: 256 };
+        let subresource = |resource: This| Location { resource, kind: 0, footprint: PlacedFootprint { offset: 0, ..rows } };
+        let make = |desc: &ResourceDesc, state: u32| {
+            let mut made = null;
+            assert_eq!(create_committed(null, &PROPERTIES, 0, desc, state, null.cast(), iid, &mut made), S_OK);
+            made
+        };
+        let queue_iid = guid(0x0ec870a6, 0x5d7e, 0x4c22, [0x8c, 0xfc, 0x5b, 0xaa, 0xe0, 0x76, 0x16, 0xed]);
+        let allocator_iid = guid(0x6102dee4, 0xaf59, 0x4b09, [0xb9, 0x99, 0xb4, 0x4d, 0x73, 0xf0, 0x9b, 0x24]);
+        let list_iid = guid(0x5b160d0f, 0xac1b, 0x4185, [0x8b, 0xa8, 0xb3, 0xae, 0x42, 0xa5, 0xa4, 0x55]);
+        let mut queue = null;
+        let queue_desc = [0u32; 4];
+        assert_eq!(crate::queue::create(null, queue_desc.as_ptr().cast(), &queue_iid, &mut queue), S_OK);
+
+        // The host copy of `this`, read back row by row (16 bytes a row).
+        let read_back = |this: This| -> Vec<u8> {
+            let readback_heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() };
+            let readback_desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                Width: 1024,
+                Height: 1,
+                DepthOrArraySize: 1,
+                MipLevels: 1,
+                SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                ..Default::default()
+            };
+            let mut readback: Option<ID3D12Resource> = None;
+            // SAFETY: plain creation of a readback buffer.
+            unsafe {
+                host.device
+                    .CreateCommittedResource(&readback_heap, D3D12_HEAP_FLAG_NONE, &readback_desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut readback)
+                    .unwrap();
+            }
+            let readback = readback.unwrap();
+            let image = host_resource(this).unwrap();
+            let back = host.new_list().unwrap();
+            // (None: in the copy source state already, as a copy's source.)
+            let before = host_transition(this, COPY_SOURCE).map(|(_, before)| before);
+            let out_to = Location { resource: readback.as_raw().cast_const().cast(), kind: 1, footprint: rows };
+            let out_from = Location { resource: image.as_raw().cast_const().cast(), ..subresource(this) };
+            // SAFETY: an open list, live resources, locations in the host layout.
+            unsafe {
+                if let Some(before) = before {
+                    back.list.ResourceBarrier(&[crate::host::transition(image, D3D12_RESOURCE_STATES(before as i32), D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                }
+                back.list.CopyTextureRegion((&raw const out_to).cast(), 0, 0, 0, (&raw const out_from).cast(), None);
+            }
+            back.close();
+            host.execute(&[&back]);
+            let mut mapped = std::ptr::null_mut();
+            // SAFETY: the copy finished (execute waits); the buffer is 1024 bytes.
+            let read = unsafe {
+                readback.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 1024 }), Some(&mut mapped)).unwrap();
+                std::slice::from_raw_parts(mapped.cast::<u8>(), 1024)
+            };
+            (0..4).flat_map(|row| read[row * 256..row * 256 + 16].to_vec()).collect()
+        };
+
+        // 0: a texture the title fills (a copy writes it); 1: a render target.
+        for flags in [0u32, 0x1] {
+            let image = make(&ResourceDesc { flags, ..texture(4, 4, 28, 1) }, COPY_DEST);
+            let other = make(&texture(4, 4, 28, 1), COPY_DEST);
+            let source = make(&buffer(1024), 0);
+            let (data, _) = buffer_bytes(source).unwrap();
+            for round in 0..3usize {
+                // SAFETY: the buffer holds 1024 bytes; no list reads it now.
+                let bytes = unsafe { std::slice::from_raw_parts_mut(data, 1024) };
+                for (i, b) in bytes.iter_mut().enumerate() {
+                    *b = ((i * 7 + round * 31 + 3) % 251) as u8;
+                }
+                let want: Vec<u8> = (0..4).flat_map(|row| bytes[row * 256..row * 256 + 16].to_vec()).collect();
+                let (mut allocator, mut list) = (null, null);
+                assert_eq!(crate::list::create_allocator(null, 0, &allocator_iid, &mut allocator), S_OK);
+                assert_eq!(crate::list::create_list(null, 0, 0, allocator, null, &list_iid, &mut list), S_OK);
+                type Copy = extern "system" fn(This, *const Location, u32, u32, u32, *const Location, *const u8);
+                let from_buffer = Location { resource: source, kind: 1, footprint: rows };
+                slot::<Copy>(list, 0x80)(list, &subresource(image), 0, 0, 0, &from_buffer, null.cast());
+                slot::<Copy>(list, 0x80)(list, &subresource(other), 0, 0, 0, &subresource(image), null.cast());
+                slot::<extern "system" fn(This) -> HRESULT>(list, 0x48)(list);
+                slot::<extern "system" fn(This, u32, *const This)>(queue, 0x50)(queue, 1, &list);
+                assert_eq!(read_back(image), want, "flags {flags:#x}, round {round}: the copied-into texture");
+                assert_eq!(read_back(other), want, "flags {flags:#x}, round {round}: the copy of it");
+            }
+            // The two sweeps (`let_go_idle`, `back_to_card`) and upload-ahead
+            // pass by a texture whose contents exist on the host alone.
+            let r = resource(image);
+            assert!(crate::texture::host_wrote(image as usize), "flags {flags:#x}");
+            assert!(!(fills(&r.desc) && !crate::texture::host_wrote(image as usize)), "flags {flags:#x}");
+            assert_eq!(crate::texture::title_written(host_resource(image).unwrap()), flags == 0);
+            crate::resource::let_go_idle();
+            crate::texture::let_go_idle();
+            assert!(made_copy(image).is_some(), "flags {flags:#x}: the host copy stays");
         }
     }
 
