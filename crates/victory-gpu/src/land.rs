@@ -594,6 +594,9 @@ unsafe fn piece_at(
     // stays; else it is opened once for the piece.
     let mut differing = [true; BLOCK / PAGE + 1];
     let base = title / PAGE;
+    // Visible to the texture pass when the piece is put (the end of this
+    // function); beside a guard the notes do it ([`crate::watch::landed_beside`]).
+    let mut _landing = None;
     if beside.is_none() {
         drop(reading);
         differing.fill(false);
@@ -610,7 +613,7 @@ unsafe fn piece_at(
         let last = differing.iter().rposition(|&d| d).unwrap_or(first);
         let (from, to) = (((base + first) * PAGE).max(title), ((base + last + 1) * PAGE).min(title + end));
         let opening = std::time::Instant::now();
-        crate::watch::landing(from, to - from);
+        _landing = Some(crate::watch::landing(from, to - from));
         spent(stat::NOTES, opening);
     }
     let into = beside.unwrap_or(title);

@@ -21,6 +21,9 @@ memchr.workspace = true
 clap.workspace = true
 walkdir.workspace = true
 
+[target.'cfg(windows)'.dependencies]
+windows-sys = { workspace = true, features = ["Win32_System_LibraryLoader", "Win32_Foundation"] }
+
 [features]
 native-texture-scheduler = ["victory-hle/native-texture-scheduler"]
 native-bc7 = ["victory-formats/native-bc7"]

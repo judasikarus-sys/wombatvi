@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 #ifndef WOMBATVI_DESCRIPTOR_ALLOCATOR_H
 #define WOMBATVI_DESCRIPTOR_ALLOCATOR_H
 #include <stdint.h>

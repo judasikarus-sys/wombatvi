@@ -47,7 +47,117 @@ pub(crate) fn listed(n: u64) -> bool {
     });
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
-    named || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+    named || native::listed(n) || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+}
+
+/// PHONE.P0: the native rendering diagnostics DLL (`native/diag_trigger`,
+/// `wombatvi_diag.dll`): the frame clock the log is stamped with, capture
+/// windows by frame range or key (`VICTORY_DIAG_FRAMES`, `VICTORY_DIAG_KEY`,
+/// `VICTORY_DIAG_WINDOW`; see `diag_trigger.h`), and the null-slot
+/// substitution sink. Linked only in diagnostics builds; elsewhere these do
+/// nothing.
+#[cfg(all(feature = "diagnostics", target_env = "msvc", target_arch = "x86_64"))]
+pub(crate) mod native {
+    #[link(name = "wombatvi_diag", kind = "raw-dylib")]
+    unsafe extern "C" {
+        fn wdg_presented_v1(presented: u64) -> u64;
+        fn wdg_listed_v1(frame: u64) -> i32;
+        fn wdg_null_v1(index: u32, reason: u32, kind: u32);
+        fn wdg_report_v1(out: *mut u8, capacity: u32) -> u32;
+        fn wdg_placed_v1(id: u64, start: u64, bytes: u64);
+        fn wdg_placed_gone_v1(id: u64);
+        fn wdg_landed_v1(at: u64, len: u64);
+    }
+
+    /// Why a slot holds a null view (`diag_trigger.h`'s `WDG_NULL_*`).
+    pub(crate) const UNMADE: u32 = 1;
+    pub(crate) const MAKE_FAILED: u32 = 2;
+    pub(crate) const WAITING: u32 = 3;
+    pub(crate) const MIRROR_FAILED: u32 = 4;
+    pub(crate) const NEUTRAL: u32 = 5;
+    pub(crate) const HIGH: u32 = 6;
+
+    /// A texture the title placed at `[start, start + bytes)` and fills
+    /// from that memory (SHADOW.ALIAS evidence).
+    pub(crate) fn placed(id: usize, start: u64, bytes: u64) {
+        // SAFETY: plain values.
+        unsafe { wdg_placed_v1(id as u64, start, bytes) }
+    }
+
+    /// Resource `id` was released.
+    pub(crate) fn placed_gone(id: usize) {
+        // SAFETY: a plain value.
+        unsafe { wdg_placed_gone_v1(id as u64) }
+    }
+
+    /// What shaders wrote goes into title memory at `[at, at + len)`.
+    pub(crate) fn landed(at: usize, len: usize) {
+        // SAFETY: plain values.
+        unsafe { wdg_landed_v1(at as u64, len as u64) }
+    }
+
+    /// The present that made the count `presented`; the first frame of a
+    /// capture window this armed, if it armed one.
+    pub(crate) fn presented(presented: u64) -> Option<u64> {
+        // SAFETY: plain values; the DLL serializes its state.
+        let first = unsafe { wdg_presented_v1(presented) };
+        (first != 0).then_some(first)
+    }
+
+    /// Whether frame `n` is in a native capture window.
+    pub(crate) fn listed(n: u64) -> bool {
+        // SAFETY: a plain value.
+        unsafe { wdg_listed_v1(n) != 0 }
+    }
+
+    /// A null view put in view slot `index` of a host heap for `view`.
+    pub(crate) fn null(index: u32, reason: u32, view: &crate::descriptor::View) {
+        use crate::descriptor::View;
+        let kind = match view {
+            View::Shader(..) => 1,
+            View::Placed(false, ..) => 2,
+            View::Placed(true, ..) => 3,
+            View::Unordered(..) => 4,
+            View::Constant(..) => 5,
+            _ => 0,
+        };
+        // SAFETY: plain values.
+        unsafe { wdg_null_v1(index, reason, kind) }
+    }
+
+    /// What the DLL noted since the last report, as log lines.
+    pub(crate) fn report() -> Vec<String> {
+        let mut out = vec![0u8; 1 << 20];
+        // SAFETY: a buffer of that capacity.
+        let n = unsafe { wdg_report_v1(out.as_mut_ptr(), out.len() as u32) } as usize;
+        out.truncate(n.min(out.len()));
+        String::from_utf8_lossy(&out).lines().map(str::to_owned).collect()
+    }
+}
+
+/// Without the diagnostics DLL: nothing is captured or noted.
+#[cfg(not(all(feature = "diagnostics", target_env = "msvc", target_arch = "x86_64")))]
+#[allow(dead_code)]
+pub(crate) mod native {
+    pub(crate) const UNMADE: u32 = 1;
+    pub(crate) const MAKE_FAILED: u32 = 2;
+    pub(crate) const WAITING: u32 = 3;
+    pub(crate) const MIRROR_FAILED: u32 = 4;
+    pub(crate) const NEUTRAL: u32 = 5;
+    pub(crate) const HIGH: u32 = 6;
+    pub(crate) fn placed(_: usize, _: u64, _: u64) {}
+    pub(crate) fn placed_gone(_: usize) {}
+    pub(crate) fn landed(_: usize, _: usize) {}
+    pub(crate) fn presented(_: u64) -> Option<u64> {
+        None
+    }
+    pub(crate) fn listed(_: u64) -> bool {
+        false
+    }
+    pub(crate) fn null(_: u32, _: u32, _: &crate::descriptor::View) {}
+    pub(crate) fn report() -> Vec<String> {
+        Vec::new()
+    }
 }
 
 /// With a capture folder, for the frames [`listed`]: `what` is added to

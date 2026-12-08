@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 cmake_minimum_required(VERSION 3.20)
 project(WOMBATVI LANGUAGES C CXX ASM)
 
@@ -151,3 +152,9 @@ add_subdirectory(native/descriptor_integration)
 
 # Asset-policy checker (formerly the Rust xtask).
 add_subdirectory(native/tools)
+
+# PHONE.P0: rendering diagnostics DLL, for victory builds with `diagnostics` only.
+option(WOMBATVI_DIAGNOSTICS "Build the rendering diagnostics DLL (wombatvi_diag)" OFF)
+if(WOMBATVI_DIAGNOSTICS)
+    add_subdirectory(native/diag_trigger)
+endif()

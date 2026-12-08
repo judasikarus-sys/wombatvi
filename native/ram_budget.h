@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
 #ifndef WOMBATVI_RAM_BUDGET_H
 #define WOMBATVI_RAM_BUDGET_H
 #include <stdint.h>

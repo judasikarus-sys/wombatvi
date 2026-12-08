@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // DESC.5BCD-D renderer fixture. The ordinary index is already physical.
 ByteAddressBuffer GuestMap : register(t0);
 ByteAddressBuffer Strides : register(t1);

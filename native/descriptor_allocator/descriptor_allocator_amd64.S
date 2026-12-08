@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: GPL-3.0-or-later */
 /* Leaf scan, Windows x64 and SysV AMD64. Only volatile registers. */
 .text
 .globl wombatvi_desc_scan_amd64

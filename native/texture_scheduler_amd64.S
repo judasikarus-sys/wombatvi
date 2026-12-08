@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* GNU assembler, preprocessed for Windows x64 and System V AMD64.
  * No global -mavx2 flag: called only after CPUID/OS support detection.
  * Score >= 0, upload <= transfer budget, local <= local budget.

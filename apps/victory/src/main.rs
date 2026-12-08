@@ -6,6 +6,7 @@
 #[cfg(windows)]
 mod agility;
 mod census;
+mod identity;
 mod inspect;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod replay;

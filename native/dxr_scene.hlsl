@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 RaytracingAccelerationStructure scene : register(t0);
 RWByteAddressBuffer result : register(u0);
 

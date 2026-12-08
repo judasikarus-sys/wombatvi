@@ -42,12 +42,43 @@ fn main() {
     println!("cargo:rerun-if-changed={}", source.display());
     files(&source, &mut all);
     all.sort();
+    // SHADER.WAVE64.NATIVE: its files, and its regions of the others, are
+    // fingerprinted apart (`VICTORY_WAVE64_NATIVE`): they only key the cache
+    // entries of the programs `WOMBATVI_WAVE64_NATIVE` lists, so that the
+    // other entries stay served.
+    let mut wave64 = blake3::Hasher::new();
+    let native = root.join("native/lds_footprint");
+    println!("cargo:rerun-if-changed={}", native.display());
+    let mut native_files = Vec::new();
+    files(&native, &mut native_files);
+    native_files.sort();
+    for path in &native_files {
+        println!("cargo:rerun-if-changed={}", path.display());
+        let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
+        let bytes: Vec<u8> = std::fs::read(path).unwrap_or_default().into_iter().filter(|&b| b != 13).collect();
+        wave64.update(name.as_bytes());
+        wave64.update(&(bytes.len() as u64).to_le_bytes());
+        wave64.update(&bytes);
+    }
     let mut hash = blake3::Hasher::new();
     for path in &all {
         println!("cargo:rerun-if-changed={}", path.display());
         // Names and line endings as they are in every checkout.
         let name = path.file_name().unwrap_or_default().to_string_lossy().into_owned();
         let mut bytes: Vec<u8> = std::fs::read(path).unwrap_or_default().into_iter().filter(|&b| b != 13).collect();
+        if matches!(name.as_str(), "wave64_native.rs" | "wave64_native_tests.rs") {
+            wave64.update(name.as_bytes());
+            wave64.update(&(bytes.len() as u64).to_le_bytes());
+            wave64.update(&bytes);
+            continue;
+        }
+        let (kept, apart) = wave64_regions(&name, &bytes);
+        if !apart.is_empty() {
+            wave64.update(name.as_bytes());
+            wave64.update(&(apart.len() as u64).to_le_bytes());
+            wave64.update(&apart);
+        }
+        bytes = kept;
         if name == "shader_cache.rs" {
             // Offline scheduling and publication reuse the existing key and encoding.
             let boundary = b"// Offline shader preparation (outside the translation fingerprint).";
@@ -61,4 +92,41 @@ fn main() {
     }
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rustc-env=VICTORY_TRANSLATOR={}", hash.finalize().to_hex());
+    println!("cargo:rustc-env=VICTORY_WAVE64_NATIVE={}", wave64.finalize().to_hex());
+}
+
+/// `bytes` (a file without CRs) split into the lines outside the
+/// SHADER.WAVE64.NATIVE regions and those inside, markers included. A region
+/// is the lines from one whose text is `// WAVE64.NATIVE {` to one whose text
+/// is `// WAVE64.NATIVE }` (leading spaces aside). Regions do not nest;
+/// a marker out of place stops the build.
+fn wave64_regions(name: &str, bytes: &[u8]) -> (Vec<u8>, Vec<u8>) {
+    const OPEN: &[u8] = b"// WAVE64.NATIVE {";
+    const CLOSE: &[u8] = b"// WAVE64.NATIVE }";
+    let (mut kept, mut apart) = (Vec::with_capacity(bytes.len()), Vec::new());
+    let mut inside = false;
+    for line in bytes.split_inclusive(|&b| b == b'\n') {
+        let text = line.strip_suffix(b"\n").unwrap_or(line);
+        let start = text.iter().position(|&b| b != b' ').unwrap_or(text.len());
+        let text = &text[start..];
+        if text == OPEN {
+            assert!(!inside, "{name}: `// WAVE64.NATIVE {{` inside a region");
+            inside = true;
+            apart.extend_from_slice(line);
+        } else if text == CLOSE {
+            assert!(inside, "{name}: `// WAVE64.NATIVE }}` outside a region");
+            inside = false;
+            apart.extend_from_slice(line);
+        } else if inside {
+            apart.extend_from_slice(line);
+        } else {
+            assert!(
+                !text.windows(OPEN.len() - 2).any(|w| w == &OPEN[..OPEN.len() - 2]),
+                "{name}: a WAVE64.NATIVE marker that is not a line of its own"
+            );
+            kept.extend_from_slice(line);
+        }
+    }
+    assert!(!inside, "{name}: a `// WAVE64.NATIVE {{` region left open");
+    (kept, apart)
 }

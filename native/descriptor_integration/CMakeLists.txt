@@ -1,3 +1,4 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later
 cmake_minimum_required(VERSION 3.20)
 project(WOMBATVI_DESC5A LANGUAGES CXX ASM)
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU")
@@ -26,12 +27,13 @@ endif()
 add_library(wombatvi_descriptor_live SHARED allocator_live.cpp
     ../descriptor_virtual/descriptor_virtual.cpp "${DESC1_SOURCE}/descriptor_allocator_amd64.S"
     ../texture_registry/texture_registry.cpp ${WTL_SOURCE}
-    ../texture_alias/texture_alias.cpp)
+    ../texture_alias/texture_alias.cpp
+    ../lds_footprint/lds_footprint.cpp)
 set_target_properties(wombatvi_descriptor_live PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
 target_compile_definitions(wombatvi_descriptor_live PRIVATE WOMBATVI_DESC_EXPORTS)
 target_include_directories(wombatvi_descriptor_live PUBLIC "${DESC1_SOURCE}" "${CMAKE_CURRENT_SOURCE_DIR}/../descriptor_virtual"
     "${CMAKE_CURRENT_SOURCE_DIR}/../texture_registry" "${CMAKE_CURRENT_SOURCE_DIR}/../texture_layout"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../texture_alias")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../texture_alias" "${CMAKE_CURRENT_SOURCE_DIR}/../lds_footprint")
 target_link_libraries(wombatvi_descriptor_live PRIVATE Threads::Threads)
 add_executable(desc5a_query_check query_check.cpp)
 add_executable(desc5a_allocator_check "${DESC1_SOURCE}/descriptor_allocator_check.cpp")
@@ -39,10 +41,12 @@ add_executable(desc5bcd_virtual_check ../descriptor_virtual/descriptor_virtual_c
 add_executable(desc5bcd_concurrent_check ../descriptor_virtual/descriptor_concurrent_check.cpp)
 add_executable(rta_texture_registry_check ../texture_registry/texture_registry_check.cpp)
 add_executable(rta_texture_layout_check ../texture_layout/texture_layout_check.cpp)
-foreach(t desc5a_query_check desc5a_allocator_check desc5bcd_virtual_check desc5bcd_concurrent_check rta_texture_registry_check rta_texture_layout_check)
+# SHADER.WAVE64.NATIVE: the LDS footprint prover, in the same DLL.
+add_executable(wave64_lds_footprint_check ../lds_footprint/lds_footprint_check.cpp)
+foreach(t desc5a_query_check desc5a_allocator_check desc5bcd_virtual_check desc5bcd_concurrent_check rta_texture_registry_check rta_texture_layout_check wave64_lds_footprint_check)
     target_link_libraries(${t} PRIVATE wombatvi_descriptor_live Threads::Threads)
 endforeach()
-foreach(t wombatvi_descriptor_live desc5a_query_check desc5a_allocator_check desc5bcd_virtual_check desc5bcd_concurrent_check rta_texture_registry_check rta_texture_layout_check)
+foreach(t wombatvi_descriptor_live desc5a_query_check desc5a_allocator_check desc5bcd_virtual_check desc5bcd_concurrent_check rta_texture_registry_check rta_texture_layout_check wave64_lds_footprint_check)
     target_compile_options(${t} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-O2;-fno-lto;-UNDEBUG;-Wall;-Wextra;-Werror>" "$<$<COMPILE_LANGUAGE:ASM>:-O2;-fno-lto>"
         "$<$<COMPILE_LANGUAGE:Fortran>:-std=f2018;-O2;-fno-lto;-Wall;-Wextra;-Werror>")
     target_link_options(${t} PRIVATE -fno-lto)
@@ -55,4 +59,40 @@ add_test(NAME desc5bcd_virtual COMMAND desc5bcd_virtual_check)
 add_test(NAME desc5bcd_concurrent COMMAND desc5bcd_concurrent_check)
 add_test(NAME rta_texture_registry COMMAND rta_texture_registry_check)
 add_test(NAME rta_texture_layout COMMAND rta_texture_layout_check)
+add_test(NAME wave64_lds_footprint COMMAND wave64_lds_footprint_check)
 set_tests_properties(rta_texture_layout PROPERTIES SKIP_RETURN_CODE 77)
+
+# SHADOW.ALIAS.NATIVE: D3D12 fixture of the GPU write journal (synthetic HLSL;
+# needs a SM 6.6 device: on Windows 10 the Agility runtime, copied from
+# WOMBATVI_TEXREG_AGILITY_DIR into D3D12\ beside the fixture). Off by default.
+option(WOMBATVI_TEXREG_GPU "Build the SHADOW.ALIAS.NATIVE D3D12 fixture" OFF)
+if(WOMBATVI_TEXREG_GPU)
+    set(WOMBATVI_DXC "" CACHE FILEPATH "DXC executable")
+    set(WOMBATVI_TEXREG_AGILITY_VERSION 0 CACHE STRING "Agility SDK version the fixture exports; 0 uses the system runtime")
+    set(WOMBATVI_TEXREG_AGILITY_DIR "" CACHE PATH "Folder holding that version's D3D12Core.dll")
+    if(NOT WIN32 OR NOT EXISTS "${WOMBATVI_DXC}")
+        message(FATAL_ERROR "The SHADOW.ALIAS GPU fixture requires Windows and DXC (WOMBATVI_DXC)")
+    endif()
+    set(journal_hlsl "${CMAKE_CURRENT_SOURCE_DIR}/../texture_registry/gpu_journal.hlsl")
+    set(journal_write "${CMAKE_CURRENT_BINARY_DIR}/gpu_journal_write.dxil")
+    set(journal_sample "${CMAKE_CURRENT_BINARY_DIR}/gpu_journal_sample.dxil")
+    add_custom_command(OUTPUT "${journal_write}" COMMAND "${WOMBATVI_DXC}" -T cs_6_6 -E write_main -O2 -WX -Fo "${journal_write}" "${journal_hlsl}"
+        DEPENDS "${journal_hlsl}" VERBATIM)
+    add_custom_command(OUTPUT "${journal_sample}" COMMAND "${WOMBATVI_DXC}" -T cs_6_6 -E sample_main -O2 -WX -Fo "${journal_sample}" "${journal_hlsl}"
+        DEPENDS "${journal_hlsl}" VERBATIM)
+    add_custom_target(shadow_alias_shaders DEPENDS "${journal_write}" "${journal_sample}")
+    add_executable(shadow_alias_gpu_check ../texture_registry/gpu_journal_gpu_check.cpp)
+    add_dependencies(shadow_alias_gpu_check shadow_alias_shaders)
+    target_compile_definitions(shadow_alias_gpu_check PRIVATE WOMBATVI_AGILITY_VERSION=${WOMBATVI_TEXREG_AGILITY_VERSION} NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(shadow_alias_gpu_check PRIVATE wombatvi_descriptor_live d3d12 dxgi dxguid Threads::Threads)
+    target_compile_options(shadow_alias_gpu_check PRIVATE -O2 -fno-lto -UNDEBUG -Wall -Wextra -Werror)
+    target_link_options(shadow_alias_gpu_check PRIVATE -fno-lto)
+    if(NOT WOMBATVI_TEXREG_AGILITY_VERSION EQUAL 0)
+        if(NOT EXISTS "${WOMBATVI_TEXREG_AGILITY_DIR}/D3D12Core.dll")
+            message(FATAL_ERROR "WOMBATVI_TEXREG_AGILITY_VERSION is set: WOMBATVI_TEXREG_AGILITY_DIR must hold D3D12Core.dll")
+        endif()
+        file(COPY "${WOMBATVI_TEXREG_AGILITY_DIR}/D3D12Core.dll" DESTINATION "${CMAKE_CURRENT_BINARY_DIR}/D3D12")
+    endif()
+    add_test(NAME shadow_alias_gpu COMMAND shadow_alias_gpu_check "${journal_write}" "${journal_sample}")
+    set_tests_properties(shadow_alias_gpu PROPERTIES TIMEOUT 120 WORKING_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}")
+endif()

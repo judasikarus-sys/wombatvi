@@ -1,4 +1,4 @@
-/* SPDX-License-Identifier: GPL-3.0-or-later */
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
 /* Windows AMD64: RCX=output, RDX=input, R8=count. Leaf, volatile registers only.
  * Input fields have already been checked by the C++ wrapper. No overreads. */
 .intel_syntax noprefix

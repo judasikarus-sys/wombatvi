@@ -126,8 +126,19 @@ pub(crate) struct CopyResult {
     pub(crate) rejected: i32,
 }
 
+/// SHADOW.ALIAS.NATIVE: a visible range of GPU-written title memory
+/// (`wtr_span`): `[start, end)`, the newest landing's epoch.
+#[repr(C)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct Span {
+    pub(crate) start: u64,
+    pub(crate) end: u64,
+    pub(crate) epoch: u64,
+}
+
 const _: () = assert!(
-    std::mem::size_of::<Shape>() == 48
+    std::mem::size_of::<Span>() == 24
+        && std::mem::size_of::<Shape>() == 48
         && std::mem::size_of::<Hit>() == 80
         && std::mem::size_of::<WtlDesc>() == 40
         && std::mem::size_of::<WtlCopy>() == 16
@@ -158,6 +169,12 @@ unsafe extern "C" {
         plan: *mut RawPlan,
     ) -> i32;
     fn wombatvi_texreg_plan_stats_v1(r: *mut std::ffi::c_void, out: *mut [u64; 4]);
+    fn wombatvi_texreg_gpu_begin_v1(r: *mut std::ffi::c_void, start: u64, bytes: u64) -> u64;
+    fn wombatvi_texreg_gpu_end_v1(r: *mut std::ffi::c_void, ticket: u64) -> i32;
+    fn wombatvi_texreg_gpu_visible_v1(r: *mut std::ffi::c_void, start: u64, bytes: u64) -> u64;
+    fn wombatvi_texreg_gpu_inflight_v1(r: *mut std::ffi::c_void, start: u64, bytes: u64) -> u64;
+    fn wombatvi_texreg_gpu_take_v1(r: *mut std::ffi::c_void, out: *mut Span, capacity: i32, left: *mut u64) -> i32;
+    fn wombatvi_texreg_gpu_stats_v1(r: *mut std::ffi::c_void, out: *mut [u64; 8]);
     fn wombatvi_wtl_available_v1() -> i32;
     #[allow(clippy::too_many_arguments)]
     fn wombatvi_alias_copy_v1(
@@ -306,6 +323,89 @@ pub(crate) fn alias_copy(
         )
     };
     (rc == 0).then_some(result)
+}
+
+/// SHADOW.ALIAS.NATIVE: GPU-written bytes going into title memory, by range
+/// (the native journal, native/texture_registry `gpu_*`). Begun when made,
+/// before the bytes go in; each range becomes visible to the texture pass
+/// when this is dropped, after they are all in. A range the journal could
+/// not begin (out of memory) is made visible at the drop all the same.
+#[must_use = "the landing becomes visible when this is dropped, after the bytes are written"]
+pub(crate) struct Landing {
+    /// (ticket, start, bytes); ticket 0: not begun.
+    ranges: Vec<(u64, u64, u64)>,
+}
+
+impl Landing {
+    /// A landing of nothing (the journal is off).
+    pub(crate) fn none() -> Self {
+        Landing { ranges: Vec::new() }
+    }
+
+    /// Begins `[start, start + bytes)` too (the same bytes shown at another
+    /// address count as their own range).
+    pub(crate) fn begin(&mut self, start: u64, bytes: u64) {
+        if bytes == 0 {
+            return;
+        }
+        // SAFETY: plain values.
+        let ticket = unsafe { wombatvi_texreg_gpu_begin_v1(handle(), start, bytes) };
+        self.ranges.push((ticket, start, bytes));
+    }
+}
+
+impl Drop for Landing {
+    fn drop(&mut self) {
+        for &(ticket, start, bytes) in &self.ranges {
+            // SAFETY: plain values; a ticket of ours, ended once.
+            let ended = ticket != 0 && unsafe { wombatvi_texreg_gpu_end_v1(handle(), ticket) } == 0;
+            if !ended {
+                gpu_visible(start, bytes);
+            }
+        }
+    }
+}
+
+/// GPU-written bytes are in title memory `[start, start + bytes)` already:
+/// visible to the texture pass now.
+pub(crate) fn gpu_visible(start: u64, bytes: u64) {
+    // SAFETY: plain values.
+    unsafe { wombatvi_texreg_gpu_visible_v1(handle(), start, bytes) };
+}
+
+/// The epoch of a landing under way into `[start, start + bytes)` (0: none):
+/// its bytes are not all in title memory yet.
+pub(crate) fn gpu_inflight(start: u64, bytes: u64) -> u64 {
+    // SAFETY: plain values.
+    unsafe { wombatvi_texreg_gpu_inflight_v1(handle(), start, bytes) }
+}
+
+/// Takes every visible range of GPU-written title memory, joined, lowest
+/// first (`out` is cleared first).
+pub(crate) fn gpu_take(out: &mut Vec<Span>) {
+    const AT_ONCE: usize = 4096;
+    out.clear();
+    loop {
+        let have = out.len();
+        out.resize(have + AT_ONCE, Span::default());
+        let mut left = 0u64;
+        // SAFETY: `AT_ONCE` spans of room from `have` on.
+        let n = unsafe { wombatvi_texreg_gpu_take_v1(handle(), out[have..].as_mut_ptr(), AT_ONCE as i32, &mut left) };
+        out.truncate(have + n.max(0) as usize);
+        if n <= 0 || left == 0 {
+            return;
+        }
+    }
+}
+
+/// Since the start: landings begun, ended, made visible at once, ranges
+/// taken, joins forced by the bound, in-flight queries that found one; now:
+/// in flight, visible.
+pub(crate) fn gpu_stats() -> [u64; 8] {
+    let mut out = [0; 8];
+    // SAFETY: an out array of ours.
+    unsafe { wombatvi_texreg_gpu_stats_v1(handle(), &mut out) };
+    out
 }
 
 /// The newest-epoch texture with any of `mask` whose range holds `address`

@@ -1764,6 +1764,25 @@ impl<'a> Lower<'a> {
             s.threads = Some(cs.threads);
             s.lds_dwords = cs.lds_bytes() / 4;
             s.title_lds_dwords = s.lds_dwords;
+            // WAVE64.NATIVE {
+            // A listed program (`WOMBATVI_WAVE64_NATIVE`): the LDS it is proven to use, so that
+            // the host waves' meetings fit beside it. Not proven: the declared size, as before.
+            // Only with the LDS bounds on (`VICTORY_LDS_BOUNDS`): they keep any access past the
+            // proven end off the meetings' dwords.
+            if super::wave64_native::active() && x.native.wave64 && cs.lds_bytes() > 0 && lds_bounds() {
+                match super::wave64_native::lds_bytes(p, cs.threads, cs.thread_id_vgprs(), cs.lds_bytes()) {
+                    Ok(end) => {
+                        let dwords = end.div_ceil(4).max(1);
+                        if crate::switch::on("VICTORY_WAVE_WHY") {
+                            eprintln!("WAVE64-NATIVE lds: proven {end} of {} bytes", cs.lds_bytes());
+                        }
+                        s.lds_dwords = dwords;
+                        s.title_lds_dwords = dwords;
+                    }
+                    Err(why) => eprintln!("WAVE64-NATIVE lds: not proven, declared {} bytes kept: {why}", cs.lds_bytes()),
+                }
+            }
+            // WAVE64.NATIVE }
             // Code reading other lanes needs the console's wave size and
             // lane order; so do lane masks read as numbers, and LDS shared
             // within one wave, where the console compiler leaves out barriers.

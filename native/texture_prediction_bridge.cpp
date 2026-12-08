@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include "texture_prediction_bridge.h"
 #include "texture_predict.h"
 #include <algorithm>

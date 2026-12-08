@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #include <d3d12.h>
 #include <dxgi1_4.h>
 #include <wrl/client.h>

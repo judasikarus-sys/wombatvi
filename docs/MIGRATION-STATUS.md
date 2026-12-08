@@ -486,3 +486,134 @@ Set-Location G:\fortran\WOMBATVI
   2. target/release/victory.exe (2026-12-04 05:02, SHA-256 DC2311D6…4557) predates the RAM-offload switches. It contains none of their names, so the RAM trial would silently not run. It needs a release rebuild (`scripts/build-wombatvi-experimental.ps1`, or `cargo build --release -p victory --features native-bc7,hybrid-preload`) once release builds are cleared.
   3. Owner must confirm the FOXHOUND baseline used the same frame-interval setting.
 - No measurements taken. Git HEAD 82a7d07, with all changes uncommitted.
+
+## PLAN 30 / GAMEPLAY AUDIT (2026-12-07, read-only audit; no code changed)
+
+Evidence: gameplay log `%LOCALAPPDATA%\FoxhoundExperimental\victory\logs\foxhound-20261207-205232.log` (title files not accessed).
+
+Confirmed:
+- Stale binary. The launcher runs `target/release/victory.exe` (2026-12-04 05:02, SHA-256 DC2311D6...). It predates 82a7d07 (WOMBAT.BOOL parser), bacafc2 (DESC.5BCD) and 01e3fb8 (RT.A3 / registry SRW lock). The log's `build unknown (b99f876b...)` line is the title executable's hash (`apps/victory/src/run.rs:151`), not the emulator's.
+- FRAN read as on. In the Dec 4 binary a switch is on whenever it is not `0` (0d0fa7b `victory-gpu/src/switch.rs`, `texture/ahead.rs`). Every FRAN in that run was therefore on: UPLOAD_AHEAD (the job ran), HYBRID_PRELOAD, PRELOAD_CACHE, GPU_TIMING and others. The `(VICTORY_UPLOAD_AHEAD=1)` text is a hardcoded label (`ahead.rs:695`). The launcher forwarded FRAN correctly. `-NoPrepare` is forwarded (`Launch-WOMBATVI-Experimental.ps1:139`).
+- RAM offload was not active. The log has no RAM-backend line, so the A/B/C RAM comparison has not been run yet.
+- Ray tracing in gameplay: off. The title's BVH builder is gated by `VICTORY_BVH_BUILDER` (`pipeline.rs:331`, unset). 769 draws/frame are left out on purpose. Standalone DXR tests are a separate matter.
+- Correctness warnings in the run:
+  - 1295 draws/frame dropped without a host pipeline, 768 indirect; 769 of those are the intended RT omission. 29 pipelines use a creation method that is not implemented, at slot 0x218.
+  - Host view heap capped at 1,000,000 while the title heap holds 1,245,184. Guest slots past the cap read a null descriptor; current source does the same unless the DESC.5BCD overlay is on.
+  - 200 cases of "a texture picked by index changed after its upload with nothing to tell of it" (stale up to 176 frames).
+  - VRAM full ("no room for more"; 18,388 textures waiting).
+  - One compute shader without wave64->wave32 lowering.
+- Frame time (5 s windows, 1440p DLSS balanced, Dec 4 binary): 11.5-14.4 fps in play, with 34-48 ms of submission preparation, of which 12.7-20.8 ms is copies.
+- `sync-native-dlls.ps1:42` ignores `git grep` failure. Outside a git checkout it finds 0 imports and reports nothing missing. This is the likely source of the "zero imports" report.
+- PE differences between production and deployed DLLs are only the TimeDateStamp, CheckSum and export timestamp (6 bytes).
+
+Next action: P0 fixes (startup identity/effective-switch diagnostics; checker git failure and PE-normalized compare), then a release rebuild after the security sign-off, before any gameplay measurement or phone investigation run.
+
+## PLAN 30 / P0 changes (2026-12-07)
+
+The gameplay log of 20:52 came from the 2026-12-04 05:02 `target/release/victory.exe`: the log contains a message that was removed in bacafc2. The user's rebuild (17:40, SHA-256 8E84931B...) exists only in `target/experimental-build/release` and the bundle `target/foxhound-experimental`.
+
+Changed:
+- `apps/victory/src/identity.rs` (new), `main.rs`, `run.rs`, `build.rs`, `Cargo.toml` (windows-sys LibraryLoader). `victory run` now first prints:
+  - the emulator path and SHA-256 (self-tested SHA-256, matches Get-FileHash);
+  - the Git revision at build, whether it had uncommitted changes, and the features;
+  - each WOMBATVI native DLL loaded (path and SHA-256, or "not loaded");
+  - every `VICTORY_*` value with how an on/off reader takes it.
+  - Limit: the "uncommitted changes" flag is refreshed on commit, checkout or a staged change, not on an unstaged edit.
+- `crates/victory-gpu/src/texture/ahead.rs`: the upload-ahead summary prints the values read (UPLOAD_AHEAD and hybrid preload) instead of a fixed `=1`.
+- `scripts/sync-native-dlls.ps1`:
+  - throws when `git grep` fails or a DLL has 0 imports;
+  - treats DLLs differing only in the PE TimeDateStamp, CheckSum and export timestamp as current;
+  - the STALE line says "exports all N imports" instead of the ambiguous "lacks nothing imported".
+- `scripts/Launch-WOMBATVI-Experimental.ps1`:
+  - prints the executable's date and SHA-256;
+  - in a Git checkout, refuses a `victory.exe` older than the last commit to apps/crates/Cargo.lock unless `-AllowStaleBuild` is given;
+  - notes native DLLs newer than the exe.
+
+Tests:
+- `cargo test -p victory --bins identity`: 2/0.
+- `cargo clippy -p victory -p victory-gpu --all-targets` (default and --all-features, -D warnings): clean.
+- Checker:
+  - production against release: current (timestamps only);
+  - native-test against release: fox_bc7 STALE (code differs);
+  - nofortran: rejected as a source;
+  - copy outside Git: throws.
+- Launcher `-Check`: refuses the Dec 4 exe; `-AllowStaleBuild` warns.
+- Debug `victory run` on a missing title printed the identity block (UPLOAD_AHEAD=FRAN -> off).
+
+Open:
+- The bundle build uses `--features native-bc7,hybrid-preload`, without `native-texture-scheduler`, although CMake builds the scheduler ON.
+- Other `(VICTORY_X=1)` log labels are still fixed text.
+
+Next action: a release rebuild including these changes, then the run log's identity block confirms the build before any phone investigation or A/B/C measurement.
+
+## PHONE.P0 — read-only investigation (2026-12-07)
+- Identity verified from log foxhound-20261207-212104.log: target/release/victory.exe SHA-256 440860CA…598D, 01e3fb8 + uncommitted P0 changes, features native-bc7,hybrid-preload; fox_bc7_entropy 30131A03…, wombatvi_descriptor_live 45F8D37A…; dxr_scene not loaded. Preload/preload cache off; RAM offload on (FORTRAN, 16 GiB); DLSS balanced; FG off; VICTORY_GUEST_MAP unset.
+- Log facts: host view heap 1,000,000 (NVIDIA cap, no raw twins; title heap ~1.245M, ~737,855 title slots reachable per descriptor.rs:192-197); 135 "picked by index changed ... uploaded again" (up to 176 frames late, all with pages shown at other addresses); 0x218/0x1c8 unknown pipeline methods startup-only (device.rs:366-376, title re-creates them); last frame lines drop 383 draws + 799 indirect per frame, 800 intentional RT, ~382 unexplained (reason breakdown is diagnostics-only, host.rs:11416); 20,379 indexed textures waiting for card room; 1 wave64 compute shader untranslated; 81 placed-in-target aliases copied (RT.A3 path active).
+- Prior evidence in tree: bacafc2 "phone screen still black with the map on"; descriptor.rs:196 "small in-world screen's target drawn and shown at a low slot, yet nothing sampled it" (opt13, 2026-11-29); shadow.rs:779-781 emissive light table entry for that screen 0.55 vs thousands for sunlit entries, exposure value stored by a pixel shader.
+- Not determined: which mechanism blacks the phone. No capture of a frame with the phone open exists; frame capture needs frame numbers in advance (no hotkey).
+- No code changed in this step. Next: owner-run controlled A/B (DLSS off; RAM offload off; VICTORY_GUEST_MAP on) with phone opened/closed/reopened, plus a diagnostics-feature build for drop reasons, slots_in_use and VICTORY_WATCH_BYTES=0x1800,32 — awaiting owner approval and symptom description.
+- Owner symptom (2026-12-07): phone screen BLACK with the cracked-glass screen texture visible. The screen surface draw runs and samples its static textures; the dynamic screen content is missing or zero. Ranking updated: content target never rendered, or not reachable by the surface's sample, or emissive scale near zero; "surface draw dropped" ruled out.
+
+## PHONE.P0 — diagnostics bundle (2026-12-07)
+- New native C++20 module native/diag_trigger (wombatvi_diag.dll, CMake option WOMBATVI_DIAGNOSTICS, default OFF): frame clock, capture windows by VICTORY_DIAG_FRAMES ("a-b,n") or key VICTORY_DIAG_KEY (default 0x13 Pause; codes <8 refused; off spelling disables) for VICTORY_DIAG_WINDOW frames (default 4, 1..64), null-slot substitution sink with per-interval/total counts, top slots and every substitution in captured frames. Test native/diag_trigger/diag_trigger_check.cpp (incl. 8 threads x 20000 events).
+- Rust FFI only, all cfg(diagnostics): capture.rs `native` module (listed() also takes native windows), queue.rs present hook, host.rs 5 s report lines, descriptor/host.rs 3 null sites (unmade, make-failed, waiting-for-host-copy / mirror-failed with slot index and view kind), victory-core logging stamps every line "f=<frame being built>", identity.rs lists wombatvi_diag.dll. Production builds unchanged (capture module is diagnostics-only).
+- scripts/build-wombatvi-experimental.ps1 -Diagnostics: target/phone-diag-build + bundle target/phone-diag; refuses target/release and the production bundle; runs the native test; writes BUILD-IDENTITY.txt.
+- Built: target/phone-diag, 01e3fb8 + uncommitted, features native-bc7,hybrid-preload,diagnostics; victory.exe C18244A4…C394, wombatvi_diag.dll B26C14EC…EA40, wombatvi_descriptor_live.dll 8CA0F5A9…CBF9, fox_bc7_entropy.dll 95B97935…6535. Production target/release unchanged (440860CA…, descriptor 45F8D37A…).
+- Tests: native check all passed (direct g++ and CMake build); clippy -D warnings clean with and without diagnostics (victory, victory-gpu, victory-core, all targets); victory-core frame-stamp test 1 passed; diag exe identity block verified (non-existent title, nothing launched); bundle launcher -Check passed. No gameplay run. ASan not available on MinGW: not run.
+- Next: owner runs the three tests with the diagnostics bundle (phone open/close/reopen, Pause pressed with phone open), then log + capture folder analysis. Phone not fixed.
+
+## PHONE.P0 — native priorities: code findings + evidence hooks (2026-12-07)
+- DESC.PUBLICATION: a slot written with a view of a texture object without a host copy is left null (`later`, descriptor/host.rs mirror) and registered (descriptor.rs wait_for); `make_waiting` makes it before the next submission once `hosted` creates the copy (resource.rs:1940 texture_made). Render targets are never let go (let_go_idle skips non-`fills` and host_wrote). With VICTORY_SHOW_NEW_LATER=1 a newly made texture's slot shows the neutral texture until earlier lists run (FLIPS). No static defect found; neutral and guest-map nulls now counted too (reasons 5, 6).
+- SHADOW.ALIAS: confirmed code gap. copy_back/relay_merge -> put_changed -> watch::landing puts shader writes into title memory and the write journal, but textures picked by index are uploaded once, fingerprint-rechecked RECHECK_FRAMES times, then Told::Done (draw.rs:3471-3490) and never consult the journal; list-bound textures do recheck at submission. GPU writes landing in an indexed placed texture's memory after the recheck window never reach its host copy. Evidence hook: native placed-texture block index (wdg_placed/wdg_placed_gone/wdg_landed, from resource.rs texture_at, texture.rs forget, watch::landing incl. aliased addresses) reports puts into placed textures per interval and per captured frame.
+- READBACK: fence ordering correct by design (late_signal queues title fences behind in-flight flights). Not decidable statically; VICTORY_WATCH_BYTES=0x1800,0x20 lines in the run show title memory vs copy.
+- Bundle rebuilt 22:07: victory.exe 29BF6515…3101, wombatvi_diag.dll DA9391DC…8901, others unchanged. Native check all passed (incl. new landing/neutral tests); clippy -D warnings clean with and without diagnostics. Production unchanged. No gameplay run.
+- Next: owner's three runs with this bundle; then implement the native fix for whichever item the logs implicate (SHADOW.ALIAS candidate: on landing, mark overlapping indexed placed textures due for re-upload via the native registry). Phone not fixed.
+
+## SHADOW.ALIAS.NATIVE — GPU write journal for indexed textures (2026-12-07)
+- Correction to the previous entry: direct GPU write-backs already called `remapped()` (watch::landing -> writing), which makes indexed slots due at frame+1, but before the bytes were written (a heuristic, not ordering). Real gaps: (a) aliased addresses (`elsewhere`) were not scheduled in the direct path; (b) scheduling happened before the bytes were visible; (c) REMAPPED ranges past 32,768 between passes were dropped. After RECHECK_FRAMES an indexed slot is Told::Done, and only these paths can refresh it.
+- Native (C++20, existing registry in wombatvi_descriptor_live): native/texture_registry/texture_registry.{h,cpp}, with the journal wombatvi_texreg_gpu_{begin,end,visible,inflight,take,stats}_v1. A landing is begun before its write and becomes visible at end; epochs come from the registry's write-epoch counter (now atomic). The bound is WTR_GPU_SPANS=65,536: past it the smallest gaps are joined (nothing dropped); out of memory, ranges are absorbed or a catch-all is used. The in-flight query is lock-free when nothing is in flight.
+- Rust (FFI only): texture/registry.rs (FFI, `Landing` RAII), watch.rs (`landing` begins the primary and alias ranges, guards only; `landed_beside` makes the spans and their aliases visible), shadow.rs/land.rs (they keep the Landing until the write ends), descriptor/host.rs (`texture_slots_gpu_written`: take -> overlapping placed slots due this frame, mip-aware, table-read slots excluded; GPU_WRITTEN counters), draw.rs (the pass is called after texture_slots_remapped; a due slot with a landing in flight stays due, so half-written bytes are never uploaded), host.rs (5 s stats line). Host copies the GPU wrote (`host_wrote`) are still never overwritten from title memory (upload_from returns early).
+- New control: VICTORY_GPU_JOURNAL (TILL/FRAN, default TILL). FRAN restores the old behaviour exactly (pre-write remapped). Superseded Rust tracking is skipped under the switch, not deleted: the pre-write `remapped` in landing and the `remapped` in landed_beside. Remove it after gameplay validation.
+- Tests:
+  - Native ctest in target/shadow-alias-native: 7/7 passed. This includes rta_texture_registry, with journal_named, journal_differential, journal_bound ("45184 ranges for 196608, none lost") and journal_concurrent (8 threads x 20,000 plus a taker and an asker).
+  - New GPU fixture native/texture_registry/gpu_journal_gpu_check.cpp + gpu_journal.hlsl (CMake WOMBATVI_TEXREG_GPU, default OFF; -DWOMBATVI_DXC=target/dxc-v1.10.2611/x/bin/x64/dxc.exe -DWOMBATVI_TEXREG_AGILITY_VERSION=620 -DWOMBATVI_TEXREG_AGILITY_DIR=target/release/D3D12). It passed on the RTX 4070 (SM 6.6 via Agility 620) and covers:
+    - an expired-recheck control that stays stale without the journal, then refreshes exactly;
+    - 8 repeated partial writes into overlapping views A/B, with concurrent CPU writes through an aliased view;
+    - half-open boundaries;
+    - submission order (newest epoch and bytes);
+    - aliased views C/E, with a stale control without the alias range;
+    - a mip-1-only write;
+    - an in-flight landing that is deferred, then refreshed exactly;
+    - a control texture uploaded once and no recheck refreshes.
+
+    Totals: 123 frames, 19 landings. The pass logic in the fixture emulates draw.rs/descriptor host; it is not the Rust renderer.
+  - `cargo test -p victory-gpu --lib --features native-dxr-test` with WOMBATVI_DXR_TEST_AGILITY=620 and PATH=target/shadow-alias-native;target/native-test;ucrt64 (as in scripts/test-sm66.ps1): 494 passed, 39 ignored, 0 failed. The new heap test gpu_landings_make_indexed_texture_slots_due_after_their_rechecks ran with a real host heap; without Agility it prints "no host GPU, skipped".
+  - Clippy -D warnings clean (victory, victory-gpu, all targets).
+- Bundle: target/shadow-alias (build dir target/shadow-alias-build; production configuration, no diagnostics; features native-bc7,hybrid-preload, preload/RAM offload off at runtime).
+  - victory.exe AD5D6262…FA92
+  - wombatvi_descriptor_live.dll 4F0AC8A3…3E5E (exports the gpu_* functions)
+  - fox_bc7_entropy.dll 5D9D052A…C3C6
+
+  Launcher -Check passed (nothing launched). Production target/release unchanged (440860CA…) and target/phone-diag unchanged (29BF6515…).
+- Not done: no gameplay run, no performance measurement, nothing committed. The phone is NOT fixed (P0, needs the owner's gameplay verification).
+- Next: the owner runs the target/shadow-alias bundle (phone open/close/reopen; the "gpu journal" 5 s log line shows spans taken and slots made due), and compares VICTORY_GPU_JOURNAL=FRAN if needed.
+
+## LICENCE.NATIVE.2 — SPDX for native code (2026-12-07)
+- Provenance: git shows every file under native/ and the root CMakeLists.txt created by judasikarus-sys (2026-12-02..07). Inherited-code markers were searched for (port/derived/inherited/upstream/copyright).
+- AGPL-3.0-or-later:
+  - Switched from GPL (23 files): dxr_* (dxr_instances_amd64.S was already AGPL), k67_*, ram_budget.*, texture_prediction_bridge.*, texture_registry/texture_registry{.h,.cpp,_check.cpp}.
+  - Added (26 files): the root CMakeLists.txt; texture_admission.cpp, texture_budget.f90, texture_priority.f90 and texture_scheduler*; descriptor_virtual/*; descriptor_integration/*; descriptor_allocator/{CMakeLists.txt, descriptor_allocator_bench.cpp}; diag_trigger/CMakeLists.txt; texture_registry/gpu_journal{.hlsl,_gpu_check.cpp}.
+  - allocator_live.cpp is AGPL by the owner's decision. Its header notes that the included descriptor_allocator.cpp remains GPL.
+- GPL-3.0-or-later:
+  - Added (6 files): descriptor_allocator/{descriptor_allocator.cpp (find_in_slice port), .h, _amd64.S (inherited next-fit scan), _check.cpp (model of the inherited allocator), descriptor_reference.rs, README.md}.
+  - Unchanged: texture_layout.f90 (GPL + AMD MIT), texture_layout_check.cpp, tools/policy*.c.
+- Not touched:
+  - crates/experimental-memory, including the BC7 sources and every AGPL-3.0-only declaration (owner: leave BC7 untouched).
+  - LICENSE, LICENSE-GPL-3.0, THIRD_PARTY_NOTICES.md, README.md, and all Rust crates.
+  - AMD/Microsoft notices verified unchanged.
+- No LICENSES/ folder was added. The owner's answer said "agpl 2.0": no such licence exists, so this was applied as AGPL-3.0-or-later, per the brief.
+- Builds and tests:
+  - The isolated target/shadow-alias-native tree rebuilt; ctest 7/7 passed.
+  - The root native tree in target/licence-check (scheduler and DXR probe on) built; ctest 13/14 passed.
+  - wombatvi_policy_repository FAILED. Pre-existing stray root files "N" (2026-12-03) and one starting "h -LiteralPath $Path -Algorithm SHA256).Hash)" are not on the allowlist. Not deleted; that needs owner approval.
+- Next: the owner reviews the diff and decides on the stray root files. README's licensing section names only "AGPL-3.0-only" components; updating it is optional and was not done. Nothing committed.

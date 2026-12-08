@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // RT.A1/A2 texture ownership registry. See texture_registry.h.
 #include "texture_registry.h"
 
@@ -46,6 +46,122 @@ struct Entry {
 };
 constexpr uint32_t BUFFER = 1;
 
+// SHADOW.ALIAS.NATIVE: a visible range of GPU-written title memory, by start.
+struct Visible {
+    uint64_t end = 0, epoch = 0;
+};
+
+struct Journal {
+    SrwLock lock;
+    // Landings begun and not ended: ticket (= epoch) -> [start, end).
+    std::unordered_map<uint64_t, std::pair<uint64_t, uint64_t>> inflight;
+    // Visible ranges: disjoint and not touching (one's end < the next start).
+    std::map<uint64_t, Visible> spans;
+    // Out of memory with no range to join into: one range covering them all.
+    bool all = false;
+    uint64_t all_start = 0, all_end = 0, all_epoch = 0;
+    std::atomic<uint64_t> in_flight{0};
+    std::atomic<uint64_t> stats[6] = {};
+
+    void count(int i, uint64_t n = 1) { stats[i].fetch_add(n, std::memory_order_relaxed); }
+
+    // Joins [s, e) (epoch ep) into the range at `it` and every later range it
+    // then reaches. No allocation: the node is reused (re-keyed if it moves).
+    // The caller guarantees no range before `it` touches [s, e).
+    void absorb(std::map<uint64_t, Visible>::iterator it, uint64_t s, uint64_t e, uint64_t ep) {
+        const uint64_t ns = std::min(s, it->first);
+        uint64_t ne = std::max(e, it->second.end), nep = std::max(ep, it->second.epoch);
+        auto next = std::next(it);
+        while (next != spans.end() && next->first <= ne) {
+            ne = std::max(ne, next->second.end);
+            nep = std::max(nep, next->second.epoch);
+            next = spans.erase(next);
+        }
+        if (ns != it->first) {
+            auto node = spans.extract(it);
+            node.key() = ns;
+            node.mapped() = Visible{ne, nep};
+            spans.insert(std::move(node));
+        } else {
+            it->second = Visible{ne, nep};
+        }
+    }
+
+    // Past the bound: the neighbours with the smallest gaps between them are
+    // joined (the gaps with them) until at most half the bound is left.
+    // Supersets only; nothing is dropped. Without memory for the gaps: all
+    // into one.
+    void coarsen() {
+        constexpr size_t keep = WTR_GPU_SPANS / 2;
+        if (spans.size() <= keep) return;
+        uint64_t threshold = UINT64_MAX;
+        try {
+            std::vector<uint64_t> gaps;
+            gaps.reserve(spans.size() - 1);
+            for (auto it = spans.begin(), next = std::next(it); next != spans.end(); it = next++)
+                gaps.push_back(next->first - it->second.end);
+            const size_t need = spans.size() - keep;  // <= gaps.size(): keep >= 1
+            std::nth_element(gaps.begin(), gaps.begin() + std::ptrdiff_t(need - 1), gaps.end());
+            threshold = gaps[need - 1];
+        } catch (const std::bad_alloc &) {
+        }
+        for (auto it = spans.begin(); it != spans.end();) {
+            auto next = std::next(it);
+            if (next == spans.end()) break;
+            if (next->first - it->second.end <= threshold) {
+                it->second.end = std::max(it->second.end, next->second.end);
+                it->second.epoch = std::max(it->second.epoch, next->second.epoch);
+                spans.erase(next);
+                count(4);
+            } else {
+                it = next;
+            }
+        }
+    }
+
+    // [s, e) with epoch ep is visible. Under the lock; never throws.
+    void add(uint64_t s, uint64_t e, uint64_t ep) {
+        if (e <= s) return;
+        if (all) {
+            all_start = std::min(all_start, s);
+            all_end = std::max(all_end, e);
+            all_epoch = std::max(all_epoch, ep);
+            return;
+        }
+        // The first range that may touch [s, e): the last one starting at or
+        // before s if it reaches s, else the first one starting after s.
+        auto it = spans.upper_bound(s);
+        if (it != spans.begin()) {
+            auto p = std::prev(it);
+            if (p->second.end >= s) it = p;
+        }
+        if (it != spans.end() && it->first <= e) {
+            absorb(it, s, e, ep);
+            return;
+        }
+        try {
+            spans.emplace(s, Visible{e, ep});
+        } catch (const std::bad_alloc &) {
+            count(4);
+            // Joined into a neighbour (none touches it: the gap between is
+            // covered as well), or the catch-all.
+            if (spans.empty()) {
+                all = true;
+                all_start = s;
+                all_end = e;
+                all_epoch = ep;
+                return;
+            }
+            auto next = spans.upper_bound(s);
+            absorb(next != spans.end() ? next : std::prev(next), s, e, ep);
+            return;
+        }
+        if (spans.size() > WTR_GPU_SPANS) coarsen();
+    }
+};
+
+uint64_t end_of(uint64_t start, uint64_t bytes) { return start + bytes < start ? UINT64_MAX : start + bytes; }
+
 bool one(const wtr_shape &d, bool whole) {
     return d.dimension != BUFFER && d.levels >= 1 && d.layers >= 1 &&
            (whole || (d.levels == 1 && d.layers == 1)) && d.samples <= 1;
@@ -67,9 +183,15 @@ struct wombatvi_texreg {
     std::map<uint64_t, std::vector<uint64_t>> starts;
     // Longest indexed range ever: bounds the backward scan of `containing`.
     uint64_t longest = 0;
-    uint64_t epoch = 0;
+    // Write epochs of textures and of GPU landings (one order for both).
+    std::atomic<uint64_t> epoch{0};
     uint64_t ranges = 0;
     std::atomic<uint64_t> plans[4] = {};
+    // SHADOW.ALIAS.NATIVE (its own lock: the texture pass and the landings
+    // never wait for the registry's).
+    Journal journal;
+
+    uint64_t next_epoch() { return epoch.fetch_add(1, std::memory_order_relaxed) + 1; }
 
     // The newest-epoch entry with any of `mask` whose range holds `address`
     // (strict: starting before it), accepted by `take`.
@@ -117,7 +239,7 @@ WTR_API int32_t wombatvi_texreg_mark_v1(wombatvi_texreg *r, uint64_t id, uint64_
     try {
         auto [it, fresh] = r->ids.try_emplace(id);
         Entry &e = it->second;
-        if (fresh) e.epoch = ++r->epoch;
+        if (fresh) e.epoch = r->next_epoch();
         if (bytes > 0 && e.bytes > 0 && e.start == start) {
             e.bytes = bytes;
             r->longest = std::max(r->longest, bytes);
@@ -153,7 +275,7 @@ WTR_API uint64_t wombatvi_texreg_wrote_v1(wombatvi_texreg *r, uint64_t id) {
     std::unique_lock guard(r->lock);
     auto it = r->ids.find(id);
     if (it == r->ids.end()) return 0;
-    return it->second.epoch = ++r->epoch;
+    return it->second.epoch = r->next_epoch();
 }
 
 WTR_API uint32_t wombatvi_texreg_flags_v1(wombatvi_texreg *r, uint64_t id) {
@@ -301,5 +423,88 @@ WTR_API void wombatvi_texreg_stats_v1(wombatvi_texreg *r, uint64_t *ids, uint64_
     std::shared_lock guard(r->lock);
     if (ids) *ids = r->ids.size();
     if (ranges) *ranges = r->ranges;
+}
+
+WTR_API uint64_t wombatvi_texreg_gpu_begin_v1(wombatvi_texreg *r, uint64_t start, uint64_t bytes) {
+    if (!r || bytes == 0) return 0;
+    Journal &j = r->journal;
+    const uint64_t ticket = r->next_epoch();
+    std::unique_lock guard(j.lock);
+    try {
+        j.inflight.emplace(ticket, std::pair{start, end_of(start, bytes)});
+    } catch (const std::bad_alloc &) {
+        return 0;
+    }
+    // (Under the lock: a query that sees the count sees the entry.)
+    j.in_flight.fetch_add(1, std::memory_order_release);
+    j.count(0);
+    return ticket;
+}
+
+WTR_API int32_t wombatvi_texreg_gpu_end_v1(wombatvi_texreg *r, uint64_t ticket) {
+    if (!r || ticket == 0) return -1;
+    Journal &j = r->journal;
+    std::unique_lock guard(j.lock);
+    auto it = j.inflight.find(ticket);
+    if (it == j.inflight.end()) return -1;
+    const auto [start, end] = it->second;
+    j.inflight.erase(it);
+    j.add(start, end, ticket);
+    j.in_flight.fetch_sub(1, std::memory_order_release);
+    j.count(1);
+    return 0;
+}
+
+WTR_API uint64_t wombatvi_texreg_gpu_visible_v1(wombatvi_texreg *r, uint64_t start, uint64_t bytes) {
+    if (!r || bytes == 0) return 0;
+    Journal &j = r->journal;
+    const uint64_t epoch = r->next_epoch();
+    std::unique_lock guard(j.lock);
+    j.add(start, end_of(start, bytes), epoch);
+    j.count(2);
+    return epoch;
+}
+
+WTR_API uint64_t wombatvi_texreg_gpu_inflight_v1(wombatvi_texreg *r, uint64_t start, uint64_t bytes) {
+    if (!r || bytes == 0) return 0;
+    Journal &j = r->journal;
+    if (j.in_flight.load(std::memory_order_acquire) == 0) return 0;
+    const uint64_t end = end_of(start, bytes);
+    uint64_t newest = 0;
+    {
+        std::shared_lock guard(j.lock);
+        for (const auto &[ticket, range] : j.inflight)
+            if (range.first < end && start < range.second) newest = std::max(newest, ticket);
+    }
+    if (newest) j.count(5);
+    return newest;
+}
+
+WTR_API int32_t wombatvi_texreg_gpu_take_v1(wombatvi_texreg *r, wtr_span *out, int32_t capacity, uint64_t *left) {
+    if (!r || capacity < 0 || (capacity > 0 && !out)) return -1;
+    Journal &j = r->journal;
+    std::unique_lock guard(j.lock);
+    int32_t n = 0;
+    if (j.all && n < capacity) {
+        out[n++] = wtr_span{j.all_start, j.all_end, j.all_epoch};
+        j.all = false;
+    }
+    while (n < capacity && !j.spans.empty()) {
+        auto it = j.spans.begin();
+        out[n++] = wtr_span{it->first, it->second.end, it->second.epoch};
+        j.spans.erase(it);
+    }
+    j.count(3, uint64_t(n));
+    if (left) *left = j.spans.size() + (j.all ? 1 : 0);
+    return n;
+}
+
+WTR_API void wombatvi_texreg_gpu_stats_v1(wombatvi_texreg *r, uint64_t out[8]) {
+    if (!r || !out) return;
+    Journal &j = r->journal;
+    for (int i = 0; i < 6; i++) out[i] = j.stats[i].load(std::memory_order_relaxed);
+    std::shared_lock guard(j.lock);
+    out[6] = j.inflight.size();
+    out[7] = j.spans.size() + (j.all ? 1 : 0);
 }
 }

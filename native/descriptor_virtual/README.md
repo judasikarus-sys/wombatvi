@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # WOMBATVI DESC.2 / DESC.3 / DESC.4 — isolated native fixture
 
 Reuses the exact DESC.1 C++20 allocator and its scalar / AVX2 / AMD64 variants.

@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # WOMBATVI DESC.1 - isolated native descriptor allocator
 
 Source reference: `crates/victory-gpu/src/descriptor/host.rs`, audited at

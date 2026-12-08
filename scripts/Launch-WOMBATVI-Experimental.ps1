@@ -20,6 +20,8 @@ param(
     [ValidateRange(1, 16)][int]$RamCacheGB = 16,
     [ValidateSet('Reference', 'Fortran')][string]$RamBackend = 'Reference',
     [switch]$RamStudy,
+    # Start even if victory.exe is older than the last commit to the emulator's source.
+    [switch]$AllowStaleBuild,
     [hashtable]$More = @{}
 )
 
@@ -46,6 +48,25 @@ Write-Host "Play script:  $play"
 Write-Host '========================================'
 foreach ($path in $binary, $dll, $agility, $play) {
     if (-not (Test-Path -LiteralPath $path -PathType Leaf)) { throw "Missing bundle file $path" }
+}
+# Which executable runs, and whether it predates the source (a run of an old
+# build reads switches the old way: before WOMBAT.BOOL any value but 0 was on).
+$binaryItem = Get-Item -LiteralPath $binary
+Write-Host ("Executable built {0:yyyy-MM-dd HH:mm} SHA-256 {1}" -f $binaryItem.LastWriteTime, (Get-FileHash -Algorithm SHA256 -LiteralPath $binary).Hash)
+if (Test-Path -LiteralPath (Join-Path $root '.git')) {
+    $sourceTime = git -C $root log -1 --format=%ct -- apps crates Cargo.lock
+    if (-not $LASTEXITCODE -and $sourceTime) {
+        $sourceDate = [DateTimeOffset]::FromUnixTimeSeconds([long]$sourceTime).LocalDateTime
+        if ($binaryItem.LastWriteTime -lt $sourceDate) {
+            $stale = "victory.exe ({0:yyyy-MM-dd HH:mm}) is older than the last commit to the emulator's source ({1:yyyy-MM-dd HH:mm}): rebuild it (cargo build --release) or pass -AllowStaleBuild" -f $binaryItem.LastWriteTime, $sourceDate
+            if ($AllowStaleBuild) { Write-Warning $stale } else { throw $stale }
+        }
+    }
+    foreach ($native in $dll, (Join-Path $root 'target/release/wombatvi_descriptor_live.dll')) {
+        if ((Test-Path -LiteralPath $native) -and (Get-Item -LiteralPath $native).LastWriteTime -gt $binaryItem.LastWriteTime) {
+            Write-Host "Note: $(Split-Path -Leaf $native) is newer than victory.exe (fine unless its interface changed; the run logs both hashes)"
+        }
+    }
 }
 $runtime = Join-Path $env:LOCALAPPDATA 'FoxhoundExperimental'
 # WOMBAT.BOOL: on/off parameters take TILL or FRAN (FRÅN; legacy On/Off still

@@ -115,6 +115,12 @@ mod waterfall_tests;
 #[cfg(all(test, windows))]
 mod wave64_tests;
 mod wave;
+// WAVE64.NATIVE {
+mod wave64_native;
+pub use wave64_native::{enabled as wave64_native_enabled, listed as wave64_native_listed, with_wave64_native};
+#[cfg(all(test, windows))]
+mod wave64_native_tests;
+// WAVE64.NATIVE }
 
 use crate::dxbc::{Container, FourCC};
 use crate::native::{HwStage, NativeProgram, RootType};
@@ -583,6 +589,37 @@ pub fn emit(
 ) -> Result<HostShader, ShaderError> {
     // (what an earlier program's lowering on this thread left behind)
     lower::take_needs();
+    // WAVE64.NATIVE {
+    // The scoped route is intentionally not the ordinary first-success route:
+    // the latter passes validation but fails the full-wave GPU fixture.
+    // Require proof and use exactly the same wave-wide entry as that fixture.
+    if wave64_native::active() && native.stage == HwStage::Cs && native.wave64 {
+        let refuse = |what| ShaderError::Unsupported { offset: 0, what };
+        if lower::host_max_wave() != 32 {
+            return Err(refuse("native wave64 scope requires an explicit 32-lane host"));
+        }
+        if crate::switch::off("VICTORY_LDS_BOUNDS") {
+            return Err(refuse("native wave64 scope requires LDS bounds"));
+        }
+        let crate::native::StageIo::Cs(cs) = &native.io else {
+            return Err(refuse("native wave64 scope requires compute I/O"));
+        };
+        match wave64_native::lds_bytes(p, cs.threads, cs.thread_id_vgprs(), cs.lds_bytes()) {
+            Ok(end) => eprintln!("WAVE64-NATIVE proof: {end} of {} bytes", cs.lds_bytes()),
+            Err(why) => {
+                eprintln!("WAVE64-NATIVE lds: not proven, declared {} bytes kept: {why}", cs.lds_bytes());
+                return Err(refuse("native wave64 LDS footprint not proven"));
+            }
+        }
+        let why = crate::switch::on("VICTORY_WAVE_WHY");
+        let (shader, wave) = widen(c, native, p, why, false, true)?;
+        if wave != Some(32) {
+            return Err(refuse("native wave64 scope did not emit wave32"));
+        }
+        eprintln!("WAVE64-NATIVE selection: wave-wide, wave32");
+        return Ok(shader);
+    }
+    // WAVE64.NATIVE }
     let original = emit_program(c, native, p, st, io, res);
     // A console wave64 compute program on a host of 32-lane waves that
     // still needs 64 lanes, or whose cross-lane code sits where not every
@@ -620,6 +657,10 @@ pub fn emit(
         // (approximate: a tile-wide result becomes two half-tile ones);
         // `VICTORY_WAVE_LOCAL=idiom` refuses those instead.
         let strict = std::env::var_os("VICTORY_WAVE_LOCAL").is_some_and(|v| v == "idiom");
+        // WAVE64.NATIVE {
+        // A listed program (`WOMBATVI_WAVE64_NATIVE`): exact forms only.
+        let strict = strict || wave64_native::active();
+        // WAVE64.NATIVE }
         let idiom = |p: &ir::Program, st: &structure::Structured| match lower::wave_local(p, st) {
             Ok(()) => true,
             Err((offset, what)) => {
@@ -720,6 +761,11 @@ pub fn emit(
             || matches!(native.io, crate::native::StageIo::Cs(cs) if cs.threads.iter().product::<u32>() == 128)
                 && c.digest == [0x50, 0xcf, 0x28, 0x32, 0x8b, 0x58, 0x05, 0x3d, 0xa8, 0x9a, 0x8d, 0xa0, 0x1a, 0xa1, 0x23, 0xc6];
         let wide_on = wide_option.as_ref().map_or(scene_kernel, |v| v == "1");
+        // WAVE64.NATIVE {
+        // A listed program takes the wave-wide form (its host waves meeting per console wave)
+        // unless `VICTORY_WAVE_WIDE=0` says otherwise.
+        let wide_on = wide_on || wave64_native::active() && wide_option.as_ref().is_none_or(|v| v != "0");
+        // WAVE64.NATIVE }
         // A single guest wave can iterate an active-lane loop until both host
         // halves have finished. The precise latch and convergence conditions
         // for the driver compute route are checked by widen().

@@ -692,7 +692,9 @@ fn finish(jobs: Vec<Arc<Job>>, copied: bool) {
                 );
             }
             tracing::info!(
-                "texture upload-ahead (VICTORY_UPLOAD_AHEAD=1), since the start: {n} completed jobs, {} MB uploaded, {:.1} ms mean job latency, {:.0} ms longest; {} turned down, {} waited for by lists",
+                "texture upload-ahead (VICTORY_UPLOAD_AHEAD read as {}, hybrid preload {}), since the start: {n} completed jobs, {} MB uploaded, {:.1} ms mean job latency, {:.0} ms longest; {} turned down, {} waited for by lists",
+                victory_formats::switch::spelling(on()),
+                victory_formats::switch::spelling(victory_formats::preload::enabled()),
                 bytes >> 20,
                 all as f64 / n as f64 / 1e3,
                 most as f64 / 1e3,

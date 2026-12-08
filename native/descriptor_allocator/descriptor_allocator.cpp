@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: GPL-3.0-or-later
 #include "descriptor_allocator.h"
 #include <algorithm>
 #include <bit>

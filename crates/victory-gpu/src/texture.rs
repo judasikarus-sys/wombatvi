@@ -639,6 +639,8 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 /// 177's "HERO LEAD" lines were mostly views in memory a released texture
 /// had held.)
 pub(crate) fn forget(resource: usize) {
+    #[cfg(feature = "diagnostics")]
+    crate::capture::native::placed_gone(resource);
     let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(map) = map.as_mut() {
         map.remove(&resource);

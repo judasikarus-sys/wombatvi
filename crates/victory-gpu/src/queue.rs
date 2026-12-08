@@ -960,6 +960,11 @@ extern "system" fn present(
         release_held(forces());
     }
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
+    // PHONE.P0: the native frame clock and capture key.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    if let Some(first) = crate::capture::native::presented(frame) {
+        tracing::info!(frame, first, "diagnostic capture window armed by the key (VICTORY_DIAG_KEY)");
+    }
     #[cfg(windows)]
     crate::streamline::title_presents(frame);
     if frame.is_power_of_two() {

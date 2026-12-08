@@ -9546,6 +9546,10 @@ fn split_line(frames: f64) {
     for line in crate::shadow::watched_lengths() {
         tracing::info!("{line}");
     }
+    // PHONE.P0: null-slot substitutions and capture windows (native DLL).
+    for line in crate::capture::native::report() {
+        tracing::info!("{line}");
+    }
     // (Every third line, a quarter of a minute: it reads all of the heap's records.)
     {
         static LINES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
@@ -11342,6 +11346,16 @@ impl Meter {
                     if mode & 1 != 0 { "opened, taken again" } else { "left as they were" },
                     if mode & 4 != 0 { "told as well" } else { "counted only" },
                     if mode & 2 != 0 { "made due again" } else { "left as they were" }
+                );
+            }
+            if crate::watch::gpu_journal() {
+                let [begun, ended, at_once, taken, joined, deferred, in_flight, visible] = crate::texture::registry::gpu_stats();
+                let [spans, slots] = [0, 1].map(|i| crate::descriptor::host::GPU_WRITTEN[i].load(Ordering::Relaxed));
+                tracing::info!(
+                    "GPU writes into title memory (VICTORY_GPU_JOURNAL), since the start: {begun} landings begun, {ended} ended, \
+                     {at_once} visible at once; {taken} ranges taken ({spans} by the texture pass, which made {slots} slots of \
+                     textures picked by index due); {joined} joins at the journal's bound; {deferred} looks at a texture deferred \
+                     while a landing was under way; now {in_flight} in flight, {visible} ranges visible"
                 );
             }
             #[cfg(feature = "diagnostics")]
@@ -13225,12 +13239,13 @@ mod refresh_tests {
         assert_eq!(copy.take_dirty(), [(0, 4 * PAGE)], "all of it, though zeros are no change");
         // What the relay does: shader writes into title memory, and into the
         // CPU's side.
-        crate::watch::landing(region + PAGE + 640, 64);
+        let landing = crate::watch::landing(region + PAGE + 640, 64);
         // SAFETY: the test's own memory.
         unsafe {
             std::ptr::write_bytes((region + PAGE + 640) as *mut u8, 7, 64);
             std::ptr::write_bytes(data.add(PAGE + 640), 7, 64);
         }
+        drop(landing);
         copy.update(region, 4 * PAGE);
         let again = copy.take_dirty();
         // SAFETY: as above.

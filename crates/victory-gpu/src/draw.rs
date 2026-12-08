@@ -3293,6 +3293,9 @@ impl State {
             // Slots whose texture's memory the runtime mapped, unmapped or
             // wrote since the last pass are due again.
             host.texture_slots_remapped(frame);
+            // And those whose memory GPU writes landed in (all their bytes
+            // there): due now, before the draws that sample them.
+            host.texture_slots_gpu_written(frame);
             if baking {
                 host.texture_slots_bake_written(frame);
             }
@@ -3525,6 +3528,17 @@ impl State {
                 let address = u64::from(desc[10]) | u64::from(desc[11]) << 32;
                 let first = crate::resource::first_mip(desc);
                 let len = crate::resource::placed_bytes_from(resource, first).unwrap_or(1);
+                // SHADOW.ALIAS.NATIVE: GPU-written bytes are going into this
+                // memory now: not read half put. The slot stays due (nothing
+                // told), and the landing makes it due again when it is in.
+                // (A bake reads it as it is: it cannot wait.)
+                if !baking
+                    && sync.is_none()
+                    && crate::watch::gpu_journal()
+                    && crate::texture::registry::gpu_inflight(address, len) != 0
+                {
+                    continue;
+                }
                 let mapped = timed(1, || crate::texture::mapped_bytes(address as *const u8, len as usize));
                 if mapped == 0 {
                     HEAP_TEXTURES_AWAY.fetch_add(1, Ordering::Relaxed);
@@ -4950,13 +4964,53 @@ impl State {
                 }
                 match crate::descriptor::view(table + u64::from(k) * 32) {
                     Some(View::Constant(address, size)) => {
-                        let Some((buffer, gpu, to)) = list.scratch_held(u64::from(size)) else {
+                        // P0.CBV.ALIGN: exact source address, aligned
+                        // list-owned backing, bounded and zeroed padding.
+                        let bytes = size.min(64 << 10);
+                        if bytes == 0 {
+                            host.make_null_into(index, &mut batch);
+                            continue;
+                        }
+
+                        let padded = bytes.next_multiple_of(256);
+                        let Some((buffer, gpu, to)) =
+                            list.scratch_held(u64::from(padded))
+                        else {
                             host.make_null_into(index, &mut batch);
                             continue;
                         };
+
+                        if gpu % 256 != 0 {
+                            host.make_null_into(index, &mut batch);
+                            continue;
+                        }
+
+                        // SAFETY: scratch_held reserves padded bytes
+                        // for this list. Only initialize the padding.
+                        unsafe {
+                            std::ptr::write_bytes(
+                                to.add(bytes as usize),
+                                0,
+                                (padded - bytes) as usize,
+                            );
+                        }
+
                         let slot = (std::ptr::from_ref(heap) as usize, index);
-                        list.defer_constants(to, address as *const u8, size as usize, slot);
-                        host.constant_at_into(index, &buffer, gpu, size, &mut batch);
+
+                        list.defer_constants(
+                            to,
+                            address as *const u8,
+                            bytes as usize,
+                            slot,
+                        );
+
+                        host.constant_at_into(
+                            index,
+                            &buffer,
+                            gpu,
+                            bytes,
+                            &mut batch,
+                        );
                     }
                     Some(view) => {
                         host.make_at_into(index, &view, &mut batch);

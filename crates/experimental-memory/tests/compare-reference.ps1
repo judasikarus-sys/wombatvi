@@ -6,9 +6,9 @@ try {
     New-Item -ItemType Directory -Force $out | Out-Null
     gcc -std=c17 -O2 -fno-lto -Wall -Wextra -Werror -c native/memory.c -o "$out/decode.o"
     if ($LASTEXITCODE) { throw 'C bridge build failed' }
-    g++ -std=c++17 -O2 -fno-lto -Wall -Wextra -Werror -shared -static-libgcc -static-libstdc++ native/bc7_entropy.cpp native/bc7_blocks.cpp "$out/decode.o" -o "$out/fox_bc7_entropy.dll"
+    g++ -std=c++20 -O2 -fno-lto -Wall -Wextra -Werror -shared -static-libgcc -static-libstdc++ native/bc7_entropy.cpp native/bc7_blocks.cpp "$out/decode.o" -o "$out/fox_bc7_entropy.dll"
     if ($LASTEXITCODE) { throw 'Native DLL build failed' }
-    rustc +1.98.1 --edition 2024 --crate-name experimental_memory --crate-type rlib --cfg 'feature="native-entropy"' src/lib.rs -o "$out/libexperimental_memory.rlib"
+    rustc +1.98.1 --edition 2024 --crate-name experimental_memory --crate-type rlib --cfg 'feature=\"native-entropy\"' src/lib.rs -o "$out/libexperimental_memory.rlib"
     if ($LASTEXITCODE) { throw 'Native dispatch build failed' }
 
     $file = '../victory-formats/src/bcpack.rs'

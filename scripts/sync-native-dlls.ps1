@@ -39,7 +39,10 @@ function Get-Exports([string]$Path) {
 # Imports per DLL, from the Rust sources.
 $imports = @{}
 foreach ($n in $names) { $imports[$n] = @{} }
-$files = git -C $root grep -l -e 'kind = "raw-dylib"' -- crates
+$files = @(git -C $root grep -l -e 'kind = "raw-dylib"' -- crates)
+# Outside a Git checkout (a copied bundle) the grep fails and every DLL would
+# show 0 imports and pass: refuse instead of checking nothing.
+if ($LASTEXITCODE -or -not $files) { throw "Cannot read the raw-dylib imports from $root/crates (git grep exit $LASTEXITCODE): run this from a Git checkout" }
 foreach ($rel in $files) {
     $lines = Get-Content -LiteralPath (Join-Path $root $rel)
     $dll = $null; $depth = 0; $open = $false
@@ -56,6 +59,37 @@ foreach ($rel in $files) {
         if ($l -match '\bfn\s+(\w+)\s*\(') { $imports[$dll][$Matches[1]] = "${rel}:$($i + 1)" }
         if ($open -and $depth -le 0) { $dll = $null }
     }
+}
+
+foreach ($n in $names) {
+    if (-not $imports[$n].Count) { throw "$n.dll: no raw-dylib imports found in crates/; refusing an unchecked comparison" }
+}
+
+# SHA-256 of a PE file with the fields a relink rewrites without changing code
+# or data zeroed: the COFF TimeDateStamp, the optional header's CheckSum and
+# the export directory's TimeDateStamp. Two builds of the same source then
+# compare equal; any other byte still makes them differ.
+function Get-PeContentHash([string]$Path) {
+    $b = [IO.File]::ReadAllBytes($Path)
+    $pe = [BitConverter]::ToInt32($b, 0x3C)
+    if ($pe -lt 0 -or $pe + 24 -gt $b.Length -or [BitConverter]::ToUInt32($b, $pe) -ne 0x4550) { throw "$Path is not a PE file" }
+    $sections = [BitConverter]::ToUInt16($b, $pe + 6)
+    $optSize = [BitConverter]::ToUInt16($b, $pe + 20)
+    $opt = $pe + 24
+    if ([BitConverter]::ToUInt16($b, $opt) -ne 0x20B) { throw "$Path is not PE32+" }
+    [Array]::Clear($b, $pe + 8, 4)
+    [Array]::Clear($b, $opt + 64, 4)
+    $exportRva = [BitConverter]::ToUInt32($b, $opt + 112)
+    if ($exportRva) {
+        $table = $opt + $optSize
+        for ($s = 0; $s -lt $sections; $s++) {
+            $e = $table + 40 * $s
+            $va = [BitConverter]::ToUInt32($b, $e + 12); $size = [BitConverter]::ToUInt32($b, $e + 8); $raw = [BitConverter]::ToUInt32($b, $e + 20)
+            if ($exportRva -ge $va -and $exportRva -lt $va + $size) { [Array]::Clear($b, $raw + ($exportRva - $va) + 4, 4); break }
+        }
+    }
+    $sha = [Security.Cryptography.SHA256]::Create()
+    try { ($sha.ComputeHash($b) | ForEach-Object { $_.ToString('X2') }) -join '' } finally { $sha.Dispose() }
 }
 
 $native = if ([IO.Path]::IsPathRooted($NativeDir)) { $NativeDir } else { Join-Path $root $NativeDir }
@@ -78,9 +112,13 @@ foreach ($n in $names) {
         if (-not (Test-Path -LiteralPath $copy)) { continue }
         $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $copy).Hash
         if ($h -eq $hash) { "  $d : current"; continue }
+        if ((Get-PeContentHash $copy) -eq (Get-PeContentHash $source.FullName)) {
+            "  $d : current (SHA-256 $h; differs only in PE timestamps and checksum)"
+            continue
+        }
         $lacks = @($imports[$n].Keys | Where-Object { (Get-Exports $copy) -notcontains $_ } | Sort-Object)
         $item = Get-Item -LiteralPath $copy
-        "  {0} : STALE ({1} bytes, {2:yyyy-MM-dd HH:mm}) SHA-256 {3}; lacks {4}" -f $d, $item.Length, $item.LastWriteTime, $h, $(if ($lacks) { $lacks -join ', ' } else { 'nothing imported' })
+        "  {0} : STALE ({1} bytes, {2:yyyy-MM-dd HH:mm}) SHA-256 {3}; code or data differ; {4}" -f $d, $item.Length, $item.LastWriteTime, $h, $(if ($lacks) { "lacks imports: $($lacks -join ', ')" } else { "exports all $($imports[$n].Count) imports" })
         $problems++
         $plan += [pscustomobject]@{ Name = $n; Source = $source.FullName; SourceHash = $hash; Copy = $copy; Dest = $d; OldHash = $h }
     }

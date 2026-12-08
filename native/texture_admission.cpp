@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Native texture admission arithmetic (PLÅN J.1).
 #include <algorithm>
 #include <cstdint>

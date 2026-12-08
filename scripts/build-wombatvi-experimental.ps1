@@ -12,6 +12,9 @@ param(
     [string]$BuildDir,
     [string]$BundleDir,
     [switch]$CheckNumerics,
+    # PHONE.P0: a rendering diagnostics bundle (victory `diagnostics` feature and
+    # wombatvi_diag.dll) in its own folders, never target/release.
+    [switch]$Diagnostics,
     [string]$CMake = 'cmake',
     [string]$Ninja
 )
@@ -22,9 +25,18 @@ $fortranRamOn = -not $NoFortranRam
 $schedulerOn = -not $NoTextureScheduler
 $fortranLayoutOn = -not $NoFortranLayout
 $root = Split-Path -Parent $PSScriptRoot
-$build = if ($BuildDir) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDir) } else { Join-Path $root 'target/experimental-build' }
-$bundle = if ($BundleDir) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BundleDir) } else { Join-Path $root 'target/foxhound-experimental' }
+$build = if ($BuildDir) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDir) } elseif ($Diagnostics) { Join-Path $root 'target/phone-diag-build' } else { Join-Path $root 'target/experimental-build' }
+$bundle = if ($BundleDir) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BundleDir) } elseif ($Diagnostics) { Join-Path $root 'target/phone-diag' } else { Join-Path $root 'target/foxhound-experimental' }
 $bin = Join-Path $bundle 'target/release'
+# Never into the source tree's own target/release (the repo launcher's executable
+# and production DLLs), nor a diagnostics build into the production bundle.
+$fullBin = [IO.Path]::GetFullPath($bin).TrimEnd('\', '/')
+if ($fullBin -ieq [IO.Path]::GetFullPath((Join-Path $root 'target/release')).TrimEnd('\', '/') -or [IO.Path]::GetFullPath($build).TrimEnd('\', '/') -ieq [IO.Path]::GetFullPath((Join-Path $root 'target')).TrimEnd('\', '/')) {
+    throw "Refusing to build into ${bin} or ${build}: the source tree's own target/release or target folder."
+}
+if ($Diagnostics -and $fullBin -ieq [IO.Path]::GetFullPath((Join-Path $root 'target/foxhound-experimental/target/release')).TrimEnd('\', '/')) {
+    throw 'Refusing to put a diagnostics build into the production bundle target/foxhound-experimental.'
+}
 $obj = Join-Path $build 'native'
 $experimental = Join-Path $root 'crates/experimental-memory'
 $gcc = Join-Path $GccBin 'gcc.exe'
@@ -52,7 +64,8 @@ try {
         "-DWOMBATVI_TEXTURE_SCHEDULER=$(if ($schedulerOn) { 'ON' } else { 'OFF' })",
         "-DWOMBATVI_NUMERICAL_CHECK=$(if ($CheckNumerics) { 'ON' } else { 'OFF' })",
         '-DWOMBATVI_DXR_PROBE=OFF',
-        "-DWOMBATVI_FORTRAN_LAYOUT=$(if ($NoFortranLayout) { 'OFF' } else { 'ON' })"
+        "-DWOMBATVI_FORTRAN_LAYOUT=$(if ($NoFortranLayout) { 'OFF' } else { 'ON' })",
+        "-DWOMBATVI_DIAGNOSTICS=$(if ($Diagnostics) { 'ON' } else { 'OFF' })"
     )
     if ($Ninja) { $configure += "-DCMAKE_MAKE_PROGRAM=$($Ninja.Replace('\', '/'))" }
     if ($fortranRamOn -or $CheckNumerics -or $fortranLayoutOn) {
@@ -70,13 +83,21 @@ try {
     # Validate before packaging: the configuration actually used, every Rust
     # raw-dylib import exported, and each requested engine really linked in.
     $cache = Get-Content -LiteralPath (Join-Path $obj 'CMakeCache.txt')
-    $want = [ordered]@{ WOMBATVI_FORTRAN_RAM = $fortranRamOn; WOMBATVI_TEXTURE_SCHEDULER = $schedulerOn; WOMBATVI_FORTRAN_LAYOUT = $fortranLayoutOn; WOMBATVI_DXR_PROBE = $false }
+    $want = [ordered]@{ WOMBATVI_FORTRAN_RAM = $fortranRamOn; WOMBATVI_TEXTURE_SCHEDULER = $schedulerOn; WOMBATVI_FORTRAN_LAYOUT = $fortranLayoutOn; WOMBATVI_DXR_PROBE = $false; WOMBATVI_DIAGNOSTICS = [bool]$Diagnostics }
     foreach ($name in $want.Keys) {
         $line = $cache | Where-Object { $_ -match "^$name(:BOOL)?=" } | Select-Object -First 1
         $value = if ($line) { ($line -split '=', 2)[1] } else { '<unset>' }
         if ($value -ne $(if ($want[$name]) { 'ON' } else { 'OFF' })) { throw "CMakeCache: $name=$value, expected $(if ($want[$name]) { 'ON' } else { 'OFF' })." }
     }
-    & (Join-Path $PSScriptRoot 'sync-native-dlls.ps1') -NativeDir $obj -Destinations @() -Names 'fox_bc7_entropy', 'wombatvi_descriptor_live' -GccBin $GccBin
+    $nativeNames = @('fox_bc7_entropy', 'wombatvi_descriptor_live')
+    $shipped = @((Join-Path $obj 'fox_bc7_entropy.dll'), (Join-Path $obj 'native/descriptor_integration/wombatvi_descriptor_live.dll'))
+    if ($Diagnostics) {
+        & (Join-Path $obj 'native/diag_trigger/wombatvi_diag_check.exe')
+        if ($LASTEXITCODE) { throw 'The diagnostics DLL regression test failed.' }
+        $nativeNames += 'wombatvi_diag'
+        $shipped += Join-Path $obj 'native/diag_trigger/wombatvi_diag.dll'
+    }
+    & (Join-Path $PSScriptRoot 'sync-native-dlls.ps1') -NativeDir $obj -Destinations @() -Names $nativeNames -GccBin $GccBin
     if ($LASTEXITCODE) { throw 'A native DLL lacks a function the Rust code imports (see above).' }
     $nm = Join-Path $GccBin 'nm.exe'
     $symbols = @{
@@ -91,9 +112,8 @@ try {
         if ($present -ne $check[0]) { throw "$($check[1]).dll: $($check[3]) $(if ($check[0]) { 'missing' } else { 'present but not requested' })." }
     }
     Write-Output "Native DLLs validated: Fortran RAM $(if ($fortranRamOn) { 'ON' } else { 'OFF' }), texture scheduler $(if ($schedulerOn) { 'ON' } else { 'OFF' }), Fortran layout $(if ($fortranLayoutOn) { 'ON' } else { 'OFF' })."
-    # victory.exe loads both DLLs (raw-dylib); ship them with their GCC runtimes.
-    foreach ($dll in @((Join-Path $obj 'fox_bc7_entropy.dll'),
-            (Join-Path $obj 'native/descriptor_integration/wombatvi_descriptor_live.dll'))) {
+    # victory.exe loads these DLLs (raw-dylib); ship them with their GCC runtimes.
+    foreach ($dll in $shipped) {
         Copy-Item -LiteralPath $dll -Destination $bin
         $imports = & $objdump -p $dll
         if ($LASTEXITCODE) { throw 'Native DLL import inspection failed.' }
@@ -109,7 +129,10 @@ try {
 
 Push-Location $root
 try {
-    cargo build --offline --locked --release --target-dir $build -p victory --features native-bc7,hybrid-preload
+    # The diagnostics bundle keeps the production features (same code paths;
+    # hybrid preload stays off at run time) and adds `diagnostics`.
+    $features = if ($Diagnostics) { 'native-bc7,hybrid-preload,diagnostics' } else { 'native-bc7,hybrid-preload' }
+    cargo build --offline --locked --release --target-dir $build -p victory --features $features
     if ($LASTEXITCODE) { throw 'Foxhound release build failed.' }
 } finally {
     Pop-Location
@@ -129,4 +152,15 @@ Copy-Item -LiteralPath (Join-Path $experimental 'license') -Destination (Join-Pa
 Copy-Item -LiteralPath (Join-Path $root 'docs/experimental-bc7.md') -Destination (Join-Path $bundle 'README.md')
 Copy-Item -LiteralPath (Join-Path $root 'docs/experimental-preload.md') -Destination (Join-Path $bundle 'PRELOAD.md')
 Copy-Item -LiteralPath (Join-Path $root 'docs/texture-ram-offloading.md') -Destination (Join-Path $bundle 'TEXTURE-RAM.md')
+# What was built: executable and native DLL hashes, revision, features and
+# native options (each run's log prints the same identity at its start).
+$revision = git -C $root rev-parse HEAD
+$dirty = if (git -C $root status --porcelain --untracked-files=no) { ' with uncommitted changes' } else { '' }
+$identity = @("built $(Get-Date -Format 'yyyy-MM-dd HH:mm:ss')", "revision $revision$dirty", "cargo features $features",
+    "native options WOMBATVI_FORTRAN_RAM=$(if ($fortranRamOn) { 'ON' } else { 'OFF' }) WOMBATVI_TEXTURE_SCHEDULER=$(if ($schedulerOn) { 'ON' } else { 'OFF' }) WOMBATVI_FORTRAN_LAYOUT=$(if ($fortranLayoutOn) { 'ON' } else { 'OFF' }) WOMBATVI_DIAGNOSTICS=$(if ($Diagnostics) { 'ON' } else { 'OFF' })")
+foreach ($file in @(Get-ChildItem -LiteralPath $bin -File -Filter '*.exe') + @(Get-ChildItem -LiteralPath $bin -File -Filter '*.dll')) {
+    $identity += "{0} SHA-256 {1}" -f $file.Name, (Get-FileHash -Algorithm SHA256 -LiteralPath $file.FullName).Hash
+}
+$identity | Set-Content -LiteralPath (Join-Path $bundle 'BUILD-IDENTITY.txt') -Encoding utf8
+$identity
 Write-Output "Experimental bundle $bundle"

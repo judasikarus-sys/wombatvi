@@ -876,6 +876,11 @@ static BAKE_PAGE_WRITTEN: Mutex<Vec<(u64, u64)>> = Mutex::new(Vec::new());
 pub(crate) static PAGE_WRITES: [std::sync::atomic::AtomicU64; 4] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 4];
 
+/// Since the start: ranges of GPU-written title memory the texture pass took
+/// from the native journal, and slots of placed textures they made due
+/// ([`HostHeap::texture_slots_gpu_written`]).
+pub(crate) static GPU_WRITTEN: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
 /// Frames from the pass that takes a written range to the look at its
 /// slots: the levels of one texture arrive in a few requests, and a look
 /// two frames on takes those of the next frame with it.
@@ -3059,6 +3064,52 @@ impl HostHeap {
         made_due
     }
 
+    /// SHADOW.ALIAS.NATIVE: takes the ranges of title memory that GPU writes
+    /// landed in since the last call (`crate::texture::registry::gpu_take`:
+    /// visible, so their bytes are all there; at every address the pages are
+    /// shown at) and makes the slots whose placed texture holds bytes of them
+    /// due now, whatever the queue knew of them. Without it, a texture
+    /// shaders pick by index was uploaded once, looked at again a few times
+    /// (`RECHECK_FRAMES`) and then kept its bytes for good, while what shaders
+    /// wrote went into its memory. Slots tables read are left to their draws,
+    /// as by [`HostHeap::texture_slots_remapped`]. Returns how many slots it
+    /// made due.
+    /// shortcut: the ranges are kept in one place for all heaps; the view heap
+    /// whose pass runs first takes them (a title has one view heap).
+    pub(crate) fn texture_slots_gpu_written(&self, frame: u64) -> usize {
+        if self.sampler || !crate::watch::gpu_journal() {
+            return 0;
+        }
+        let mut spans = Vec::new();
+        crate::texture::registry::gpu_take(&mut spans);
+        if spans.is_empty() {
+            return 0;
+        }
+        self.slots_gpu_written_in(&spans, frame)
+    }
+
+    /// [`HostHeap::texture_slots_gpu_written`] for `spans`.
+    fn slots_gpu_written_in(&self, spans: &[crate::texture::registry::Span], frame: u64) -> usize {
+        use std::sync::atomic::Ordering::Relaxed;
+        GPU_WRITTEN[0].fetch_add(spans.len() as u64, Relaxed);
+        let mut slots: Vec<u32> = {
+            let placed = self.placed.lock().unwrap_or_else(|e| e.into_inner());
+            spans.iter().flat_map(|span| placed.slots_holding(span.start, span.end)).collect()
+        };
+        slots.sort_unstable();
+        slots.dedup();
+        slots.retain(|&slot| !self.tabled_lately(slot, frame));
+        if slots.is_empty() {
+            return 0;
+        }
+        let mut textures = self.queue(super::queue_site::MADE_DUE);
+        for &slot in &slots {
+            textures.changed(slot, frame, frame);
+        }
+        GPU_WRITTEN[1].fetch_add(slots.len() as u64, Relaxed);
+        slots.len()
+    }
+
     /// Wakes uploaded placed-texture slots touched by recent physical-page
     /// writes (DirectStorage completions) immediately (`due = frame`) right
     /// before a one-shot ped/decoration bake draw.
@@ -3684,13 +3735,21 @@ impl HostHeap {
         }
         if let Some(map) = self.high_map(index) {
             match view_at(key as u32, (key >> 32) as u32) {
-                Some(view) => self.null_high(index, &view, key),
+                Some(view) => {
+                    #[cfg(feature = "diagnostics")]
+                    crate::capture::native::null(index, crate::capture::native::HIGH, &view);
+                    self.null_high(index, &view, key)
+                }
                 None => { map.erase(index); }
             }
             return;
         }
         match view_at(key as u32, (key >> 32) as u32) {
-            Some(view) => null_for(&view, self.at(index)),
+            Some(view) => {
+                #[cfg(feature = "diagnostics")]
+                crate::capture::native::null(index, crate::capture::native::UNMADE, &view);
+                null_for(&view, self.at(index))
+            }
             None => null_view(self.at(index)),
         }
         self.put(index);
@@ -4096,6 +4155,8 @@ impl HostHeap {
     fn make_at_inner(&self, index: u32, view: &View) -> Option<ID3D12Resource> {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_none() {
+            #[cfg(feature = "diagnostics")]
+            crate::capture::native::null(index, crate::capture::native::MAKE_FAILED, view);
             null_for(view, self.at(index));
         }
         self.put(index);
@@ -4832,6 +4893,8 @@ impl HostHeap {
                 if shown == 0 || !kept {
                     #[cfg(feature = "diagnostics")]
                     note_before(index, shown, "neutral, new texture");
+                    #[cfg(feature = "diagnostics")]
+                    crate::capture::native::null(index, crate::capture::native::NEUTRAL, &view);
                     self.quick_is(index, 0);
                     self.made.set(index, 0);
                     if self.high_map(index).is_some() {
@@ -4858,7 +4921,11 @@ impl HostHeap {
             self.quick_is(index, 0);
             if self.high_map(index).is_some() {
                 let made = !later && self.make_high(index, &view);
-                if !made { self.null_high(index, &view, key); }
+                if !made {
+                    #[cfg(feature = "diagnostics")]
+                    crate::capture::native::null(index, crate::capture::native::HIGH, &view);
+                    self.null_high(index, &view, key);
+                }
                 self.made.set(index, if made { key } else { 0 });
                 self.quick_is(index, if made { key } else { 0 });
                 drop(held);
@@ -4872,6 +4939,11 @@ impl HostHeap {
                 make_twinned(&view, self.at(index), self.twin(index))
             };
             if kept.is_none() && !self.sampler {
+                #[cfg(feature = "diagnostics")]
+                {
+                    use crate::capture::native::{MIRROR_FAILED, WAITING, null};
+                    null(index, if later { WAITING } else { MIRROR_FAILED }, &view);
+                }
                 null_for(&view, self.at(index));
             }
             if kept.is_some() || !self.sampler {
@@ -7354,6 +7426,76 @@ mod tests {
         assert_eq!(heap.slots_written_under(&written, 60, true), [1, 1, 1]);
         assert_eq!(slots(61), []);
         assert_eq!(slots(62), [1]);
+    }
+
+    /// SHADOW.ALIAS.NATIVE: GPU writes landing under a placed texture make
+    /// every slot that views it due again at once, after its looks again
+    /// (`RECHECK_FRAMES`) are over and it left the queue, each time they land;
+    /// slots of other memory, and slots tables read, are left alone.
+    #[test]
+    fn gpu_landings_make_indexed_texture_slots_due_after_their_rechecks() {
+        use crate::texture::registry::{Landing, Span, gpu_inflight};
+        let Some(heap) = HostHeap::new(false, 8) else {
+            eprintln!("gpu_landings_make_indexed_texture_slots_due_after_their_rechecks: no host GPU, skipped");
+            return;
+        };
+        let slots = |at: u64| -> Vec<u32> {
+            let mut s: Vec<u32> = heap.texture_slots_due(at, 8).0.into_iter().map(|d| d.0).collect();
+            s.sort_unstable();
+            s
+        };
+        let done_all = || {
+            for (index, write) in heap.texture_slots_due(u64::MAX, 8).0 {
+                heap.texture_slot_done(index, write, None);
+            }
+            assert_eq!(heap.texture_slots_due(u64::MAX, 8).0, []);
+        };
+        // 64x64 BC7, one mip, at an address no other test and no title uses.
+        let at = 0x7feb_0000_0000u64;
+        let resource = [3, 0, 0, 0, 64, 0, 64, 0x1_0001, 98, 1, 0, 0x105, 0, 0];
+        let len = crate::resource::placed_bytes(&resource).unwrap();
+        let view = |address: u64| {
+            let mut desc = [0u32; 16];
+            (desc[10], desc[11]) = (address as u32, (address >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        // Two slots view the texture (overlapping views of one memory), a
+        // third another one far away.
+        for (slot, address) in [(1, at), (2, at), (3, at + 0x10_0000)] {
+            assert!(heap.note_buffer(slot, Some(&view(address)), false).is_empty());
+        }
+        // Uploaded, looked at again until the looks ran out: out of the queue.
+        done_all();
+        let span = |start: u64, end: u64| Span { start, end, epoch: 1 };
+        // A landing of part of its memory: both its slots, now, not the other.
+        assert_eq!(heap.slots_gpu_written_in(&[span(at + 0x100, at + 0x140)], 70), 2);
+        assert_eq!(slots(70), [1, 2]);
+        // Again and again: due each time.
+        for frame in [71, 90, 500] {
+            done_all();
+            assert_eq!(heap.slots_gpu_written_in(&[span(at + len - 4, at + len)], frame), 2);
+            assert_eq!(slots(frame), [1, 2]);
+        }
+        done_all();
+        // Just past its memory, or before it: nothing.
+        assert_eq!(heap.slots_gpu_written_in(&[span(at + len, at + len + 0x10), span(at - 0x10, at)], 600), 0);
+        // The other texture alone.
+        assert_eq!(heap.slots_gpu_written_in(&[span(at + 0x10_0000, at + 0x10_0001)], 600), 1);
+        assert_eq!(slots(600), [3]);
+        done_all();
+        // A slot a table read lately is its draw's (unless such slots are
+        // queued as any other: `VICTORY_TABLED_TEXTURES=1`).
+        heap.tabled_in(2, false, 700);
+        let expected: &[u32] = if tabled_out() { &[1] } else { &[1, 2] };
+        assert_eq!(heap.slots_gpu_written_in(&[span(at, at + len)], 700), expected.len());
+        assert_eq!(slots(700), expected);
+        // The landing's journal: in flight while its bytes go in, then not.
+        let mut landing = Landing::none();
+        landing.begin(at + 0x2000_0000, 64);
+        assert_ne!(gpu_inflight(at + 0x2000_0000, 64), 0);
+        assert_eq!(gpu_inflight(at + 0x2000_0040, 64), 0);
+        drop(landing);
+        assert_eq!(gpu_inflight(at + 0x2000_0000, 64), 0);
     }
 
     /// `VICTORY_STALE_TEXTURES=0`: nothing is ever stale, and a view that

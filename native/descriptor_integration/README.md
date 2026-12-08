@@ -1,3 +1,4 @@
+<!-- SPDX-License-Identifier: AGPL-3.0-or-later -->
 # DESC.NUKE — native dynamic descriptor allocation
 
 On Windows x64 MSVC, the C++20 allocator is mandatory for view heaps. The old

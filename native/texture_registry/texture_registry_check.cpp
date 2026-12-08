@@ -1,9 +1,10 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // RT.A1/A2 registry checks: named cases (including the two defects of the
 // address map it replaces), a differential run against a brute-force model,
 // and concurrent use.
 #include "texture_registry.h"
 
+#include <algorithm>
 #include <atomic>
 #include <chrono>
 #include <cstdio>
@@ -361,11 +362,265 @@ static void plans() {
                 fortran ? "built" : "not built, unplanned");
 }
 
+// SHADOW.ALIAS.NATIVE: the journal of GPU writes landing in title memory.
+static std::vector<wtr_span> take_all(wombatvi_texreg *r) {
+    std::vector<wtr_span> all;
+    wtr_span part[7];
+    for (;;) {
+        uint64_t left = ~0ull;
+        const int32_t n = wombatvi_texreg_gpu_take_v1(r, part, 7, &left);
+        CHECK(n >= 0 && n <= 7);
+        all.insert(all.end(), part, part + n);
+        if (left == 0) break;
+        CHECK(n == 7);
+    }
+    return all;
+}
+
+// Taken ranges are in address order, disjoint and not touching.
+static void check_shape(const std::vector<wtr_span> &s) {
+    for (size_t i = 0; i < s.size(); i++) {
+        CHECK(s[i].start < s[i].end && s[i].epoch > 0);
+        if (i) CHECK(s[i - 1].end < s[i].start);
+    }
+}
+
+static void journal_named() {
+    auto *r = wombatvi_texreg_create_v1();
+    CHECK(r);
+    wtr_span out[4];
+    uint64_t left = 0, stats[8];
+    CHECK(wombatvi_texreg_gpu_begin_v1(nullptr, 0x1000, 16) == 0);
+    CHECK(wombatvi_texreg_gpu_begin_v1(r, 0x1000, 0) == 0);
+    CHECK(wombatvi_texreg_gpu_visible_v1(r, 0x1000, 0) == 0);
+    CHECK(wombatvi_texreg_gpu_end_v1(r, 0) == -1);
+    CHECK(wombatvi_texreg_gpu_end_v1(r, 12345) == -1);
+    CHECK(wombatvi_texreg_gpu_take_v1(r, nullptr, 1, &left) == -1);
+    CHECK(wombatvi_texreg_gpu_take_v1(r, out, -1, &left) == -1);
+    CHECK(wombatvi_texreg_gpu_inflight_v1(r, 0, 1) == 0);
+
+    // One order of epochs with the textures' writes.
+    wtr_shape s = rgba(64, 64);
+    CHECK(wombatvi_texreg_mark_v1(r, 5, 0x1000, 0x4000, WTR_HOST_WRITTEN, &s) == 0);
+    const uint64_t textured = wombatvi_texreg_epoch_v1(r, 5);
+    const uint64_t t = wombatvi_texreg_gpu_begin_v1(r, 0x1000, 0x100);
+    CHECK(t > textured);
+    CHECK(wombatvi_texreg_wrote_v1(r, 5) > t);
+
+    // In flight: half-open overlap only.
+    CHECK(wombatvi_texreg_gpu_inflight_v1(r, 0x1000, 0x100) == t);
+    CHECK(wombatvi_texreg_gpu_inflight_v1(r, 0x10ff, 1) == t);
+    CHECK(wombatvi_texreg_gpu_inflight_v1(r, 0x1100, 0x10) == 0);
+    CHECK(wombatvi_texreg_gpu_inflight_v1(r, 0xff0, 0x10) == 0);
+    CHECK(wombatvi_texreg_gpu_inflight_v1(r, 0xff0, 0x11) == t);
+    const uint64_t t2 = wombatvi_texreg_gpu_begin_v1(r, 0x1080, 0x10);
+    CHECK(wombatvi_texreg_gpu_inflight_v1(r, 0x1000, 0x100) == t2);  // the newest
+    // Not visible before it ends.
+    CHECK(wombatvi_texreg_gpu_take_v1(r, out, 4, &left) == 0 && left == 0);
+    CHECK(wombatvi_texreg_gpu_end_v1(r, t) == 0);
+    CHECK(wombatvi_texreg_gpu_end_v1(r, t) == -1);
+    CHECK(wombatvi_texreg_gpu_inflight_v1(r, 0x1000, 0x80) == 0);
+    CHECK(wombatvi_texreg_gpu_inflight_v1(r, 0x1000, 0x100) == t2);
+    CHECK(wombatvi_texreg_gpu_end_v1(r, t2) == 0);
+    CHECK(wombatvi_texreg_gpu_inflight_v1(r, 0x1000, 0x100) == 0);
+
+    // Touching ranges are one; the newest epoch is kept.
+    const uint64_t v = wombatvi_texreg_gpu_visible_v1(r, 0x1100, 0x100);
+    CHECK(v > t2);
+    CHECK(wombatvi_texreg_gpu_visible_v1(r, 0x3000, 0x10) > v);
+    CHECK(wombatvi_texreg_gpu_visible_v1(r, 0x2000, 0x10) > v);
+    CHECK(wombatvi_texreg_gpu_take_v1(r, out, 2, &left) == 2 && left == 1);
+    CHECK(out[0].start == 0x1000 && out[0].end == 0x1200 && out[0].epoch == v);
+    CHECK(out[1].start == 0x2000 && out[1].end == 0x2010);
+    CHECK(wombatvi_texreg_gpu_take_v1(r, out, 4, &left) == 1 && left == 0);
+    CHECK(out[0].start == 0x3000 && out[0].end == 0x3010);
+    CHECK(wombatvi_texreg_gpu_take_v1(r, out, 4, &left) == 0 && left == 0);
+
+    // One range over several joins them; one before all is re-keyed.
+    CHECK(wombatvi_texreg_gpu_visible_v1(r, 0x300, 0x100));
+    CHECK(wombatvi_texreg_gpu_visible_v1(r, 0x500, 0x100));
+    CHECK(wombatvi_texreg_gpu_visible_v1(r, 0x700, 0x100));
+    const uint64_t over = wombatvi_texreg_gpu_visible_v1(r, 0x100, 0x550);
+    auto all = take_all(r);
+    CHECK(all.size() == 2 && all[0].start == 0x100 && all[0].end == 0x650 && all[0].epoch == over);
+    CHECK(all[1].start == 0x700 && all[1].end == 0x800);
+    // Inside one: nothing new but the epoch.
+    CHECK(wombatvi_texreg_gpu_visible_v1(r, 0x100, 0x100));
+    const uint64_t inner = wombatvi_texreg_gpu_visible_v1(r, 0x140, 0x10);
+    all = take_all(r);
+    CHECK(all.size() == 1 && all[0].start == 0x100 && all[0].end == 0x200 && all[0].epoch == inner);
+    // The top of the address space saturates.
+    CHECK(wombatvi_texreg_gpu_visible_v1(r, UINT64_MAX - 0x10, 0x100));
+    CHECK(wombatvi_texreg_gpu_inflight_v1(r, UINT64_MAX - 1, 0x100) == 0);
+    all = take_all(r);
+    CHECK(all.size() == 1 && all[0].start == UINT64_MAX - 0x10 && all[0].end == UINT64_MAX);
+
+    wombatvi_texreg_gpu_stats_v1(r, stats);
+    CHECK(stats[0] == 2 && stats[1] == 2 && stats[2] == 10 && stats[3] == 7 && stats[4] == 0);
+    CHECK(stats[5] == 5 && stats[6] == 0 && stats[7] == 0);
+    wombatvi_texreg_destroy_v1(r);
+    std::puts("texture registry: GPU landing journal named cases: PASS");
+}
+
+// Against a model of every byte (the newest epoch that landed there): taken
+// ranges are exactly the bytes landed, with the newest epoch of each run.
+static void journal_differential() {
+    constexpr uint64_t SPACE = 1 << 16, BASE = 0x7000'0000'0000ull;
+    auto *r = wombatvi_texreg_create_v1();
+    CHECK(r);
+    std::mt19937_64 rng(0x5AD0A11A5);
+    std::vector<uint64_t> model(SPACE, 0);
+    std::vector<std::pair<uint64_t, std::pair<uint64_t, uint64_t>>> open;
+    auto land = [&](uint64_t s, uint64_t e, uint64_t epoch) {
+        for (uint64_t a = s; a < e; a++) model[a - BASE] = std::max(model[a - BASE], epoch);
+    };
+    for (int round = 0; round < 400; round++) {
+        for (int k = 0; k < 40; k++) {
+            const uint64_t s = BASE + rng() % SPACE, n = 1 + rng() % 600, e = std::min(s + n, BASE + SPACE);
+            switch (rng() % 3) {
+            case 0: land(s, e, wombatvi_texreg_gpu_visible_v1(r, s, e - s)); break;
+            case 1: open.push_back({wombatvi_texreg_gpu_begin_v1(r, s, e - s), {s, e}}); break;
+            default:
+                if (!open.empty()) {
+                    const size_t i = rng() % open.size();
+                    auto [t, range] = open[i];
+                    // In flight: the query names it (or a newer one).
+                    CHECK(wombatvi_texreg_gpu_inflight_v1(r, range.first, range.second - range.first) >= t);
+                    CHECK(wombatvi_texreg_gpu_end_v1(r, t) == 0);
+                    land(range.first, range.second, t);
+                    open.erase(open.begin() + i);
+                }
+            }
+        }
+        if (round % 7 == 6) {
+            auto spans = take_all(r);
+            check_shape(spans);
+            std::vector<uint8_t> seen(SPACE, 0);
+            for (auto &sp : spans) {
+                CHECK(sp.start >= BASE && sp.end <= BASE + SPACE);
+                uint64_t newest = 0;
+                for (uint64_t a = sp.start; a < sp.end; a++) {
+                    CHECK(model[a - BASE] != 0);  // exact: no byte that did not land
+                    newest = std::max(newest, model[a - BASE]);
+                    seen[a - BASE] = 1;
+                }
+                CHECK(sp.epoch == newest);
+            }
+            for (uint64_t a = 0; a < SPACE; a++) {
+                CHECK(bool(seen[a]) == (model[a] != 0));
+                model[a] = 0;
+            }
+        }
+    }
+    for (auto &[t, range] : open) CHECK(wombatvi_texreg_gpu_end_v1(r, t) == 0);
+    take_all(r);
+    uint64_t stats[8];
+    wombatvi_texreg_gpu_stats_v1(r, stats);
+    CHECK(stats[6] == 0 && stats[7] == 0 && stats[4] == 0);
+    wombatvi_texreg_destroy_v1(r);
+    std::puts("texture registry: GPU landing journal against a byte model: PASS");
+}
+
+// More ranges than the bound: the closest joined into supersets, none lost,
+// the far gaps kept.
+static void journal_bound() {
+    auto *r = wombatvi_texreg_create_v1();
+    CHECK(r);
+    // Groups of 8 ranges 8 bytes apart, the groups 1000 bytes apart.
+    constexpr uint64_t N = 3ull * WTR_GPU_SPANS, BASE = 0x10'0000;
+    std::vector<uint64_t> starts(N);
+    for (uint64_t i = 0, at = BASE; i < N; at += 16 + (i % 8 == 7 ? 1000 : 8), i++) starts[i] = at;
+    for (uint64_t s : starts) CHECK(wombatvi_texreg_gpu_visible_v1(r, s, 16));
+    uint64_t stats[8];
+    wombatvi_texreg_gpu_stats_v1(r, stats);
+    CHECK(stats[7] <= WTR_GPU_SPANS && stats[4] > 0);
+    auto spans = take_all(r);
+    check_shape(spans);
+    CHECK(spans.size() <= WTR_GPU_SPANS);
+    size_t at = 0;
+    for (uint64_t s : starts) {
+        while (at < spans.size() && spans[at].end <= s) at++;
+        CHECK(at < spans.size() && spans[at].start <= s && s + 16 <= spans[at].end);
+    }
+    // Only the near gaps were joined: every gap of 1000 bytes is still one.
+    uint64_t apart = 0;
+    for (size_t i = 1; i < spans.size(); i++) {
+        const uint64_t gap = spans[i].start - spans[i - 1].end;
+        CHECK(gap == 8 || gap == 1000);
+        apart += gap == 1000;
+    }
+    CHECK(apart == N / 8 - 1 && spans.size() >= N / 8);
+    wombatvi_texreg_destroy_v1(r);
+    std::printf("texture registry: GPU landing journal past its bound: %zu ranges for %llu, none lost: PASS\n",
+                spans.size(), static_cast<unsigned long long>(N));
+}
+
+// Landing threads, a taking thread and querying threads at once: every byte
+// of every landing ended is in a range taken, and nothing stays in flight.
+static void journal_concurrent() {
+    auto *r = wombatvi_texreg_create_v1();
+    CHECK(r);
+    constexpr uint64_t SPACE = 1 << 20, BASE = 0x2000'0000;
+    constexpr int THREADS = 8, EACH = 20000;
+    std::vector<std::vector<std::pair<uint64_t, uint64_t>>> landed(THREADS);
+    std::vector<uint8_t> covered(SPACE, 0);
+    std::atomic<int> running{THREADS};
+    std::atomic<bool> bad{false};
+    std::vector<std::thread> threads;
+    for (int t = 0; t < THREADS; t++) {
+        threads.emplace_back([&, t] {
+            std::mt19937_64 rng(1000 + t);
+            for (int i = 0; i < EACH; i++) {
+                const uint64_t s = BASE + rng() % SPACE, n = 1 + rng() % 512;
+                const uint64_t e = std::min(s + n, BASE + SPACE);
+                if (rng() % 4 == 0) {
+                    if (!wombatvi_texreg_gpu_visible_v1(r, s, e - s)) bad = true;
+                } else {
+                    const uint64_t ticket = wombatvi_texreg_gpu_begin_v1(r, s, e - s);
+                    if (!ticket || wombatvi_texreg_gpu_inflight_v1(r, s, e - s) < ticket) bad = true;
+                    if (wombatvi_texreg_gpu_end_v1(r, ticket) != 0) bad = true;
+                }
+                landed[t].push_back({s, e});
+            }
+            running--;
+        });
+    }
+    auto mark = [&](const std::vector<wtr_span> &spans) {
+        for (auto &sp : spans)
+            for (uint64_t a = sp.start; a < sp.end; a++) covered[a - BASE] = 1;
+    };
+    std::thread taker([&] {
+        while (running.load() > 0) mark(take_all(r));
+    });
+    std::thread asker([&] {
+        std::mt19937_64 rng(7);
+        while (running.load() > 0) wombatvi_texreg_gpu_inflight_v1(r, BASE + rng() % SPACE, 4096);
+    });
+    for (auto &th : threads) th.join();
+    taker.join();
+    asker.join();
+    mark(take_all(r));
+    CHECK(!bad);
+    for (auto &list : landed)
+        for (auto [s, e] : list)
+            for (uint64_t a = s; a < e; a++) CHECK(covered[a - BASE]);
+    uint64_t stats[8];
+    wombatvi_texreg_gpu_stats_v1(r, stats);
+    CHECK(stats[6] == 0 && stats[7] == 0 && stats[1] == stats[0]);
+    CHECK(stats[0] + stats[2] == uint64_t(THREADS) * EACH);
+    wombatvi_texreg_destroy_v1(r);
+    std::puts("texture registry: GPU landing journal from 8 threads with a taker: PASS");
+}
+
 int main() {
     named_cases();
     differential();
     concurrent();
     contended();
     plans();
+    journal_named();
+    journal_differential();
+    journal_bound();
+    journal_concurrent();
     return 0;
 }

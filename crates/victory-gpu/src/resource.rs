@@ -3915,6 +3915,13 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         return None;
     }
     map.insert((address, *desc), out as usize);
+    // PHONE.P0 / SHADOW.ALIAS evidence: textures filled from title memory.
+    #[cfg(feature = "diagnostics")]
+    if fills(&d)
+        && let Some(bytes) = placed_bytes(desc)
+    {
+        crate::capture::native::placed(out as usize, address, bytes);
+    }
     crate::texture::placed_in_host_written(address, desc);
     resource(out)
         .host

@@ -136,6 +136,32 @@ pub fn precompile(container: &[u8]) -> Result<bool, String> {
 /// The translation of a console shader container, from the cache when
 /// there is one.
 pub(crate) fn host_shader(container: &[u8]) -> Result<HostShader, String> {
+    // WAVE64.NATIVE {
+    // SHADER.WAVE64.NATIVE (`WOMBATVI_WAVE64_NATIVE`, off unless it lists hashes): a listed
+    // container is translated in its scope, and its cache entry keyed by that code as well
+    // (`VICTORY_WAVE64_NATIVE`, `build.rs`); every other entry stays as it was.
+    if victory_shader::emit::wave64_native_enabled() {
+        let hash = blake3::hash(container).to_hex();
+        if victory_shader::emit::wave64_native_listed(&hash[..16]) {
+            tracing::info!(hash = &hash[..16], "WOMBATVI_WAVE64_NATIVE: translating this shader in the native wave64 scope");
+            let translate = |c: &[u8]| {
+                victory_shader::emit::with_wave64_native(|| victory_shader::emit::translate(c)).map_err(|e| e.to_string())
+            };
+            let mut key = blake3::Hasher::new();
+            key.update(&build());
+            key.update(b"WOMBATVI_WAVE64_NATIVE\0");
+            key.update(env!("VICTORY_WAVE64_NATIVE").as_bytes());
+            let key = *key.finalize().as_bytes();
+            let shader = match CACHE.get() {
+                Some(cache) => cached(cache, &key, container, translate),
+                None => translate(container),
+            }?;
+            #[cfg(windows)]
+            crate::pipeline::samplers::know(&shader.static_samplers);
+            return Ok(shader);
+        }
+    }
+    // WAVE64.NATIVE }
     let translate = |c: &[u8]| victory_shader::emit::translate(c).map_err(|e| e.to_string());
     let shader = match CACHE.get() {
         Some(cache) => cached(cache, &build(), container, translate),

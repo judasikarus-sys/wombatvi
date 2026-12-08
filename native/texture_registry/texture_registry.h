@@ -1,6 +1,7 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // RT.A1/A2: which textures hold contents only the host GPU wrote, where they
 // lie in title memory, and which of several overlapping ones is authoritative.
+// SHADOW.ALIAS.NATIVE: the journal of GPU writes landing in title memory.
 // Ids are opaque, nonzero and unique while the resource lives (the caller
 // forgets an id before it can be reused). Owns no GPU object and no pointer
 // of the caller's; thread-safe.
@@ -97,6 +98,47 @@ WTR_API void wombatvi_texreg_plan_stats_v1(wombatvi_texreg *r, uint64_t out[4]);
 
 /* Live ids and indexed ranges (either may be null). */
 WTR_API void wombatvi_texreg_stats_v1(wombatvi_texreg *r, uint64_t *ids, uint64_t *ranges);
+
+/* SHADOW.ALIAS.NATIVE: the journal of GPU writes put into title memory (what
+   shaders wrote, written back), for host copies filled from that memory
+   (textures shaders pick by index), which hold the bytes of their last upload.
+   A landing is begun before its bytes go into title memory and becomes
+   visible when it is ended, after they are all there; a range whose bytes are
+   there already is made visible at once. Every landing has a write epoch from
+   the counter of texture write epochs (wombatvi_texreg_wrote_v1), so the two
+   are ordered. The texture pass takes the visible ranges, joined, in address
+   order, and refreshes the textures holding bytes of them. Nothing is ever
+   dropped: past WTR_GPU_SPANS ranges (or out of memory) neighbours are joined
+   into supersets. Half-open ranges [start, end); title addresses. */
+typedef struct wtr_span {
+    uint64_t start, end, epoch; /* epoch: the newest landing joined into it */
+} wtr_span;
+
+enum { WTR_GPU_SPANS = 65536 };
+
+/* A landing into [start, start + bytes) begins (its bytes are not all there
+   yet): its ticket, which is its epoch (> 0); 0 if invalid (null, no bytes)
+   or out of memory, when the caller makes the range visible after its write
+   instead (wombatvi_texreg_gpu_visible_v1). */
+WTR_API uint64_t wombatvi_texreg_gpu_begin_v1(wombatvi_texreg *r, uint64_t start, uint64_t bytes);
+/* The landing of `ticket` is in title memory: its range is visible.
+   0 ok, -1 unknown ticket or invalid. */
+WTR_API int32_t wombatvi_texreg_gpu_end_v1(wombatvi_texreg *r, uint64_t ticket);
+/* GPU-written bytes are in [start, start + bytes) already: visible now.
+   Its epoch (> 0); 0 if invalid. */
+WTR_API uint64_t wombatvi_texreg_gpu_visible_v1(wombatvi_texreg *r, uint64_t start, uint64_t bytes);
+/* The newest epoch of a landing begun and not ended that overlaps
+   [start, start + bytes): 0 none. Lock-free when none is in flight. */
+WTR_API uint64_t wombatvi_texreg_gpu_inflight_v1(wombatvi_texreg *r, uint64_t start, uint64_t bytes);
+/* Takes up to `capacity` visible ranges into `out`, lowest first (a range
+   made for want of memory, which covers all its landings, comes before
+   them): their count (-1 invalid). *left (may be null): ranges still visible
+   after. */
+WTR_API int32_t wombatvi_texreg_gpu_take_v1(wombatvi_texreg *r, wtr_span *out, int32_t capacity, uint64_t *left);
+/* Since the start: [0] landings begun, [1] ended, [2] made visible at once,
+   [3] ranges taken, [4] joins forced by the bound or by want of memory,
+   [5] inflight queries that found one; now: [6] in flight, [7] visible. */
+WTR_API void wombatvi_texreg_gpu_stats_v1(wombatvi_texreg *r, uint64_t out[8]);
 
 #ifdef __cplusplus
 }

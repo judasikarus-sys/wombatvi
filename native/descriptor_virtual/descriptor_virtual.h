@@ -1,3 +1,4 @@
+/* SPDX-License-Identifier: AGPL-3.0-or-later */
 #ifndef WOMBATVI_DESCRIPTOR_VIRTUAL_H
 #define WOMBATVI_DESCRIPTOR_VIRTUAL_H
 #include "descriptor_allocator.h"

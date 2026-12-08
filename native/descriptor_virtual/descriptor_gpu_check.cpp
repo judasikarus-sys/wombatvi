@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // Standalone SM6.6 typed-buffer fixture. Not the Victory renderer.
 #include "descriptor_virtual.h"
 #include <windows.h>

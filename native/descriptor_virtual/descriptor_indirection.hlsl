@@ -1,3 +1,4 @@
+// SPDX-License-Identifier: AGPL-3.0-or-later
 // DESC.4 fixture: typed buffer SRV only. Never remap internal host indices or samplers.
 ByteAddressBuffer GuestMap : register(t0);
 ByteAddressBuffer Requests : register(t1);

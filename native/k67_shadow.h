@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: GPL-3.0-or-later
+// SPDX-License-Identifier: AGPL-3.0-or-later
 #ifndef WOMBATVI_K67_SHADOW_H
 #define WOMBATVI_K67_SHADOW_H
 #include <stdint.h>

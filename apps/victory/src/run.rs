@@ -114,6 +114,8 @@ pub fn run(
     use victory_hle::{HleResolver, HostPolicy};
     use victory_loader::{BindReport, UnimplementedPolicy, WithTitleDlls};
 
+    // Which emulator build, native DLLs and switch readings this log is of.
+    crate::identity::report();
     if execute {
         check_cpu_features()?;
     }

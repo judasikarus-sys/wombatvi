@@ -2244,21 +2244,62 @@ impl std::hash::Hasher for PageHash {
     }
 }
 
-/// What shaders wrote is about to go into title memory at `[at, at + len)`.
-pub(crate) fn landing(at: usize, len: usize) {
+/// SHADOW.ALIAS.NATIVE: whether GPU writes put into title memory go into the
+/// native journal of GPU landings (`crate::texture::registry::Landing`),
+/// from which the texture pass refreshes the textures shaders pick by index
+/// that hold bytes of them, at every address the pages are shown at, once
+/// the bytes are in (`VICTORY_GPU_JOURNAL`, on; `FRAN`: as before, the
+/// placed textures at the landing's own address are told of before the
+/// bytes go in, and those at the other addresses not at all).
+pub(crate) fn gpu_journal() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| victory_formats::switch::default_on("VICTORY_GPU_JOURNAL"))
+}
+
+/// The parts of `[at, at + len)` that lie in 64 KiB block `block`, at each
+/// other address `others` the block's pages are shown at.
+fn shown_at(at: usize, len: usize, block: usize, others: &[usize]) -> impl Iterator<Item = (usize, usize)> + '_ {
+    let (lo, hi) = (at.max(block), at.saturating_add(len).min(block + BLOCK));
+    others.iter().filter(move |_| lo < hi).map(move |other| (other + (lo - block), hi - lo))
+}
+
+/// What shaders wrote is about to go into title memory at `[at, at + len)`:
+/// write it before the returned landing is dropped, which makes it visible
+/// to the texture pass ([`gpu_journal`]).
+pub(crate) fn landing(at: usize, len: usize) -> crate::texture::registry::Landing {
+    let others = elsewhere(at, len);
+    // PHONE.P0 / SHADOW.ALIAS evidence: against placed textures, here and
+    // at the other addresses the same pages are shown at.
+    #[cfg(all(windows, feature = "diagnostics"))]
+    {
+        crate::capture::native::landed(at, len);
+        for (block, alias) in &others {
+            shown_at(at, len, *block, alias).for_each(|(at, len)| crate::capture::native::landed(at, len));
+        }
+    }
     {
         let frame = crate::frame::current();
         let (first, last) = (at / KERNEL_PAGE, (at + len.max(1) - 1) / KERNEL_PAGE);
         (first..=last).for_each(|page| LANDED.note(page, frame));
-        for (block, others) in elsewhere(at, len) {
+        for (block, alias) in &others {
             let block = block / KERNEL_PAGE;
             let here = first.max(block)..=last.min(block + BLOCK / KERNEL_PAGE - 1);
-            for other in others {
+            for other in alias {
                 here.clone().for_each(|page| LANDED.note(page - block + other / KERNEL_PAGE, frame));
             }
         }
     }
-    writing(at, len);
+    if !gpu_journal() {
+        writing(at, len);
+        return crate::texture::registry::Landing::none();
+    }
+    let mut landing = crate::texture::registry::Landing::none();
+    landing.begin(at as u64, len as u64);
+    for (block, alias) in &others {
+        shown_at(at, len, *block, alias).for_each(|(at, len)| landing.begin(at as u64, len as u64));
+    }
+    open_for_write(at, len);
+    landing
 }
 
 
@@ -2317,6 +2358,19 @@ pub(crate) fn landed_beside(pages: &[usize], spans: &[(usize, usize)]) -> (u64, 
                 j.note(other / PAGE, WHOLE, now);
             }
         }
+    }
+    if gpu_journal() {
+        // The bytes are in: visible at once, here and at every other address
+        // the pages are shown at (SHADOW.ALIAS.NATIVE).
+        for &(at, len) in spans {
+            crate::texture::registry::gpu_visible(at as u64, len as u64);
+        }
+        for (block, alias) in &elsewhere {
+            for &(at, len) in spans {
+                shown_at(at, len, *block, alias).for_each(|(at, len)| crate::texture::registry::gpu_visible(at as u64, len as u64));
+            }
+        }
+        return (noted, before);
     }
     for &(at, len) in spans {
         // A placed texture there changes with no descriptor written.
@@ -2901,6 +2955,13 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    open_for_write(at, len);
+    // A placed texture there changes with no descriptor written.
+    crate::descriptor::host::remapped(at, len);
+}
+
+/// [`writing`]'s guards: opens the guarded blocks of `[at, at + len)`.
+fn open_for_write(at: usize, len: usize) {
     // The length is the title's (`fread`'s size times count, saturated).
     let last = at.saturating_add(len).div_ceil(BLOCK);
     if !light() || PROTECTED.any(at / BLOCK, last) {
@@ -2913,8 +2974,6 @@ pub fn writing(at: usize, len: usize) {
         }
         let _ = opened;
     }
-    // A placed texture there changes with no descriptor written.
-    crate::descriptor::host::remapped(at, len);
 }
 
 /// The kernel writes title memory `[at, at + len)` until what this returns

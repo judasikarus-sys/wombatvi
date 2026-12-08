@@ -418,7 +418,7 @@ fn what_landing_costs() {
                 guards = guards.min(t.elapsed().as_secs_f64() * 1e3);
                 let t = std::time::Instant::now();
                 if guarded == 1 {
-                    pieces.iter().for_each(|block| crate::watch::landing(title.at + block * BLOCK, BLOCK));
+                    pieces.iter().for_each(|block| drop(crate::watch::landing(title.at + block * BLOCK, BLOCK)));
                 }
                 opening = opening.min(t.elapsed().as_secs_f64() * 1e3);
                 let all: Vec<(usize, usize, usize)> = pieces
