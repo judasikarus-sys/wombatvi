@@ -19,6 +19,7 @@ pub(crate) mod ahead;
 pub(crate) mod registry;
 #[cfg(test)]
 mod layout_engine;
+pub(crate) mod wtl;
 
 use std::collections::HashMap;
 use std::sync::{Arc, Mutex};
@@ -53,6 +54,9 @@ pub(crate) struct Staging {
     detile_plans: std::sync::OnceLock<Vec<Option<Arc<wombatvi_formats::texture::DetilePlan>>>>,
     rows: Vec<u32>,
     layout: wombatvi_formats::texture::Layout,
+    /// TEXTURE.NUKE P0.2: the Fortran engine's layout of layout, when it
+    /// addresses it (wtl::addressable_layout), made at the first detile.
+    native_layout: std::sync::OnceLock<Option<Box<wtl::WtlLayout>>>,
     /// Mips per array slice, of the title's texture.
     mips: u32,
     /// The first of them that is read and uploaded
@@ -78,6 +82,10 @@ pub(crate) struct Staging {
     /// of 1,120 textures in one frame of run 18.)
     dirty: std::sync::atomic::AtomicBool,
     uploaded: std::sync::atomic::AtomicBool,
+    /// TEXTURE.NUKE P0.5: the last detile failed part-way; the buffer holds
+    /// no complete generation and is not copied into the host texture
+    /// ([`claim_published`]).
+    incomplete: std::sync::atomic::AtomicBool,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -877,7 +885,12 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // frame was recorded before that check). During a one-shot bake we
     // always record the copy so any change found at submission lands in
     // VRAM before the bake draw executes.
-    if !baking && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed) {
+    // An incomplete generation (a detile failed part-way) is never copied;
+    // the check at submission refreshes the buffer, and a list that uses the
+    // texture after a complete detile uploads it.
+    if staging.incomplete.load(std::sync::atomic::Ordering::Acquire)
+        || (!baking && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed))
+    {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
@@ -971,6 +984,21 @@ fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::ato
     (!was_uploaded || was_dirty).then_some(!was_uploaded)
 }
 
+/// TEXTURE.NUKE P0.5: [`claim_upload`], never for a staging buffer whose last
+/// detile failed part-way (`incomplete`): nothing is claimed or changed, so
+/// the host texture keeps its last complete generation and the first
+/// complete detile still counts as the first upload.
+fn claim_published(
+    uploaded: &std::sync::atomic::AtomicBool,
+    dirty: &std::sync::atomic::AtomicBool,
+    incomplete: &std::sync::atomic::AtomicBool,
+) -> Option<bool> {
+    if incomplete.load(std::sync::atomic::Ordering::Acquire) {
+        return None;
+    }
+    claim_upload(uploaded, dirty)
+}
+
 /// A title texture a list samples, its upload decided at the list's
 /// submission ([`prelude_uploads`]): its staging buffer, its host copy (both
 /// held by the list until it is reset), and its levels on demand. (Ported
@@ -996,7 +1024,7 @@ impl PreludeUpload {
     /// levels on demand given memory, what the host copy holds).
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
-        let Some(first_upload) = claim_upload(&self.staging.uploaded, &self.staging.dirty) else {
+        let Some(first_upload) = claim_published(&self.staging.uploaded, &self.staging.dirty, &self.staging.incomplete) else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
@@ -1853,18 +1881,46 @@ impl Staging {
                 }
                 continue;
             }
+            // TEXTURE.NUKE P0.2: the Fortran engine for every layout it
+            // addresses (byte-equal to the walk: layout_engine tests); the
+            // walk below for XOR/MSAA, or should the engine refuse.
+            if wtl::enabled()
+                && let Some(native) = self.native_layout.get_or_init(|| wtl::addressable_layout(&self.layout.desc))
+                && wtl::detile(native, tiled, mip, slice, linear, pitch, pitch * rows as usize).is_ok()
+            {
+                #[cfg(feature = "diagnostics")]
+                if traced {
+                    let mut reference = vec![0u8; linear.len()];
+                    let walked = self.layout.detile(tiled, mip, slice, &mut reference, pitch, pitch * rows as usize).is_ok();
+                    trace(linear, walked.then_some(&reference[..]), "fortran detile");
+                }
+                continue;
+            }
             if let Err(e) =
                 self.layout
                     .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
             {
-                tracing::warn!(?e, mip, slice, "texture not detiled");
+                // TEXTURE.NUKE P0.5: this generation is incomplete (this and
+                // the later subresources hold what the buffer held before:
+                // for a buffer fresh from the pool, another texture's
+                // bytes). It is not published: the host texture keeps its
+                // last complete generation until a detile succeeds.
+                DETILE_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(?e, mip, slice, desc = ?self.layout.desc, "texture not detiled: this generation is not uploaded");
+                self.incomplete.store(true, std::sync::atomic::Ordering::Release);
+                self.dirty.store(false, std::sync::atomic::Ordering::Release);
                 return;
             }
             #[cfg(feature = "diagnostics")]
             trace(linear, None, "rust walk");
         }
+        // Complete: publishable again (`dirty` was set at the start).
+        self.incomplete.store(false, std::sync::atomic::Ordering::Release);
     }
 }
+
+/// Detiles that failed part-way (their generation was not uploaded).
+pub(crate) static DETILE_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
 /// Lets go of a title texture's staging buffer (lists that recorded an
 /// upload from it hold it until they have run); the next upload makes one
@@ -2282,6 +2338,25 @@ fn staging_with_budget(
             Some(&mut total),
         );
     }
+    // TEXTURE.NUKE P0.3: the footprints D3D12 gave must hold the guest
+    // subresources (the Fortran engine's layout; one batched check). A
+    // misfit is counted and logged once per kind; the upload goes on as
+    // before (evidence for SKIN/PHONE, not a correction).
+    let native = wtl::layout(&layout.desc);
+    if let Some(native) = native.as_deref()
+        && let Some((i, status)) = wtl::upload_check(native, first, mips - first, &footprints, &rows, total)
+    {
+        static LOGGED: [std::sync::Once; 9] = [const { std::sync::Once::new() }; 9];
+        LOGGED[status.clamp(0, 8) as usize].call_once(|| {
+            tracing::warn!(
+                status,
+                subresource = i,
+                host_format = d.Format.0,
+                ?desc,
+                "P0.3: a host upload footprint does not hold its guest subresource (1 row bytes, 2 rows, 3 depth, 4 width, 5 alignment, 6 bounds, 7 mip/slice, 8 stand-in format); every one is counted"
+            );
+        });
+    }
     if !admit(read as u64, total) {
         return None;
     }
@@ -2318,6 +2393,7 @@ fn staging_with_budget(
         footprints,
         #[cfg(feature = "hybrid-preload")]
         detile_plans: std::sync::OnceLock::new(),
+        native_layout: std::sync::OnceLock::from(native.filter(|l| l.pattern != wtl::PAT_NONE)),
         rows,
         layout,
         mips,
@@ -2332,6 +2408,7 @@ fn staging_with_budget(
         last: Mutex::default(),
         dirty: std::sync::atomic::AtomicBool::new(true),
         uploaded: std::sync::atomic::AtomicBool::new(false),
+        incomplete: std::sync::atomic::AtomicBool::new(false),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
@@ -2506,7 +2583,7 @@ mod title_memory_tests {
 /// [`claim_upload`] (ported from Belobug/VIctory-Belobug-AMD 5d6bd84).
 #[cfg(test)]
 mod prelude_upload_tests {
-    use super::claim_upload;
+    use super::{claim_published, claim_upload};
     use std::sync::atomic::{AtomicBool, Ordering::Release};
 
     /// The first upload is claimed, a second list of the submission skips,
@@ -2523,6 +2600,37 @@ mod prelude_upload_tests {
         assert_eq!(claim_upload(&uploaded, &dirty), Some(false));
         dirty.store(true, Release);
         assert_eq!(claim_upload(&uploaded, &dirty), Some(false));
+    }
+
+    /// TEXTURE.NUKE P0.5: a detile that fails part-way (`detile_into_staging`
+    /// sets `dirty`, then on failure `incomplete` and clears `dirty`) is never
+    /// claimed, neither as a first upload nor as a reupload; the next complete
+    /// detile is, and a first upload that never happened is still first.
+    #[test]
+    fn an_incomplete_generation_is_never_published() {
+        let uploaded = AtomicBool::new(false);
+        let dirty = AtomicBool::new(false);
+        let incomplete = AtomicBool::new(false);
+        let detile = |ok: bool| {
+            dirty.store(true, Release);
+            if ok {
+                incomplete.store(false, Release);
+            } else {
+                incomplete.store(true, Release);
+                dirty.store(false, Release);
+            }
+        };
+        detile(false);
+        assert_eq!(claim_published(&uploaded, &dirty, &incomplete), None);
+        assert_eq!(claim_published(&uploaded, &dirty, &incomplete), None);
+        detile(true);
+        assert_eq!(claim_published(&uploaded, &dirty, &incomplete), Some(true));
+        assert_eq!(claim_published(&uploaded, &dirty, &incomplete), None);
+        // A later failure keeps the last complete generation on the host.
+        detile(false);
+        assert_eq!(claim_published(&uploaded, &dirty, &incomplete), None);
+        detile(true);
+        assert_eq!(claim_published(&uploaded, &dirty, &incomplete), Some(false));
     }
 
     /// A ring of three buffers written in turn (a video's) never shows a

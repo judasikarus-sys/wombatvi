@@ -22,10 +22,12 @@
 ! copy plans. Deterministic integer computation only: no I/O, no runtime
 ! library calls, no allocation. C ABI in texture_layout.h.
 module wombatvi_texture_layout
-    use, intrinsic :: iso_c_binding, only: c_int32_t, c_int64_t
+    use, intrinsic :: iso_c_binding, only: c_int8_t, c_int32_t, c_int64_t
+    use wombatvi_texture_format, only: wtf_format_c
     implicit none
     private
     public :: wtl_available, wtl_layout_c, wtl_layout_batch, wtl_offset_c, wtl_bytes_from_c, wtl_footprint_c, wtl_plan_c
+    public :: wtl_detile_c, wtl_upload_check_c
 
     integer, parameter :: i4 = c_int32_t, i8 = c_int64_t
     integer(i4), parameter :: MAX_MIPS = 16, MAX_EXTENT = 16384
@@ -50,6 +52,12 @@ module wombatvi_texture_layout
         integer(c_int32_t) :: block(3), thick, slices, first_tail_mip, mips, pattern
         integer(c_int64_t) :: slice_size, size, alignment
         type(wtl_mip) :: mip(MAX_MIPS)
+    end type
+
+    ! D3D12_PLACED_SUBRESOURCE_FOOTPRINT (32 bytes).
+    type, bind(c), public :: wtl_footprint
+        integer(c_int64_t) :: offset
+        integer(c_int32_t) :: format, width, height, depth, row_pitch, pad
     end type
 
     type, bind(c), public :: wtl_copy
@@ -630,6 +638,243 @@ contains
         rc = n_matched
     end function
 
+    ! TEXTURE.NUKE P0.2: copies subresource (mip, slice) out of tiled memory
+    ! (`src`, the texture from its start: at least bytes_from(mip) bytes) into
+    ! linear rows `row_pitch` bytes apart and depth slices (3D, slice 0)
+    ! `depth_pitch` apart, as wombatvi_formats Layout::detile. An element's
+    ! address is its row's (x 0) plus a column offset common to every row,
+    ! so a row's contiguous runs are found once and repeat on every row.
+    ! Every run is bounds-checked. INVALID: bad mip/slice; UNSUPPORTED: no
+    ! addressing pattern (XOR, MSAA) or a block wider than MAX_BLOCK_X;
+    ! CAPACITY: a buffer or pitch too small (Rust Error::TooSmall).
+    integer(i4) function detile(l, mip, slice, src, src_len, dst, dst_len, row_pitch, depth_pitch) result(rc)
+        type(wtl_layout), intent(in) :: l
+        integer(i4), intent(in) :: mip, slice
+        integer(i8), intent(in) :: src_len, dst_len, row_pitch, depth_pitch
+        integer(c_int8_t), intent(in) :: src(src_len)
+        integer(c_int8_t), intent(inout) :: dst(dst_len)
+        integer(i4), parameter :: MAX_BLOCK_X = 1024, MAX_RUNS = 2048
+        integer(i8), parameter :: LIMIT = ishft(1_i8, 40)
+        integer(i4) :: bits(0:15, 0:2), n(0:2), first, depth, z, y, x, ne, bw, bwlog, lg, tx, xx, runs, r
+        integer(i8) :: bytes, slice_bytes, need, row, lin, t, at, len, col0, prev, lo, hi
+        integer(i4) :: uniform, body
+        integer(i8) :: dep(0:MAX_BLOCK_X - 1), run_at(MAX_RUNS), run_from(MAX_RUNS), run_len(MAX_RUNS)
+        logical :: linear, cached
+        rc = INVALID
+        bw = 1
+        bwlog = 0
+        lg = 0
+        tx = 0
+        col0 = 0
+        lo = 0
+        hi = 0
+        uniform = 0
+        body = 0
+        if (l%mips < 1 .or. mip < 0 .or. mip >= l%mips) return
+        first = slice
+        if (l%desc%dim == 3) then
+            if (slice /= 0) return
+            first = 0
+        end if
+        if (first < 0 .or. first >= l%slices) return
+        if (l%pattern == PAT_NONE) then
+            rc = UNSUPPORTED
+            return
+        end if
+        linear = l%pattern == PAT_LINEAR
+        associate (m => l%mip(mip + 1))
+            ne = l%desc%element_bytes
+            depth = m%depth
+            bytes = int(m%width, i8) * ne
+            rc = CAPACITY
+            if (row_pitch < bytes .or. row_pitch > LIMIT .or. depth_pitch < 0 .or. depth_pitch > LIMIT) return
+            slice_bytes = int(m%height - 1, i8) * row_pitch + bytes
+            if (depth > 1 .and. depth_pitch < slice_bytes) return
+            need = int(depth - 1, i8) * depth_pitch + slice_bytes
+            if (src_len < bytes_from(l, mip) .or. dst_len < need) return
+            bits = 0
+            n = 0
+            runs = 0
+            cached = .false.
+            if (.not. linear) then
+                call axis_bits(l%pattern, trailz(l%desc%element_bytes), trailz(l%alignment), bits, n)
+                bw = l%block(1)
+                if (bw < 1 .or. bw > MAX_BLOCK_X .or. popcnt(bw) /= 1) then
+                    rc = UNSUPPORTED
+                    return
+                end if
+                bwlog = trailz(bw)
+                lg = trailz(l%alignment)
+                do x = 0, bw - 1
+                    dep(x) = deposit(bits(:, 0), n(0), x)
+                end do
+                tx = m%tail_x
+                col0 = ishft(int(ishft(tx, -bwlog), i8), lg) + dep(iand(tx, bw - 1))
+                ! The runs of a row, relative to its x 0 address.
+                cached = .true.
+                prev = -1
+                do x = 0, m%width - 1
+                    xx = x + tx
+                    at = ishft(int(ishft(xx, -bwlog), i8), lg) + dep(iand(xx, bw - 1)) - col0
+                    if (runs > 0 .and. at == prev) then
+                        run_len(runs) = run_len(runs) + ne
+                    else
+                        if (runs == MAX_RUNS) then
+                            cached = .false.
+                            exit
+                        end if
+                        runs = runs + 1
+                        run_at(runs) = at
+                        run_from(runs) = int(x, i8) * ne
+                        run_len(runs) = ne
+                    end if
+                    prev = at + ne
+                end do
+                if (cached) then
+                    lo = minval(run_at(1:runs))
+                    hi = maxval(run_at(1:runs) + run_len(1:runs))
+                    ! Every run but the last of one length in 4..64: those
+                    ! take the literal-length copies.
+                    uniform = 0
+                    body = 0
+                    if (runs > 1) then
+                        len = run_len(1)
+                        if (all(run_len(1:runs - 1) == len) .and. (len == 4 .or. len == 8 .or. len == 16 &
+                            .or. len == 32 .or. len == 64)) then
+                            uniform = int(len, i4)
+                            body = runs - 1
+                        end if
+                    end if
+                end if
+            end if
+            do z = 0, depth - 1
+                do y = 0, m%height - 1
+                    lin = int(z, i8) * depth_pitch + int(y, i8) * row_pitch
+                    row = address(l, bits, n, mip, 0, y, first + z)
+                    if (linear) then
+                        if (row < 0 .or. row + bytes > src_len) return
+                        dst(lin + 1:lin + bytes) = src(row + 1:row + bytes)
+                    else if (cached) then
+                        ! One bounds check per row; uniform runs are copied
+                        ! with a literal length (inlined moves, no memcpy call).
+                        if (row + lo < 0 .or. row + hi > src_len) return
+                        select case (uniform)
+                        case (4)
+                            do r = 1, body
+                                t = row + run_at(r)
+                                at = lin + run_from(r)
+                                dst(at + 1:at + 4) = src(t + 1:t + 4)
+                            end do
+                        case (8)
+                            do r = 1, body
+                                t = row + run_at(r)
+                                at = lin + run_from(r)
+                                dst(at + 1:at + 8) = src(t + 1:t + 8)
+                            end do
+                        case (16)
+                            do r = 1, body
+                                t = row + run_at(r)
+                                at = lin + run_from(r)
+                                dst(at + 1:at + 16) = src(t + 1:t + 16)
+                            end do
+                        case (32)
+                            do r = 1, body
+                                t = row + run_at(r)
+                                at = lin + run_from(r)
+                                dst(at + 1:at + 32) = src(t + 1:t + 32)
+                            end do
+                        case (64)
+                            do r = 1, body
+                                t = row + run_at(r)
+                                at = lin + run_from(r)
+                                dst(at + 1:at + 64) = src(t + 1:t + 64)
+                            end do
+                        end select
+                        do r = body + 1, runs
+                            t = row + run_at(r)
+                            len = run_len(r)
+                            dst(lin + run_from(r) + 1:lin + run_from(r) + len) = src(t + 1:t + len)
+                        end do
+                    else
+                        ! More runs than the table holds: one element at a time.
+                        do x = 0, m%width - 1
+                            xx = x + tx
+                            t = row + ishft(int(ishft(xx, -bwlog), i8), lg) + dep(iand(xx, bw - 1)) - col0
+                            if (t < 0 .or. t + ne > src_len) return
+                            dst(lin + int(x, i8) * ne + 1:lin + int(x + 1, i8) * ne) = src(t + 1:t + ne)
+                        end do
+                    end if
+                end do
+            end do
+        end associate
+        rc = OK
+    end function
+
+    ! TEXTURE.NUKE P0.3: whether the host upload footprints (D3D12
+    ! GetCopyableFootprints: `fp`, `rows`, `total`) can hold the guest
+    ! subresources they receive. Subresource i is guest mip first + mod(i,
+    ! mips), slice i / mips (3D: depth slices in the footprint). status(i):
+    ! 0 fits; 1 guest row bytes exceed RowPitch; 2 rows differ; 3 depth
+    ! differs; 4 width in elements differs; 5 Offset not a multiple of 512 or
+    ! RowPitch of 256; 6 outside `total` or into the next subresource;
+    ! 7 mip or slice outside the guest layout; 8 the host format's elements are
+    ! not the guest's (a stand-in format). Returns how many do not fit,
+    ! or INVALID for bad arguments.
+    integer(i4) function upload_check(l, first, mips, count, fp, rows, total, status) result(rc)
+        type(wtl_layout), intent(in) :: l
+        integer(i4), intent(in) :: first, mips, count
+        type(wtl_footprint), intent(in) :: fp(count)
+        integer(i4), intent(in) :: rows(count)
+        integer(i8), intent(in) :: total
+        integer(i4), intent(out) :: status(count)
+        integer(i4) :: i, mip, slice, depth, blk, ne, host(4)
+        integer(i8) :: row_bytes, pitch, need, limit
+        rc = INVALID
+        if (count < 0 .or. mips < 1 .or. first < 0 .or. total < 0 .or. l%mips < 1) return
+        rc = 0
+        blk = max(1, l%desc%texel_block)
+        ne = l%desc%element_bytes
+        do i = 1, count
+            status(i) = 0
+            mip = first + mod(i - 1, mips)
+            slice = (i - 1) / mips
+            if (mip >= l%mips .or. (l%desc%dim == 3 .and. slice /= 0) .or. (l%desc%dim /= 3 .and. slice >= l%slices)) then
+                status(i) = 7
+            else
+                associate (m => l%mip(mip + 1), f => fp(i))
+                    depth = 1
+                    if (l%desc%dim == 3) depth = m%depth
+                    pitch = int(f%row_pitch, i8)
+                    if (pitch < 0) pitch = pitch + ishft(1_i8, 32)
+                    row_bytes = int(m%width, i8) * ne
+                    need = int(depth - 1, i8) * pitch * rows(i) + int(m%height - 1, i8) * pitch + row_bytes
+                    limit = total
+                    if (i < count) limit = min(total, fp(i + 1)%offset)
+                    host = 0
+                    if (wtf_format_c(f%format, host) /= 0) host = 0
+                    if (host(1) /= 0 .and. (host(1) /= ne .or. host(2) /= blk)) then
+                        ! The host texture's elements are not the guest's
+                        ! (a stand-in format): raw guest bytes do not fit it.
+                        status(i) = 8
+                    else if (row_bytes > pitch) then
+                        status(i) = 1
+                    else if (rows(i) /= m%height) then
+                        status(i) = 2
+                    else if (f%depth /= depth) then
+                        status(i) = 3
+                    else if ((f%width + blk - 1) / blk /= m%width) then
+                        status(i) = 4
+                    else if (mod(f%offset, 512_i8) /= 0 .or. mod(pitch, 256_i8) /= 0) then
+                        status(i) = 5
+                    else if (f%offset < 0 .or. f%offset > limit .or. need > limit - f%offset) then
+                        status(i) = 6
+                    end if
+                end associate
+            end if
+            if (status(i) /= 0) rc = rc + 1
+        end do
+    end function
+
     ! ---- C ABI -------------------------------------------------------------
 
     integer(c_int32_t) function wtl_available() bind(c, name='wombatvi_wtl_available_v1')
@@ -690,5 +935,36 @@ contains
         integer(c_int32_t), value :: cap
         integer(c_int32_t), intent(out) :: count
         wtl_plan_c = plan(t, t_start, v, v_start, out, cap, count)
+    end function
+
+    integer(c_int32_t) function wtl_detile_c(l, mip, slice, src, src_len, dst, dst_len, row_pitch, depth_pitch) &
+        bind(c, name='wombatvi_wtl_detile_v1')
+        !GCC$ ATTRIBUTES DLLEXPORT :: wtl_detile_c
+        type(wtl_layout), intent(in) :: l
+        integer(c_int32_t), value :: mip, slice
+        integer(c_int64_t), value :: src_len, dst_len, row_pitch, depth_pitch
+        integer(c_int8_t), intent(in) :: src(*)
+        integer(c_int8_t), intent(inout) :: dst(*)
+        if (src_len < 0 .or. dst_len < 0) then
+            wtl_detile_c = INVALID
+            return
+        end if
+        wtl_detile_c = detile(l, mip, slice, src, src_len, dst, dst_len, row_pitch, depth_pitch)
+    end function
+
+    integer(c_int32_t) function wtl_upload_check_c(l, first, mips, count, fp, rows, total, status) &
+        bind(c, name='wombatvi_wtl_upload_check_v1')
+        !GCC$ ATTRIBUTES DLLEXPORT :: wtl_upload_check_c
+        type(wtl_layout), intent(in) :: l
+        integer(c_int32_t), value :: first, mips, count
+        type(wtl_footprint), intent(in) :: fp(*)
+        integer(c_int32_t), intent(in) :: rows(*)
+        integer(c_int64_t), value :: total
+        integer(c_int32_t), intent(out) :: status(*)
+        if (count < 0) then
+            wtl_upload_check_c = INVALID
+            return
+        end if
+        wtl_upload_check_c = upload_check(l, first, mips, count, fp(1:count), rows(1:count), total, status(1:count))
     end function
 end module

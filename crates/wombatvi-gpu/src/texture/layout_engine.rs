@@ -8,44 +8,7 @@
 use super::registry::{CONFLICT, MATCHED, OUTSIDE, WtlCopy, WtlDesc};
 use wombatvi_formats::texture::{Desc, Dimension, Error, Layout, Swizzle};
 
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-struct WtlMip {
-    width: u32,
-    height: u32,
-    depth: u32,
-    pitch: u32,
-    rows: u32,
-    depth_pitch: u32,
-    offset: u64,
-    in_tail: u32,
-    tail_offset: u32,
-    tail_x: u32,
-    tail_y: u32,
-}
-
-#[repr(C)]
-#[derive(Clone, Copy, Debug, Default)]
-struct WtlLayout {
-    desc: WtlDesc,
-    block: [u32; 3],
-    thick: u32,
-    slices: u32,
-    first_tail_mip: u32,
-    mips: u32,
-    pattern: i32,
-    slice_size: u64,
-    size: u64,
-    alignment: u64,
-    mip: [WtlMip; 16],
-}
-
-const _: () = assert!(size_of::<WtlMip>() == 48 && size_of::<WtlLayout>() == 864);
-
-const OK: i32 = 0;
-const INVALID: i32 = -1;
-const UNSUPPORTED: i32 = -2;
-const CAPACITY: i32 = -3;
+use super::wtl::{CAPACITY, INVALID, OK, UNSUPPORTED, WtlLayout};
 
 #[link(name = "wombatvi_descriptor_live", kind = "raw-dylib")]
 unsafe extern "C" {
@@ -54,6 +17,18 @@ unsafe extern "C" {
     fn wombatvi_wtl_layout_batch_v1(n: i32, desc: *const WtlDesc, layout: *mut WtlLayout, status: *mut i32) -> i32;
     fn wombatvi_wtl_offset_v1(layout: *const WtlLayout, mip: i32, x: i32, y: i32, z: i32, at: *mut i64) -> i32;
     fn wombatvi_wtl_bytes_from_v1(layout: *const WtlLayout, first: i32) -> i64;
+    #[allow(clippy::too_many_arguments)]
+    fn wombatvi_wtl_detile_v1(
+        layout: *const WtlLayout,
+        mip: i32,
+        slice: i32,
+        src: *const u8,
+        src_len: i64,
+        dst: *mut u8,
+        dst_len: i64,
+        row_pitch: i64,
+        depth_pitch: i64,
+    ) -> i32;
     fn wombatvi_wtl_plan_v1(
         target: *const WtlLayout,
         target_start: i64,
@@ -196,6 +171,303 @@ fn built(test: &str) -> bool {
 fn the_engine_is_built() {
     // SAFETY: no arguments.
     assert_eq!(unsafe { wombatvi_wtl_available_v1() }, 1, "rebuild wombatvi_descriptor_live with WOMBATVI_FORTRAN_LAYOUT=ON");
+}
+
+fn fortran_detile(l: &WtlLayout, mip: u32, slice: u32, src: &[u8], dst: &mut [u8], row: usize, depth: usize) -> i32 {
+    // SAFETY: borrowed buffers with their lengths.
+    unsafe {
+        wombatvi_wtl_detile_v1(l, mip as i32, slice as i32, src.as_ptr(), src.len() as i64, dst.as_mut_ptr(), dst.len() as i64, row as i64, depth as i64)
+    }
+}
+
+fn rust_detile(l: &Layout, mip: u32, slice: u32, src: &[u8], dst: &mut [u8], row: usize, depth: usize) -> i32 {
+    match l.detile(src, mip, slice, dst, row, depth) {
+        Ok(()) => OK,
+        Err(Error::Invalid) => INVALID,
+        Err(Error::Unsupported) => UNSUPPORTED,
+        Err(Error::TooSmall) => CAPACITY,
+    }
+}
+
+/// Distinct bytes for every position (a wrong source offset shows).
+fn pattern(len: usize, seed: u64) -> Vec<u8> {
+    let mut r = Rng(seed | 1);
+    (0..len).map(|_| (r.next() >> 24) as u8).collect()
+}
+
+/// TEXTURE.NUKE P0.2: the Fortran detile copies exactly what the Rust walk
+/// copies, for every mip and slice of random layouts (every mode, small and
+/// odd extents, tails, arrays, 3D, padded rows and depth slices, a nonzero
+/// destination offset), leaves row padding and guard bytes alone, and
+/// accepts and refuses the same calls (bad mip/slice, short buffers and
+/// pitches, MSAA/XOR without addressing).
+#[test]
+fn fortran_detile_equals_the_rust_walk() {
+    if !built("fortran_detile_equals_the_rust_walk") {
+        return;
+    }
+    const GUARD: usize = 64;
+    const OFFSET: usize = 24;
+    let mut r = Rng(0x5eed_7e57_d371_1e00);
+    let (mut copied, mut refused, mut bytes) = (0usize, 0usize, 0usize);
+    for i in 0..6_000 {
+        let d = random_desc(&mut r, i % 3 != 0);
+        let (Ok(rust), Ok(ours)) = (Layout::new(&d), layout(&d)) else {
+            continue;
+        };
+        if rust.size > 1 << 20 {
+            continue;
+        }
+        let src = pattern(rust.size as usize + GUARD, i);
+        let slices = if d.dimension == Dimension::Tex3d { 1 } else { rust.slices };
+        for (mip, m) in (0..).zip(&rust.mips) {
+            let n = d.element_bytes as usize;
+            let row = m.width as usize * n + 4 * r.below(3) as usize;
+            let slice_bytes = (m.height as usize - 1) * row + m.width as usize * n;
+            let depth = slice_bytes + 8 * r.below(2) as usize;
+            let need = (m.depth as usize - 1) * depth + slice_bytes;
+            for slice in 0..slices {
+                let mut a = vec![0xa5u8; OFFSET + need + GUARD];
+                let mut b = a.clone();
+                let ra = rust_detile(&rust, mip, slice, &src, &mut a[OFFSET..OFFSET + need], row, depth);
+                let rb = fortran_detile(&ours, mip, slice, &src, &mut b[OFFSET..OFFSET + need], row, depth);
+                assert_eq!(rb, ra, "{d:?} mip {mip} slice {slice}");
+                assert!(a == b, "{d:?} mip {mip} slice {slice}: bytes differ");
+                if ra == OK {
+                    copied += 1;
+                    bytes += need;
+                } else {
+                    refused += 1;
+                }
+            }
+            // Refusals: a short source, a short destination, a short row
+            // pitch, a slice and a mip outside the texture.
+            let tiled = rust.bytes_from(mip) as usize;
+            let mut dst = vec![0u8; need];
+            if tiled > 0 {
+                let short = &src[..tiled - 1];
+                assert_eq!(
+                    fortran_detile(&ours, mip, 0, short, &mut dst, row, depth),
+                    rust_detile(&rust, mip, 0, short, &mut dst, row, depth),
+                    "{d:?} short source"
+                );
+            }
+            let short = &mut vec![0u8; need - 1][..];
+            assert_eq!(
+                fortran_detile(&ours, mip, 0, &src, short, row, depth),
+                rust_detile(&rust, mip, 0, &src, short, row, depth),
+                "{d:?} short destination"
+            );
+            if m.width as usize * n > 0 {
+                let thin = m.width as usize * n - 1;
+                assert_eq!(
+                    fortran_detile(&ours, mip, 0, &src, &mut dst, thin, depth),
+                    rust_detile(&rust, mip, 0, &src, &mut dst, thin, depth),
+                    "{d:?} short row pitch"
+                );
+            }
+            assert_eq!(
+                fortran_detile(&ours, mip, slices, &src, &mut dst, row, depth),
+                rust_detile(&rust, mip, slices, &src, &mut dst, row, depth),
+                "{d:?} slice outside"
+            );
+        }
+        let mut dst = vec![0u8; 16];
+        let past = rust.mips.len() as u32;
+        assert_eq!(fortran_detile(&ours, past, 0, &src, &mut dst, 4, 4), INVALID, "{d:?} mip outside");
+    }
+    eprintln!("detile parity: {copied} subresources copied ({bytes} bytes), {refused} refused alike");
+    assert!(copied > 2_000, "copied {copied}");
+}
+
+/// TEXTURE.NUKE P0.3: for random guest textures (formats incl. BC, odd and
+/// small extents, arrays, cubes, volumes, partial mip chains, host copies
+/// that begin at a later guest level as `resource::base_level` makes them),
+/// D3D12's own footprints (`GetCopyableFootprints`, the independent host
+/// reference) hold every guest subresource by the Fortran check, and a host
+/// format with other elements (a stand-in) is caught. No device: skipped.
+#[cfg(windows)]
+#[test]
+fn d3d12_footprints_hold_the_guest_subresources() {
+    use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT, DXGI_SAMPLE_DESC};
+    let mut device: Option<ID3D12Device> = None;
+    // SAFETY: plain creation with an out pointer of ours.
+    if unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device) }.is_err() {
+        eprintln!("d3d12_footprints_hold_the_guest_subresources: no D3D12 device; SKIPPED");
+        return;
+    }
+    let device = device.unwrap();
+    // DXGI format, bytes per element, block.
+    const FORMATS: [(i32, u32, u32); 10] =
+        [(28, 4, 1), (30, 4, 1), (10, 8, 1), (2, 16, 1), (61, 1, 1), (49, 2, 1), (71, 8, 4), (77, 16, 4), (98, 16, 4), (80, 8, 4)];
+    let mut r = Rng(0x0b0a_7e5_f007);
+    let (mut checked, mut subresources, mut stand_ins) = (0, 0usize, 0);
+    for _ in 0..4_000 {
+        let (format, element_bytes, block) = r.pick(&FORMATS);
+        let volume = r.below(5) == 0;
+        let side = |r: &mut Rng| match r.below(8) {
+            0 | 1 => 1 + r.below(8),
+            2 if !volume => r.pick(&[2048, 4095, 4096, 8191, 16384]),
+            _ => 1 + r.below(300),
+        };
+        let (mut width, mut height) = (side(&mut r), side(&mut r));
+        if block == 4 {
+            // D3D12 wants whole blocks at level 0.
+            width = width.next_multiple_of(4);
+            height = height.next_multiple_of(4);
+        }
+        let layers = if volume { 1 + r.below(9) } else { r.pick(&[1, 1, 2, 3, 6, 12]) };
+        let full = 32 - width.max(height).max(if volume { layers } else { 1 }).leading_zeros();
+        let mips = 1 + r.below(full);
+        let swizzle = Swizzle(r.pick(&[0, 1, 2, 5, 6, 9, 10]));
+        let d = Desc {
+            dimension: if volume { Dimension::Tex3d } else { Dimension::Tex2d },
+            width,
+            height,
+            depth: layers,
+            mips,
+            element_bytes,
+            block,
+            samples: 1,
+            swizzle,
+        };
+        let Ok(guest) = layout(&d) else { continue };
+        // A host copy from a later guest level (2D, one layer, whole blocks).
+        let mut base = 0;
+        if !volume && layers == 1 && mips > 1 && r.below(3) == 0 {
+            base = r.below(mips);
+            while base > 0 && ((width >> base) % block != 0 || (height >> base) % block != 0 || width >> base == 0 || height >> base == 0) {
+                base -= 1;
+            }
+        }
+        let host = D3D12_RESOURCE_DESC {
+            Dimension: if volume { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D },
+            Width: u64::from((width >> base).max(1)),
+            Height: (height >> base).max(1),
+            DepthOrArraySize: layers as u16,
+            MipLevels: (mips - base) as u16,
+            Format: DXGI_FORMAT(format),
+            SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+            ..Default::default()
+        };
+        let count = (mips - base) * if volume { 1 } else { layers };
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); count as usize];
+        let mut rows = vec![0u32; count as usize];
+        let mut total = 0u64;
+        // SAFETY: outputs for `count` subresources.
+        unsafe { device.GetCopyableFootprints(&host, 0, count, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total)) };
+        assert_eq!(
+            super::wtl::upload_check(&guest, base, mips - base, &footprints, &rows, total),
+            None,
+            "{d:?} base {base}: {host:?}"
+        );
+        checked += 1;
+        subresources += count as usize;
+        // Negative control: the same footprints said to be of a format with
+        // other elements (R16G16B16A16 for 4-byte ones, else RGBA8).
+        let other = if element_bytes == 8 && block == 1 { 28 } else { 10 };
+        footprints[0].Footprint.Format = DXGI_FORMAT(other);
+        assert_eq!(super::wtl::upload_check(&guest, base, mips - base, &footprints, &rows, total).map(|m| m.1), Some(8), "{d:?}");
+        stand_ins += 1;
+    }
+    eprintln!("footprints: {checked} textures, {subresources} subresources held; {stand_ins} stand-in formats caught");
+    assert!(checked > 2_000, "checked {checked}");
+}
+
+/// The Fortran detile's fallback for rows of more runs than its table
+/// holds (16384-wide textures of small elements), in every tiled mode.
+#[test]
+fn fortran_detile_equals_the_rust_walk_for_wide_rows() {
+    if !built("fortran_detile_equals_the_rust_walk_for_wide_rows") {
+        return;
+    }
+    let mut checked = 0;
+    for swizzle in [1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 23, 24, 25, 26, 27] {
+        for (element_bytes, block) in [(1, 1), (4, 1), (8, 4)] {
+            let d = Desc {
+                dimension: Dimension::Tex2d,
+                width: 16384,
+                height: 6,
+                depth: 1,
+                mips: 2,
+                element_bytes,
+                block,
+                samples: 1,
+                swizzle: Swizzle(swizzle),
+            };
+            let (Ok(rust), Ok(ours)) = (Layout::new(&d), layout(&d)) else {
+                continue;
+            };
+            let src = pattern(rust.size as usize, u64::from(swizzle) << 8 | u64::from(element_bytes));
+            for (mip, m) in (0..).zip(&rust.mips) {
+                let row = m.width as usize * element_bytes as usize + 4;
+                let need = (m.height as usize - 1) * row + m.width as usize * element_bytes as usize;
+                let (mut a, mut b) = (vec![0x5au8; need], vec![0x5au8; need]);
+                let ra = rust_detile(&rust, mip, 0, &src, &mut a, row, need);
+                assert_eq!(fortran_detile(&ours, mip, 0, &src, &mut b, row, need), ra, "{d:?} mip {mip}");
+                assert!(a == b, "{d:?} mip {mip}: bytes differ");
+                checked += usize::from(ra == OK);
+            }
+        }
+    }
+    assert!(checked > 20, "checked {checked}");
+}
+
+/// TEXTURE.NUKE P0.2 benchmark: mip 0 of common texture shapes, Rust walk
+/// vs Fortran detile, median of 9 timed rounds after a warm-up, GB/s of
+/// linear output. Run with --release --ignored --nocapture.
+#[test]
+#[ignore = "benchmark"]
+fn detile_throughput() {
+    if !built("detile_throughput") {
+        return;
+    }
+    let shapes = [("RGBA8 2048^2", 2048, 4, 1), ("R8 2048^2", 2048, 1, 1), ("BC1 4096^2", 4096, 8, 4), ("BC3 4096^2", 4096, 16, 4), ("RGBA16F 1024^2", 1024, 8, 1)];
+    for (name, size, element_bytes, block) in shapes {
+        for swizzle in [9, 10, 25, 26, 27] {
+            let d = Desc {
+                dimension: Dimension::Tex2d,
+                width: size,
+                height: size,
+                depth: 1,
+                mips: 1,
+                element_bytes,
+                block,
+                samples: 1,
+                swizzle: Swizzle(swizzle),
+            };
+            let (Ok(rust), Ok(ours)) = (Layout::new(&d), layout(&d)) else {
+                continue;
+            };
+            if !rust.addressable() {
+                continue;
+            }
+            let m = rust.mips[0];
+            let row = m.width as usize * element_bytes as usize;
+            let need = m.height as usize * row;
+            let src = pattern(rust.size as usize, 7);
+            let mut dst = vec![0u8; need];
+            let mut time = |f: &mut dyn FnMut(&mut [u8]) -> i32| {
+                assert_eq!(f(&mut dst), OK);
+                let mut samples: Vec<f64> = (0..9)
+                    .map(|_| {
+                        let t = std::time::Instant::now();
+                        for _ in 0..5 {
+                            f(&mut dst);
+                        }
+                        t.elapsed().as_secs_f64() / 5.0
+                    })
+                    .collect();
+                samples.sort_by(f64::total_cmp);
+                need as f64 / samples[4] / 1e9
+            };
+            let rust_gbs = time(&mut |dst| rust_detile(&rust, 0, 0, &src, dst, row, need));
+            let fortran_gbs = time(&mut |dst| fortran_detile(&ours, 0, 0, &src, dst, row, need));
+            eprintln!("{name} mode {swizzle}: rust {rust_gbs:.2} GB/s, fortran {fortran_gbs:.2} GB/s");
+        }
+    }
 }
 
 /// RT.A5: the Fortran layouts equal the Rust ones for random descriptions,

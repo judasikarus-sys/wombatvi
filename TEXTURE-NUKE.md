@@ -6,11 +6,14 @@ Shared execution and handover record for Claude Code and Codex. Read `CLAUDE.md`
 
 ## START HERE — next action
 
-**P0.2: batched Fortran detile, byte-exact against `Layout::detile`** (see the P0.2 audit).
-1. Add `wombatvi_wtl_detile_v1` to `native/texture_layout/texture_layout.f90`: one subresource per call, bounded src/dst with explicit lengths, row/depth pitch, and status codes. Base it on the engine's existing `offset`/row/column addressing, with no new tiling formulas.
-2. Add a C fixture with guard bytes, and a Rust differential test (unique per-element bytes; addrlib vector layouts, small/odd mips, tails, arrays).
-3. Benchmark against `walk` and `DetilePlan`.
-4. Integrate in `crates/wombatvi-gpu/src/texture.rs` `detile_into_staging` for the supported (non-XOR, non-MSAA) layouts.
+1. **Owner gameplay evidence.** Two owner runs:
+   - the P0.2 detile A/B (`VICTORY_FORTRAN_DETILE` 1 vs 0);
+   - one SKIN/PHONE log with the P0.3 misfit line and "texture not detiled: this generation is not uploaded" counted (P0.4 generation gate). Commands are in MIGRATION-STATUS.
+2. **P0.4: payload integrity and generation validation** (next open P0.4 items). Run the real SKIN trace with `wombatvi_texture_trace_report.exe` and establish the first wrong S0–S6 stage.
+3. **P0.3, left open:**
+   - depth/stencil second planes;
+   - retiring the Rust `Layout` mip/pitch arithmetic, together with the P0.2 walk, after the A/B.
+4. **P0.2, left open:** independent address truth beyond 32 bpp `SW_64KB_S`. Do not extrapolate the verified case to other modes.
 
 Completed START HERE items, 2026-12-09:
 - ~~Format inventory: guest format → host DXGI format/view, CPU conversion (none), signedness, sRGB/typeless, channel order; code paths recorded under P0.1 "Format inventory".~~
@@ -35,13 +38,13 @@ Evidence is under P0.1 and in the handover log.
 
 | Priority | Subsystem | Native authority | Status |
 |---|---|---|---|
-| P0.1 | Packed texture bits and format interpretation | Fortran / C++23 | CPU side DONE — BC1/3/4/5 decode fully Fortran (10–19% faster); format inventory recorded (no CPU pixel conversion); native format table authoritative for `resource::element`. Open: GPU channel semantics → P0.7 |
-| P0.2 | Block addressing and detiling | Fortran / AVX2 | Existing infrastructure; integration/independent truth audit pending |
-| P0.3 | Mip offsets, array layers and pitch | Fortran | Existing infrastructure; full validation pending |
-| P0.4 | Payload integrity and generation validation | Fortran / C++23 | PARTIAL — reconstruction parity; trace tooling native (C++23); actual SKIN trace run pending |
-| P0.5 | Texture registry, staging and ownership | C++23 | Existing infrastructure; authoritative production scope unverified |
-| P0.6 | Streaming, residency and GPU uploads | Fortran / C++23 | Existing infrastructure; authoritative production scope unverified |
-| P0.7 | Actual GPU readback and sampling verification | C++23 / HLSL | PARTIAL — known-block test reported passed |
+| P0.1 | Packed texture bits and format interpretation | Fortran / C17 (C++ only for D3D12 fixtures) | CPU side DONE — BC1/3/4/5 decode fully Fortran (10–19% faster); format inventory recorded (no CPU pixel conversion); native format table authoritative for `resource::element`. Open: GPU channel semantics → P0.7 |
+| P0.2 | Block addressing and detiling | Fortran / AVX2 | PARTIAL — Fortran detile byte-equal to the Rust walk and production default for addressable layouts (parity speed; R8 5–13% slower); independent address fixtures, gameplay check and remaining callers pending |
+| P0.3 | Mip offsets, array layers and pitch | Fortran | PARTIAL — guest mips/pitch/slices proven against D3D12 footprints (68,525 subresources) and on the GPU (copy readback + HLSL Load); production misfit counter; depth/stencil planes and Rust retirement open |
+| P0.4 | Payload integrity and generation validation | Fortran / C17 | PARTIAL — reconstruction parity; trace tooling native (C++, pre-dates the C-family policy); failed-detile stale bytes no longer published (generation gate); actual SKIN trace run pending |
+| P0.5 | Texture registry, staging and ownership | C17/C23 (C++ where D3D12/COM justifies it) | Existing infrastructure; authoritative production scope unverified |
+| P0.6 | Streaming, residency and GPU uploads | Fortran / C17 (C++ for D3D12 queues) | Existing infrastructure; authoritative production scope unverified |
+| P0.7 | Actual GPU readback and sampling verification | C++ (D3D12) / HLSL | PARTIAL — known-block test reported passed |
 | P0.8 | Retire superseded Rust texture processing | Native ABI | PARTIAL — reconstruction no longer default Rust path |
 
 ## P0.1 — Packed texture bits and format interpretation
@@ -161,16 +164,78 @@ Whole decode with Rust entropy lanes (`bcpack_throughput`, one run before the in
     - byte-exact differential tests against `Layout::detile` with unique per-element patterns, guard bytes, nonzero offsets, odd/small mips, tails and arrays;
     - then make it authoritative in `detile_into_staging` for the modes Fortran supports, keeping `walk` only for XOR/MSAA until independent vectors exist.
 - [ ] Establish independent expected block-address fixtures for supported tiling modes, micro/macrotiles, small mips, tails, odd and non-power-of-two dimensions, plane/slice/array/cube addressing, edge blocks and alignment.
-- [ ] Validate batched Fortran tiled-to-linear output with unique per-block patterns, bounds/uniqueness where applicable, guard bytes and nonzero offsets. Inverse roundtrip alone is insufficient.
-- [ ] Compare optimized Fortran, C++23, AVX2 and existing ASM where warranted; avoid per-block FFI. Make correct native numerical processing authoritative at production callers.
-- [ ] Remove redundant Rust layout transformations only after parity and actual integration; record tested coverage and unknown modes.
+  - Progress, 2026-12-09: `rta_texture_layout` `independent_standard_swizzle()`. Microsoft's D3D12_TEXTURE_LAYOUT reference publishes one standard-swizzle table: 2D 32 bpp, 64 KB, `xBytesMask = 1010 1010 1000 1111`, `yMask = 0101 0101 0111 0000`, with pages in linear, row-major order.
+    - Result: the engine's `SW_64KB_S` (mode 9) addresses equal those masks for all 256,994 elements of 128², 256×384, 300×200, 1024×64 and 130×129 (single mip).
+    - Inference, labelled in the test: a tile row holds ceil(width/128) tiles.
+    - Negative control: `SW_64KB_D` differs at 32,768 of 65,536 addresses.
+    - Because detile is checked element-for-element against the same `offset`, detile is now independently validated for this case.
+  - Not independently covered (no public source found):
+    - other bpp, 3D/thick, the D modes, 256 B/4 KB modes, mip tails, BC.
+    - The D3D11.3 functional spec says the in-tile layout is implementation-chosen. The "Default Texture Mapping" page has no tables.
+    - A GPU oracle (driver-written standard-swizzle bytes) is unavailable: this RTX 4070 reports `StandardSwizzle64KBSupported=0`, `TiledResourcesTier=3` (scratch query; nothing launched).
+    - Those modes rest on addrlib-derived vectors and the hand-checked tail/volume addresses only. Item stays open: another independent source (hardware dumps from a console capture, or a GPU with standard swizzle) is needed.
+- [x] ~~Validate batched Fortran tiled-to-linear output with unique per-block patterns, bounds/uniqueness where applicable, guard bytes and nonzero offsets. Inverse roundtrip alone is insufficient.~~ `wombatvi_wtl_detile_v1` (texture_layout.f90 `detile`), 2026-12-09.
+  - Rust `fortran_detile_equals_the_rust_walk`: 6,000 random layouts (every mode, small/odd/huge extents, tails, arrays, 3D, MSAA). Result: 23,336 subresources byte-equal (15.6 MB), with padded rows and depth slices, a nonzero destination offset and guard bytes. 10,830 calls refused alike: short source, destination or pitch, slice/mip outside, unaddressed.
+  - `fortran_detile_equals_the_rust_walk_for_wide_rows`: 16384-wide rows, which exercise the more-than-2048-runs fallback.
+  - C `rta_texture_layout` `detile()`: 222 subresources equal to the engine's per-element `wombatvi_wtl_offset_v1`. Lead, guard and row-padding bytes are untouched, 189 XOR/MSAA layouts are refused UNSUPPORTED, and the refusal codes are checked. The first run's 40 padding failures were a test bug: the check overlapped the next 3D depth slice. Fixed in the test, not in the engine.
+  - Not independent of the addrlib derivation; see the next item.
+- [x] ~~Compare optimized Fortran, C, AVX2 and existing ASM where warranted; avoid per-block FFI. Make correct native numerical processing authoritative at production callers.~~
+  - One call per subresource. The runs are computed once per call from the engine's addresses. There is one bounds check per row, and uniform 4–64-byte runs are copied with literal-length moves. `-O3` (descriptor_integration/CMakeLists.txt).
+  - Release `detile_throughput`, mip 0, median of 9 rounds, 3 independent runs (GB/s, Rust walk vs Fortran):
+
+    | Texture | Mode 9 | Mode 10 |
+    |---|---|---|
+    | RGBA8 2048² | 13.3–14.0 vs 13.8–14.5 | 14.9–16.7 vs 15.5–16.5 |
+    | R8 2048² | 16.3–16.5 vs 14.3–14.4 | 13.3–13.5 vs 12.1–12.6 |
+    | BC1 4096² | 21.3–21.7 vs 20.3–21.2 | 22.9–23.4 vs 22.5–22.7 |
+    | BC3 4096² | 12.1–16.0 vs 11.1–16.3 | 17.8–20.0 vs 17.3–19.6 |
+    | RGBA16F 1024² | 21.6–22.0 vs 21.2–21.5 | 23.2–24.2 vs 22.6–23.3 |
+
+    The first version (memcpy per run, per-run checks, -O2) was 30–50% slower.
+  - Result: parity within noise, except R8 at 5–13% slower. C++/AVX2 not tried: the copy runs at memory speed and the gap is small.
+  - Production: `crates/wombatvi-gpu/src/texture.rs` `detile_into_staging` → `texture::wtl::detile` for every layout the engine addresses. The engine layout is cached per staging texture. The opt-in `DetilePlan` executor keeps its precedence. Rust `walk` handles XOR/MSAA and any refusal.
+  - Default on; `VICTORY_FORTRAN_DETILE=0` (or `WOMBATVI_FORTRAN_DETILE=0`) turns it off. The startup log line names the setting.
+- [ ] Remove redundant Rust layout transformations only after parity and actual integration; record tested coverage and unknown modes. Pending: owner gameplay check of the Fortran detile, then the other `Layout::detile` callers (texture.rs:1177/1189, tiles.rs:1728). Unknown/unaddressed: every `_X`/`_T` XOR mode except the one `render_xor` layout, and MSAA.
 
 ## P0.3 — Mip offsets, array layers and pitch
 
-- [ ] Verify actual guest metadata and native computations for mip/block dimensions, arrays, volume slices, cube faces, planes, packed tails, logical row size, physical row/slice pitch, alignment and total bounds.
-- [ ] Use D3D12 `GetCopyableFootprints` for host footprints; never equate guest layout to host layout. Check overflow before allocations/pointer arithmetic.
-- [ ] Test every subresource independently, including 1x1/2x2/3x3, odd/non-square and large dimensions, full chains, compressed small mips, padded source/destination rows, nonzero offsets and exact allocation boundaries.
+- [ ] Verify actual guest metadata and native computations for mip/block dimensions, arrays, volume slices, cube faces, planes, packed tails, logical row size, physical row/slice pitch, alignment and total bounds. Progress 2026-12-09 (everything except planes):
+  - New Fortran `upload_check` / `wombatvi_wtl_upload_check_v1` (texture_layout.f90). One batched call per staging texture checks every guest subresource of the engine's layout against the host footprint D3D12 gave. Statuses:
+    - 1 row bytes vs RowPitch;
+    - 2 rows;
+    - 3 depth;
+    - 4 width in elements;
+    - 5 Offset % 512 / RowPitch % 256;
+    - 6 bounds and overlap with the next subresource;
+    - 7 mip/slice outside;
+    - 8 host format elements ≠ guest (stand-in, via the native format table).
+  - `d3d12_footprints_hold_the_guest_subresources` (Rust, real D3D12 device): 3,536 random textures, 68,525 subresources, all held. The test covered:
+    - RGBA8/UINT, RGBA16F, RGBA32F, R8, RG8, BC1/3/4/7;
+    - 1–8 and up to 300 texels, plus 2048–16384;
+    - arrays of 1/2/3/6/12, so cubes; volumes up to 9 deep; partial chains;
+    - host copies from a later guest level, as `base_level` makes them.
+  - Negative control: 3,536 forced stand-in formats were caught (status 8).
+  - Not covered: depth/stencil second planes (`Texture::planes[1]`; the host renders those, no uploads seen), MSAA.
+- [x] ~~Use D3D12 `GetCopyableFootprints` for host footprints; never equate guest layout to host layout. Check overflow before allocations/pointer arithmetic.~~
+  - Production already took host footprints from `GetCopyableFootprints` (texture.rs staging). Guest layout is separate: the engine's mips and pitch.
+  - `detile` checks every copy against the buffer lengths.
+  - `upload_check` uses 64-bit arithmetic and validates Offset/RowPitch alignment and bounds before any write.
+  - Staging pieces are 512-aligned (`pool.rs`).
+- [x] ~~Test every subresource independently, including 1x1/2x2/3x3, odd/non-square and large dimensions, full chains, compressed small mips, padded source/destination rows, nonzero offsets and exact allocation boundaries.~~
+  - GPU fixture `rta_upload_gpu` (`native/texture_layout/upload_gpu_check.cpp`; C++ for D3D12/COM, FXC cs_5_0, default ctest, no device = SKIPPED 77). Covered:
+    - RGBA8 37×23 ×6 mips and 3×5 ×3 mips;
+    - array 3 of 50×31, cube 32×32 ×6 mips, volume 19×13×7 ×3 mips;
+    - linear 33×17;
+    - BC1 68×44 ×7 mips (down to 1×1 blocks), BC3 array 2 of 64×40 ×5 mips;
+    - RGBA16 33×17.
+  - Each texture is detiled by Fortran into the D3D12 footprints, 1536 bytes into an upload buffer, copied to a texture, and read back. Results on the RTX 4070: every row equal; the six RGBA8 cases also equal through HLSL `Load` on every mip, slice and depth slice; row padding and leading bytes untouched; tampered footprints refused with the expected status (1, 2, 3, 4, 5, 6, 7, 8, INVALID).
+  - Negative control: one subresource detiled 4 bytes late gives 24 mismatches.
+  - Two failures during development were test bugs, fixed in the test: the volume shader lacked a depth bound, so threads raced into the next mip's output; a scripted edit dropped a line.
+  - Exact allocation bounds: `detile` gets `total - Offset` and the last row is unpadded; `upload_check` status 6 is exercised.
+  - BC is checked by compressed-byte readback, not sampling: decoding stays with the GPU.
 - [ ] Integrate verified native calculations in production; remove superseded Rust arithmetic; benchmark equivalent inputs.
+  - Integrated, 2026-12-09: `texture.rs` staging creation runs `wtl::upload_check` once per staging texture. Misfits are counted in `texture::wtl::UPLOAD_MISFITS` and logged once per status ("P0.3: a host upload footprint does not hold its guest subresource"). The upload is unchanged (evidence, not a correction). The same engine layout seeds the detile cache, so there is no second layout build.
+  - Open: retiring the Rust `Layout` mip/pitch arithmetic. It still serves `read_from`/`bytes_from`, the walk fallback and the other callers, and is retired together with the P0.2 walk after the owner's detile A/B.
 
 ## P0.4 — Payload integrity and generation validation
 
@@ -189,18 +254,23 @@ Whole decode with Rust entropy lanes (`bcpack_throughput`, one run before the in
 - [ ] Run the native trace on the actual SKIN texture (owner run; commands in docs/MIGRATION-STATUS.md, "native texture trace").
 - [ ] Trace matched texture identity/backing, generation, format, mip/layer, pitch, byte range, frame, queue/fence and write-in-progress across S0 source, S1 entropy-decoded, S2 guest tiled, S3 linear, S4 staging, S5 GPU readback, S6 sampled values. Compare comparable bytes only; strip padding. Hashes screen; exact comparisons decide.
 - [ ] Investigate partial writes, stale generations, dirty-range invalidation, publication before dependencies complete and staging reuse. Construct deterministic concurrent-write and negative fixtures.
+  - **PARTIAL (2026-12-09): failed-detile stale bytes.** Mechanism (source): `detile_into_staging` set `dirty` first; a walk failure returned with `dirty` still set, so the submission check (`claim_upload`) copied a partly written staging buffer — the failed and later subresources held whatever the buffer held before (for a pool piece, another texture's bytes).
+  - Fix (`crates/wombatvi-gpu/src/texture.rs`): `Staging::incomplete`. A failure sets it and clears `dirty`; `claim_published` refuses to claim it at submission, and the record-time path does not record the copy. The host texture keeps its last complete generation; the first complete detile is still the first upload. Counted in `DETILE_FAILED`; the warning now carries the descriptor.
+  - Test: `prelude_upload_tests::an_incomplete_generation_is_never_published` (fail → nothing claimed twice; success → first upload; later failure → nothing; success → reupload). wombatvi-gpu lib 503/0/42.
+  - Not shown: that SKIN/PHONE hit this path. A texture that never detiles now shows the host copy's initial contents instead of foreign bytes. Owner log: count "texture not detiled: this generation is not uploaded".
+  - Open: concurrent-write fixtures, dirty-range invalidation, publication before dependencies.
 - [ ] Identify actual SKIN and PHONE resources and first wrong stage. Do not hardcode capture-specific addresses. If input already wrong, inspect source/storage; if layout wrong, correct layout; if staging/GPU differs, investigate copies and synchronization; if bytes correct but samples wrong, investigate views/format; if samples correct, narrow to material/shader.
 
 ## P0.5 — Texture registry, staging and ownership
 
 - [ ] Audit actual GPU.RESOURCE/WATCH/DESCRIPTOR completion; reuse authoritative existing registry, alias and descriptor infrastructure. No second permanent ownership database.
-- [ ] Establish C++23 identity/generation, physical backing, native staging ownership, COM reference ownership, recording/submission pins, multi-queue fence retirement, deferred destruction, rollback and alias reuse safety.
-- [ ] Use versioned C ABI with explicit lengths and status; C++ owns allocations, Fortran receives bounded arrays. No exceptions crossing ABI or allocator/lifetime mismatches. Avoid fence waits under registry locks.
+- [ ] Establish C17/C23 (C++ only where D3D12/COM justifies it) identity/generation, physical backing, native staging ownership, COM reference ownership, recording/submission pins, multi-queue fence retirement, deferred destruction, rollback and alias reuse safety.
+- [ ] Use versioned C ABI with explicit lengths and status; the C-family owner (C17/C23; C++ where COM requires) owns allocations, Fortran receives bounded arrays. No exceptions crossing ABI or allocator/lifetime mismatches. Avoid fence waits under registry locks.
 - [ ] Validate concurrent allocation/release, stale handles, aliasing, multiple queues/lists, in-flight pins, failures and exact final ownership counts. Integrate real callers; retire equivalent Rust ownership only after validation.
 
 ## P0.6 — Streaming, residency and GPU uploads
 
-- [ ] Integrate existing Fortran priority/budget/prediction calculations and C++ scheduler/queue ownership into production; no permanent shadow scheduler. Verify current paths and call sites before adding code.
+- [ ] Integrate existing Fortran priority/budget/prediction calculations and C17 scheduler/queue ownership (C++ only for D3D12 queue objects) into production; no permanent shadow scheduler. Verify current paths and call sites before adding code.
 - [ ] Trace DirectStorage/write-watch notifications, fallback-to-resident transitions, exact required subresources, format/view metadata, generation-aware completion and dependency-safe publication. Reject stale completions; preserve asynchronous operation, not indiscriminate serialization.
 - [ ] Measure backlog, actual upload bytes/completions, stale rejections, publication latency, hits/misses, evictions and in-flight bytes.
 - [ ] Validate experimental RAM cache FRAN/TILL separately (FRAN default; 16 GiB / 17179869184-byte on-demand cap). Cache reusable immutable payloads in RAM; active sampled resources remain GPU-resident subject to budgets. Count cache, staging and allocator overhead without double counting; generation invalidation and fence-safe eviction. No speculative preload/prefetch/NVMe offload by default. Verify actual runtime switches and capacity.
@@ -228,6 +298,15 @@ Whole decode with Rust entropy lanes (`bcpack_throughput`, one run before the in
 
 Owner reports black/red rectangular patches, checkerboard and streaks; skin appearance varied across A/B configurations. Both native and reference paths exhibited defects. Neither Rust nor native BC7/detile is established as cause. Shared layout assumptions, partial writes, material baking, view semantics and descriptor/resource freshness remain possible.
 
+P0.3 evidence, 2026-12-09:
+- Guest mip, pitch and slice arithmetic matches D3D12's footprints for 68,525 random subresources: arrays, cubes, volumes, BC small mips, 2048–16384 extents and later base levels.
+- On the GPU, upload and readback are byte-exact, including HLSL Load.
+- A wrong mip offset or pitch in the upload path is therefore unlikely as the SKIN cause within the tested space. It is not excluded for depth/stencil planes, MSAA, XOR modes or untested formats.
+- Remaining upload-side mechanisms that gameplay logs can now show:
+  - a stand-in host format receiving raw guest bytes (`upload_check` status 8; 86/115 → RGBA8, 67 R9G9B9E5 → RGBA16F);
+  - a staged texture whose detile fails: `detile_into_staging` logs "texture not detiled" and returns, so the remaining subresources keep stale bytes.
+- Look for "P0.3: a host upload footprint does not hold its guest subresource" and "texture not detiled" in a SKIN/PHONE log. These are hypotheses, not findings.
+
 - [ ] Capture affected texture/material and exact generation; establish first demonstrably wrong S0–S6 stage.
 - [ ] Correct proven cause; add a reproducer and regression test.
 - [ ] Owner verifies matching gameplay scene across configurations; record screenshot/capture provenance.
@@ -242,7 +321,7 @@ Owner reports persistent black display with casing/cracks visible; UI content ap
 
 ## Shared engineering gates (repeat each milestone)
 
-Native architecture: mandatory Fortran (`ISO_C_BINDING`, fixed-width interoperable types, checked bounds), C++23 resource ownership, C17 ABI where needed, HLSL/DXIL actual GPU sampling; measured AVX2/AMD64 ASM only, no AVX-512 requirement. CMake/Ninja and transitional Cargo. Verify actual GNU UCRT64 Fortran/compiler paths and C++/Rust ABI. No silent Fortran stub.
+Native architecture: mandatory Fortran (`ISO_C_BINDING`, fixed-width interoperable types, checked bounds), C17/C23 infrastructure and versioned C ABI, C++20/23 only where justified (D3D12/COM, RAII of existing integration), HLSL/DXIL actual GPU sampling; measured AVX2/AMD64 ASM only, no AVX-512 requirement. CMake/Ninja and transitional Cargo. Verify actual GNU UCRT64 Fortran/compiler paths and C++/Rust ABI. No silent Fortran stub.
 
 Reuse existing `native/texture_layout`, `native/texture_alias`, `native/texture_registry`, `native/descriptor_allocator`, `native/descriptor_virtual`, `native/descriptor_integration`, `native/rnr_native`, BC7, scheduler/priority/budget and trace code. Verify exact paths/callers first. No unrelated rewrites or duplicate authoritative state.
 
@@ -326,3 +405,30 @@ Reuse existing `native/texture_layout`, `native/texture_alias`, `native/texture_
 - New `texture_format.{f90,h}`/`texture_format_check.cpp` changed to AGPL-3.0-or-later, matching the existing original files. AGPL-3.0-or-later SPDX headers were added to the 10 unlabelled original files (`native/hle/*`, `native/qsv_native/*`, `native/rnr_native/CMakeLists.txt`). The 13 GPL-3.0-or-later upstream-derived files are untouched.
 - Bundles were missing the Swedish notice, the GPL-3.0 text and the addrlib MIT notice. `scripts/build-wombatvi-experimental.ps1` now copies `crates/experimental-memory/license_SV.md` → `LICENSE-EXPERIMENTAL_SV.md` and `LICENSE-GPL-3.0`. `THIRD_PARTY_NOTICES.md` gains an AMD addrlib section. The script parses (0 errors); no new bundle was built yet, so the existing bundles still lack these files.
 - Native rebuild 0; ctest 18/19 (policy only, unchanged).
+
+### 2026-12-09 17:30 — P0.2 Fortran detile, production default
+
+- Changed:
+  - `native/texture_layout/texture_layout.f90` (`detile`, `wombatvi_wtl_detile_v1`), `texture_layout.h`, `texture_layout_check.cpp` (`detile()`);
+  - `native/descriptor_integration/CMakeLists.txt` (-O3 for texture_layout.f90);
+  - `crates/wombatvi-gpu/src/texture/wtl.rs` (new production bindings), `texture/layout_engine.rs` (shared structs, parity tests, benchmark), `texture.rs` (`native_layout`, detile path).
+- Tests:
+  - ctest 18/19: policy now reports 3 findings; the 7 owner-excluded files are ignored, and the checker is unchanged;
+  - `wombatvi-gpu` lib: 501 passed / 0 failed / 42 ignored;
+  - formats with `native-bc7`: 55/0/7;
+  - clippy: no new warnings.
+- Bundle `target/texture-nuke-native-20261209-173043796`: exe FBF69F83…, descriptor DLL 0498241C…, `-Check` 0, `--help` 0. It ships LICENSE, LICENSE-GPL-3.0, LICENSE-EXPERIMENTAL(.txt, _SV.md) and THIRD_PARTY_NOTICES. Not run in game.
+
+### 2026-12-09 18:15 — P0.3 upload footprints and GPU fixture
+
+- Changed:
+  - `native/texture_layout/texture_layout.f90` (`upload_check`, `wtl_footprint`, `wombatvi_wtl_upload_check_v1`; uses the native format table), `texture_layout.h`, `upload_gpu_check.cpp` (new);
+  - `native/descriptor_integration/CMakeLists.txt` (`rta_upload_gpu`);
+  - `crates/wombatvi-gpu/src/texture/wtl.rs` (`layout`, `upload_check`, `UPLOAD_MISFITS`), `texture/layout_engine.rs` (footprint property test), `texture.rs` (staging check, detile cache seeded).
+- Tests:
+  - ctest 19/20 (policy only, 3 findings);
+  - `rta_upload_gpu` passes on the RTX 4070;
+  - wombatvi-gpu lib 502/0/42.
+  - The first full run had 1 failure, `watch::tests::faults_that_take_no_lock_tell_the_same`. watch.rs is unchanged; the test passed 5/5 alone and in a second full run, so it is recorded as a parallel-timing flake.
+  - clippy: no new warnings.
+- Bundle `target/texture-nuke-native-20261209-181024270` (revision 66e1c98 + uncommitted): exe D0A3EC5D…, descriptor DLL 753A53D4…, `-Check` 0, `--help` 0. Not run in game.

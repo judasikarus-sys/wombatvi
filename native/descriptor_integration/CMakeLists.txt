@@ -52,7 +52,7 @@ foreach(t wombatvi_descriptor_live desc5a_query_check desc5a_allocator_check des
 endforeach()
 # TEXTURE.NUKE P0.1: the BCPack record-to-block kernel is 10-30% faster at
 # -O3 than at -O2 for BC3/4/5 (plain_stage_throughput; MIGRATION-STATUS).
-set_source_files_properties(../texture_layout/bcpack_bits.f90 PROPERTIES COMPILE_OPTIONS "-O3")
+set_source_files_properties(../texture_layout/bcpack_bits.f90 ../texture_layout/texture_layout.f90 PROPERTIES COMPILE_OPTIONS "-O3")
 include(CTest)
 add_test(NAME desc5a_query COMMAND desc5a_query_check)
 add_test(NAME desc5a_allocator COMMAND desc5a_allocator_check "${CMAKE_CURRENT_BINARY_DIR}/desc5a-trace.txt")
@@ -62,6 +62,17 @@ add_test(NAME desc5bcd_concurrent COMMAND desc5bcd_concurrent_check)
 add_test(NAME rta_texture_registry COMMAND rta_texture_registry_check)
 add_test(NAME rta_texture_layout COMMAND rta_texture_layout_check)
 add_test(NAME rta_texture_format COMMAND rta_texture_format_check)
+# TEXTURE.NUKE P0.3: guest -> D3D12 footprints -> GPU upload, copy readback and HLSL Load (FXC cs_5_0;
+# no device: SKIPPED, exit 77).
+if(WIN32)
+    add_executable(rta_upload_gpu_check ../texture_layout/upload_gpu_check.cpp)
+    target_compile_definitions(rta_upload_gpu_check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(rta_upload_gpu_check PRIVATE wombatvi_descriptor_live d3d12 dxgi dxguid d3dcompiler)
+    target_compile_options(rta_upload_gpu_check PRIVATE -O2 -fno-lto -UNDEBUG -Wall -Wextra -Werror)
+    target_link_options(rta_upload_gpu_check PRIVATE -fno-lto)
+    add_test(NAME rta_upload_gpu COMMAND rta_upload_gpu_check)
+    set_tests_properties(rta_upload_gpu PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+endif()
 add_test(NAME wave64_lds_footprint COMMAND wave64_lds_footprint_check)
 
 # SHADOW.ALIAS.NATIVE: D3D12 fixture of the GPU write journal (synthetic HLSL;

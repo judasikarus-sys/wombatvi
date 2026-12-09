@@ -64,10 +64,29 @@ WTL_API int32_t wombatvi_wtl_footprint_v1(const wtl_layout *layout, int32_t mip,
 /* Returns the number of matched view subresources, or a negative WTL_*. */
 WTL_API int32_t wombatvi_wtl_plan_v1(const wtl_layout *target, int64_t target_start, const wtl_layout *view,
     int64_t view_start, wtl_copy *out, int32_t capacity, int32_t *count);
+/* TEXTURE.NUKE P0.2: subresource (mip, slice) of `src` (the texture from its
+ * start, src_len bytes) into linear rows of `dst` (dst_len bytes), row_pitch
+ * apart, 3D depth slices depth_pitch apart. WTL_OK, WTL_INVALID (mip/slice,
+ * negative lengths), WTL_UNSUPPORTED (XOR/MSAA), WTL_CAPACITY (too small). */
+/* TEXTURE.NUKE P0.3: D3D12_PLACED_SUBRESOURCE_FOOTPRINT, field for field. */
+typedef struct wtl_footprint {
+    int64_t offset;
+    uint32_t format, width, height, depth, row_pitch, pad;
+} wtl_footprint;
+/* Whether host footprints (GetCopyableFootprints: footprints, rows, total)
+ * hold the guest subresources: entry i is guest mip first + i % mips, slice
+ * i / mips. status[i]: 0 fits, 1 row bytes > RowPitch, 2 rows differ,
+ * 3 depth differs, 4 width differs, 5 misaligned (Offset 512, RowPitch 256),
+ * 6 outside total or into the next subresource, 7 mip/slice outside the
+ * guest layout, 8 host format elements differ from the guest's (stand-in). Returns how many do not fit, or WTL_INVALID. */
+WTL_API int32_t wombatvi_wtl_upload_check_v1(const wtl_layout *layout, int32_t first, int32_t mips, int32_t count,
+    const wtl_footprint *footprints, const uint32_t *rows, int64_t total, int32_t *status);
+WTL_API int32_t wombatvi_wtl_detile_v1(const wtl_layout *layout, int32_t mip, int32_t slice, const uint8_t *src,
+    int64_t src_len, uint8_t *dst, int64_t dst_len, int64_t row_pitch, int64_t depth_pitch);
 
 #ifdef __cplusplus
 }
-static_assert(sizeof(wtl_desc) == 40 && sizeof(wtl_mip) == 48 && sizeof(wtl_copy) == 16);
+static_assert(sizeof(wtl_desc) == 40 && sizeof(wtl_mip) == 48 && sizeof(wtl_copy) == 16 && sizeof(wtl_footprint) == 32);
 static_assert(sizeof(wtl_layout) == 40 + 32 + 24 + 16 * 48);
 #endif
 #endif

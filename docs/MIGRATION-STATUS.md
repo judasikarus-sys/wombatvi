@@ -1446,3 +1446,92 @@ Check the log for `texture trace: on` (effective addresses and folder) and `text
   - native/: 77 AGPL-3.0-or-later, 13 GPL-3.0-or-later (upstream-derived), 10 unlabelled (now AGPL-3.0-or-later).
   - Bundles now also ship the Swedish notice, GPL-3.0 text and addrlib MIT notice (next bundle onward).
   - `native-bc7` kept by owner decision.
+## 2026-12-09 17:30 — TEXTURE.NUKE P0.2 Fortran detile (production default)
+
+- Native: `wombatvi_wtl_detile_v1` (`native/texture_layout/texture_layout.f90` `detile`), one subresource per call, bounds-checked, status INVALID/UNSUPPORTED/CAPACITY as Rust Invalid/Unsupported/TooSmall. `-O3` for texture_layout.f90.
+- Production: `crates/wombatvi-gpu/src/texture.rs` `detile_into_staging` → `texture::wtl::detile` (new `texture/wtl.rs`) for every layout the engine addresses; Rust `Layout::detile` remains for XOR/MSAA and any refusal, and at texture.rs:1177/1189 and tiles.rs:1728. Opt-in `DetilePlan` keeps precedence. New control `VICTORY_FORTRAN_DETILE` (default 1; 0 = Rust walk), logged at startup.
+- Evidence:
+  - byte-equal to the Rust walk on 23,336 random subresources plus wide rows;
+  - C check against per-element engine addresses with guard bytes (222 subresources);
+  - release throughput at parity (R8 5–13% slower). Table in TEXTURE-NUKE.md.
+- Tests:
+  - ctest 18/19 (policy: 3 findings after the owner-requested local excludes; checker unchanged);
+  - wombatvi-gpu lib 501/0/42;
+  - formats (native-bc7) 55/0/7;
+  - clippy: no new warnings.
+- Bundle `target/texture-nuke-native-20261209-173043796`: exe FBF69F83CAF9E3178DE6F5940A46A79A1387460340DB3801C6F5D026EF1BA2F0, descriptor DLL 0498241CA926D057652E417206F87D25099E54CD119600031D0F4E8BAA9FD71D, diag DLL 3C66E169…; `-Check` 0, `--help` 0; licence files now shipped.
+- Not run in game. Owner A/B (same scene, same settings; only the detile switch differs):
+
+```powershell
+$bundle = '.\target\texture-nuke-native-20261209-173043796'
+$game = 'X:\path\to\game.exe'
+$settings = @{ Game = $game; Resolution = '1440'; Dlss = 'balanced'; FrameGen = $false
+    Preload = 'FRAN'; PreloadCache = 'FRAN'; RamOffload = 'FRAN'; NoPrepare = $true }
+# A: Fortran detile (default). Log must show fortran_detile="TILL" (B: "FRAN").
+& "$bundle\Launch-WOMBATVI-Experimental.ps1" @settings
+# B: Rust walk.
+& "$bundle\Launch-WOMBATVI-Experimental.ps1" @settings -More @{ VICTORY_FORTRAN_DETILE = '0' }
+```
+
+  Compare SKIN (face/neck/arm patches), PHONE screen and general textures; any difference between A and B is a defect in the new path (bytes are proven equal on fixtures, so report it).
+- PHONE and SKIN are unresolved.
+- Next:
+  - independent hand-derived block-address fixtures (P0.2);
+  - after owner A/B, migrate the remaining `Layout::detile` callers and retire the walk for addressable layouts;
+  - then P0.3.
+- Independent address truth (P0.2), 2026-12-09:
+  - `rta_texture_layout` `independent_standard_swizzle()`: the engine's `SW_64KB_S` 32 bpp addresses equal Microsoft's published standard-swizzle masks (D3D12_TEXTURE_LAYOUT page) for 256,994 elements.
+  - Negative control: `SW_64KB_D` differs at 32,768/65,536.
+  - No public tables exist for other bpp/3D/D/MSAA. The GPU oracle is unavailable (RTX 4070 `StandardSwizzle64KBSupported=0`).
+  - ctest 18/19 (policy only, 3 findings).
+## 2026-12-09 18:15 — TEXTURE.NUKE P0.3 host upload footprints, GPU upload/readback/sample fixture
+
+- Fortran `wombatvi_wtl_upload_check_v1`:
+  - checks the D3D12 `GetCopyableFootprints` result against every guest subresource of the engine layout;
+  - covers rows, width, depth, row bytes vs RowPitch, 512/256 alignment, bounds/overlap, mip/slice range, and stand-in host formats via the native format table;
+  - runs as one call per staging texture in production (`crates/wombatvi-gpu/src/texture.rs`). Misfits are counted (`texture::wtl::UPLOAD_MISFITS`) and logged once per status; the upload is unchanged.
+- Evidence:
+  - Rust `d3d12_footprints_hold_the_guest_subresources` on the real device: 3,536 textures, 68,525 subresources held; 3,536 stand-ins caught.
+  - Native `rta_upload_gpu` (C++ for D3D12; FXC cs_5_0; default ctest; SKIPPED 77 without a device). 9 cases (odd, small BC mips, arrays, cube, volume, linear, 1536-byte offset):
+    - copy readback byte-equal;
+    - HLSL Load equal for RGBA8 on every mip, slice and depth slice;
+    - padding and leading bytes untouched;
+    - tampered footprints refused with the expected status;
+    - shifted-upload negative control detected (24 mismatches).
+- SKIN/PHONE: upload mip and pitch arithmetic is consistent with D3D12 in the tested space, so it is unlikely as the cause there. Two remaining upload-side mechanisms are now logged: stand-in formats (status 8) and "texture not detiled" (early return leaves stale subresources). Hypotheses only.
+- Tests:
+  - ctest 19/20 (policy only, 3 findings);
+  - wombatvi-gpu lib 502/0/42;
+  - one earlier full-suite failure of `watch::tests::faults_that_take_no_lock_tell_the_same`: watch.rs unchanged; passed 5/5 alone and on full rerun; recorded as a parallel-timing flake.
+- Bundle `target/texture-nuke-native-20261209-181024270`: exe D0A3EC5D6CC61F9B9E89C8AD863A06C7C2ECDD19A98BBECE41E7ABD622E163DC, descriptor DLL 753A53D44886F713664B8D009BBC26F36F4AAC0CC87B5B3A242D33090DB175B8; `-Check` 0, `--help` 0. Not run in game.
+- Owner run (supersedes the 17:30 bundle; same A/B plus the new log lines):
+
+```powershell
+$bundle = '.\target\texture-nuke-native-20261209-181024270'
+$game = 'X:\path\to\game.exe'
+$settings = @{ Game = $game; Resolution = '1440'; Dlss = 'balanced'; FrameGen = $false
+    Preload = 'FRAN'; PreloadCache = 'FRAN'; RamOffload = 'FRAN'; NoPrepare = $true }
+& "$bundle\Launch-WOMBATVI-Experimental.ps1" @settings                                        # A: Fortran detile
+& "$bundle\Launch-WOMBATVI-Experimental.ps1" @settings -More @{ VICTORY_FORTRAN_DETILE = '0' }  # B: Rust walk
+```
+
+  In the log of a run that shows SKIN/PHONE, search:
+  - `fortran_detile=` (TILL in A, FRAN in B);
+  - `P0.3: a host upload footprint does not hold its guest subresource` (its `status` and `host_format`);
+  - `texture not detiled`.
+  Absence of these lines is evidence against those mechanisms, not proof of a rendering defect elsewhere.
+- Next:
+  - P0.4: the real SKIN trace;
+  - after the owner A/B, retire the Rust walk and mip/pitch arithmetic;
+  - P0.3 depth/stencil planes still open.
+
+## 2026-12-09 18:27 — TEXTURE.NUKE P0.4 generation gate: a failed detile is not published
+
+- Mechanism (source, `crates/wombatvi-gpu/src/texture.rs`): `detile_into_staging` set `dirty` before detiling; a walk failure returned early with `dirty` still set, so `finish_refresh` → `claim_upload` copied a partly written staging buffer into the host texture (failed and later subresources held the buffer's previous bytes — for a pool piece, another texture's).
+- Fix: `Staging::incomplete`. Failure sets it and clears `dirty`; `claim_published` claims nothing while it is set (submission path) and the record-time path skips `record_upload`. The host texture keeps its last complete generation; a later complete detile publishes (as the first upload if none happened). `DETILE_FAILED` counter; warning text now "texture not detiled: this generation is not uploaded" with the descriptor.
+- Not shown that SKIN/PHONE hit this path. Hypothesis only; no rendering logic changed beyond refusing to publish incomplete data.
+- Tests: `prelude_upload_tests::an_incomplete_generation_is_never_published` new; wombatvi-gpu lib 503/0/42 (exit 0); clippy only the pre-existing host.rs:12567 warning.
+- TEXTURE-NUKE.md: C++23-only wording replaced by the C-family policy (C17/C23 infrastructure, C++ only where D3D12/COM justifies it) in the master table, P0.2, P0.5, P0.6 and the shared gates.
+- Bundle `target/texture-nuke-native-20261209-182642444`: exe 39A4227379EEC8A1BB82712EA84E9D94ACBD6160F9BF9CD5C7EF72587ECA4399, descriptor DLL 753A53D44886F713664B8D009BBC26F36F4AAC0CC87B5B3A242D33090DB175B8 (unchanged), wombatvi_diag.dll 3C66E169486240CE85BEF9CC30B2983F98D45CF034B08AD1D571B15DA226C6B4; `-Check` 0, `--help` 0. Revision 66e1c98 + uncommitted. Not run in game.
+- Owner run: the 18:15 commands with `$bundle = '.\target\texture-nuke-native-20261209-182642444'`; search the log for `texture not detiled: this generation is not uploaded` in addition to the 18:15 lines.
+- Next: P0.5 audit of staging/pool ownership (staging reuse before fence retirement), then P0.6 format/view metadata for stand-ins; P0.4 SKIN trace still owner-gated.

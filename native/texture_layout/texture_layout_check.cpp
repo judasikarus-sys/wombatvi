@@ -253,6 +253,148 @@ static void randomized() {
     CHECK(pairs > 1000 && matched_total > 500);
 }
 
+// TEXTURE.NUKE P0.2: wombatvi_wtl_detile_v1 against the engine's own
+// element addresses (wombatvi_wtl_offset_v1), element by element, with a
+// nonzero destination offset, padded rows and guard bytes that must stay
+// untouched; then its refusals.
+static void detile() {
+    const uint32_t modes[] = {1, 2, 5, 6, 9, 10, 17, 18, 21, 22, 25};
+    const uint32_t shapes[][5] = {{2, 1, 1, 37, 23}, {2, 4, 1, 300, 5}, {2, 8, 4, 64, 64}, {2, 16, 4, 20, 12}, {3, 4, 1, 17, 9}};
+    int copied = 0, unaddressed = 0;
+    std::mt19937_64 rng(0xde711e);
+    for (uint32_t mode : modes) {
+        for (const auto &s : shapes) {
+            const uint32_t depth = s[0] == 3 ? 5 : 3;
+            wtl_desc d = desc(s[0], s[3], s[4], depth, 3, s[1], s[2], mode);
+            wtl_layout l;
+            if (wombatvi_wtl_layout_v1(&d, &l) != WTL_OK) continue;
+            std::vector<uint8_t> src(l.size);
+            for (auto &b : src) b = static_cast<uint8_t>(rng() >> 56);
+            const uint32_t slices = s[0] == 3 ? 1 : l.slices;
+            for (uint32_t mip = 0; mip < l.mips; ++mip) {
+                const wtl_mip &m = l.mip[mip];
+                const int64_t n = d.element_bytes, row = m.width * n + 12;
+                const int64_t slice_bytes = (m.height - 1) * row + m.width * n, plane = slice_bytes + 8;
+                const int64_t need = (m.depth - 1) * plane + slice_bytes;
+                for (uint32_t slice = 0; slice < slices; ++slice) {
+                    const int64_t lead = 16, guard = 32;
+                    std::vector<uint8_t> dst(lead + need + guard, 0xa5);
+                    const int32_t rc = wombatvi_wtl_detile_v1(&l, int32_t(mip), int32_t(slice), src.data(), int64_t(src.size()),
+                                                              dst.data() + lead, need, row, plane);
+                    if (l.pattern == -1) {
+                        CHECK(rc == WTL_UNSUPPORTED);
+                        ++unaddressed;
+                        continue;
+                    }
+                    CHECK(rc == WTL_OK);
+                    if (rc != WTL_OK) continue;
+                    ++copied;
+                    for (int64_t i = 0; i < lead; ++i) CHECK(dst[i] == 0xa5);
+                    for (int64_t i = 0; i < guard; ++i) CHECK(dst[lead + need + i] == 0xa5);
+                    for (uint32_t z = 0; z < m.depth; ++z)
+                        for (uint32_t y = 0; y < m.height; ++y) {
+                            const int64_t at_row = lead + z * plane + y * row;
+                            const int64_t end = lead + z * plane + slice_bytes + (z + 1 < m.depth ? plane - slice_bytes : guard);
+                            for (int64_t i = m.width * n; i < row && at_row + i < end; ++i)
+                                CHECK(dst[at_row + i] == 0xa5); // row padding untouched
+                            for (uint32_t x = 0; x < m.width; ++x) {
+                                int64_t at = -1;
+                                const uint32_t zz = s[0] == 3 ? z : slice;
+                                if (wombatvi_wtl_offset_v1(&l, int32_t(mip), int32_t(x), int32_t(y), int32_t(zz), &at) != WTL_OK) {
+                                    CHECK(false);
+                                    continue;
+                                }
+                                if (std::memcmp(&dst[at_row + x * n], &src[at], size_t(n)) != 0) {
+                                    std::fprintf(stderr, "detile mode %u mip %u slice %u (%u,%u,%u) differs\n", mode, mip, slice, x, y, z);
+                                    ++failures;
+                                }
+                            }
+                        }
+                }
+                if (l.pattern == -1) continue;
+                // Refusals: short source, short destination, short pitch,
+                // slice and mip outside, negative lengths.
+                std::vector<uint8_t> dst(need);
+                const int64_t tiled = wombatvi_wtl_bytes_from_v1(&l, int32_t(mip));
+                CHECK(wombatvi_wtl_detile_v1(&l, int32_t(mip), 0, src.data(), tiled - 1, dst.data(), need, row, plane) == WTL_CAPACITY);
+                CHECK(wombatvi_wtl_detile_v1(&l, int32_t(mip), 0, src.data(), int64_t(src.size()), dst.data(), need - 1, row, plane) == WTL_CAPACITY);
+                CHECK(wombatvi_wtl_detile_v1(&l, int32_t(mip), 0, src.data(), int64_t(src.size()), dst.data(), need, m.width * n - 1, plane) == WTL_CAPACITY);
+                CHECK(wombatvi_wtl_detile_v1(&l, int32_t(mip), int32_t(slices), src.data(), int64_t(src.size()), dst.data(), need, row, plane) == WTL_INVALID);
+                CHECK(wombatvi_wtl_detile_v1(&l, int32_t(l.mips), 0, src.data(), int64_t(src.size()), dst.data(), need, row, plane) == WTL_INVALID);
+                CHECK(wombatvi_wtl_detile_v1(&l, int32_t(mip), 0, src.data(), -1, dst.data(), need, row, plane) == WTL_INVALID);
+            }
+        }
+    }
+    std::printf("detile: %d subresources equal to element addresses, %d unaddressed refused\n", copied, unaddressed);
+    CHECK(copied > 100);
+}
+
+// TEXTURE.NUKE P0.2: independent truth, not derived from addrlib. Microsoft's
+// D3D12_TEXTURE_LAYOUT reference (64KB standard swizzle) gives, for a 2D
+// 32 bpp format, the interleave masks (MSB left)
+//   xBytesMask = 1010 1010 1000 1111, yMask = 0101 0101 0111 0000,
+//   address = base + pdep(xOffset in bytes, xBytesMask) + pdep(y, yMask),
+// within each 64 KiB page, and pages "laid out in linear order", tiles
+// "arranged in row-major order". Tested: SW_64KB_S (mode 9), 32 bpp, one
+// mip (no tail), widths that are and are not multiples of the 128-texel
+// tile. Inference (not stated there): a tile row holds ceil(width / 128)
+// tiles. Only this bpp is documented; others are not covered here.
+static uint64_t pdep(uint64_t value, uint32_t mask) {
+    uint64_t out = 0;
+    for (int bit = 0; bit < 32; ++bit)
+        if (mask & (1u << bit)) {
+            if (value & 1) out |= uint64_t(1) << bit;
+            value >>= 1;
+        }
+    return out;
+}
+
+static void independent_standard_swizzle() {
+    const uint32_t x_bytes_mask = 0b1010101010001111u, y_mask = 0b0101010101110000u;
+    const uint32_t sizes[][2] = {{128, 128}, {256, 384}, {300, 200}, {1024, 64}, {130, 129}};
+    int checked = 0;
+    for (const auto &s : sizes) {
+        wtl_desc d = desc(2, s[0], s[1], 1, 1, 4, 1, 9);
+        wtl_layout l;
+        CHECK(wombatvi_wtl_layout_v1(&d, &l) == WTL_OK);
+        CHECK(l.alignment == 65536 && l.block[0] == 128 && l.block[1] == 128);
+        const uint64_t tiles_per_row = (s[0] + 127) / 128;
+        for (uint32_t y = 0; y < s[1]; ++y)
+            for (uint32_t x = 0; x < s[0]; ++x) {
+                const uint64_t tile = (y / 128) * tiles_per_row + x / 128;
+                const uint64_t want = tile * 65536 + pdep(uint64_t(x % 128) * 4, x_bytes_mask) + pdep(y % 128, y_mask);
+                int64_t at = -1;
+                CHECK(wombatvi_wtl_offset_v1(&l, 0, int32_t(x), int32_t(y), 0, &at) == WTL_OK);
+                if (uint64_t(at) != want) {
+                    if (failures < 20)
+                        std::fprintf(stderr, "standard swizzle %ux%u (%u,%u): engine %lld, documented %llu\n", s[0], s[1], x, y,
+                                     (long long)at, (unsigned long long)want);
+                    ++failures;
+                } else {
+                    ++checked;
+                }
+            }
+    }
+    // Negative control: the display mode (SW_64KB_D, 10) is another layout,
+    // so the documented standard masks must not describe it.
+    {
+        wtl_desc d = desc(2, 256, 256, 1, 1, 4, 1, 10);
+        wtl_layout l;
+        CHECK(wombatvi_wtl_layout_v1(&d, &l) == WTL_OK);
+        int differ = 0;
+        for (uint32_t y = 0; y < 256; ++y)
+            for (uint32_t x = 0; x < 256; ++x) {
+                const uint64_t want = ((y / 128) * 2 + x / 128) * 65536 + pdep(uint64_t(x % 128) * 4, x_bytes_mask) + pdep(y % 128, y_mask);
+                int64_t at = -1;
+                CHECK(wombatvi_wtl_offset_v1(&l, 0, int32_t(x), int32_t(y), 0, &at) == WTL_OK);
+                differ += uint64_t(at) != want;
+            }
+        CHECK(differ > 0);
+        std::printf("standard swizzle negative control (SW_64KB_D): %d of 65536 addresses differ\n", differ);
+    }
+    std::printf("standard swizzle (documented 32 bpp 64KB masks): %d element addresses equal\n", checked);
+}
+
 int main() {
     if (!wombatvi_wtl_available_v1()) {
         std::puts("texture layout engine not built (WOMBATVI_FORTRAN_LAYOUT=OFF)");
@@ -262,6 +404,8 @@ int main() {
     hand_checked();
     named_plans();
     randomized();
+    detile();
+    independent_standard_swizzle();
     if (failures) std::fprintf(stderr, "%d failures\n", failures);
     else std::puts("texture layout: all checks passed");
     return failures ? 1 : 0;
