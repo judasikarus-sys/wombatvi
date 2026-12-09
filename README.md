@@ -174,11 +174,15 @@ Example:
 
 Adjust the Agility SDK path to match your installation.
 
-Legacy executable names, scripts and internal identifiers may remain during migration to preserve compatibility and reproducible builds.
+The executable is `wombatvi.exe` (`cargo build --release -p wombatvi`), built from `apps/wombatvi` and the `crates/wombatvi-*` crates. Some inherited internal identifiers remain where changing them would change behaviour or invalidate caches (see docs/MIGRATION-STATUS.md, WOMBATVI.REBRAND).
 
 ## Runtime configuration
 
-WOMBATVI currently retains inherited `VICTORY_` environment variables and experimental launcher parameters.
+`WOMBATVI_<NAME>` is the canonical name of every switch; the inherited `VICTORY_<NAME>` stays accepted. When both are set, `WOMBATVI_<NAME>` wins. Values are unchanged (`TILL`/`FRAN`/`FRÅN`, `1`/`0` and the legacy booleans keep their meaning), and the shader cache's key does not depend on which name was used.
+
+Runtime folders: `%LOCALAPPDATA%\WOMBATVI` (caches, saves, logs, mods), `%LOCALAPPDATA%\WOMBATVI-Launcher` (launcher settings) and `%LOCALAPPDATA%\WOMBATVI-Experimental` (the experimental launcher). While only the legacy `victory`, `foxhound` or `FoxhoundExperimental` folder exists, it stays in use; nothing is moved or overwritten.
+
+NVMe texture offloading has no runtime backend; its former `VICTORY_NVME_OFFLOAD` setting was removed from the launchers.
 
 | Environment variable | Purpose |
 |---|---|
@@ -203,7 +207,7 @@ WOMBATVI's on/off switches use `TILL` (on) and `FRAN` (off; `FRÅN` is accepted 
 - Legacy values still work but are not for new configurations: `1`/`0`, `on`/`off`, `true`/`false`, `yes`/`no`.
 - Any other value is rejected: it is reported once (on the console and in the log) and the switch keeps its default.
 
-The same rules are implemented in `victory_formats::switch` (Rust), `native/common/wombat_switch.h` (C/C++) and `scripts/WombatSwitch.ps1` (PowerShell). The launchers write `TILL`/`FRAN` for these switches.
+The same rules are implemented in `wombatvi_formats::switch` (Rust), `native/common/wombat_switch.h` (C/C++) and `scripts/WombatSwitch.ps1` (PowerShell). The launchers write `TILL`/`FRAN` for these switches.
 
 Since WOMBAT.BOOL.2 the inherited upstream `VICTORY_*` on/off switches are read by the same parser, so `FRAN`/`FRÅN` never turn one on and their documented `1`/`0` values keep their meaning. The launchers still write `1`/`0` for them. Fallback behaviour:
 

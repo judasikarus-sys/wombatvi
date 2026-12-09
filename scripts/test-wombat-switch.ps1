@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # WOMBAT.BOOL: tests of scripts/WombatSwitch.ps1 (every accepted and rejected
-# spelling; the same table as victory_formats::switch and
+# spelling; the same table as wombatvi_formats::switch and
 # native/common/wombat_switch.h), and a parse of the scripts that use it.
 # Runs in PowerShell 7 and Windows PowerShell 5.1. Exit 0: all passed.
 $ErrorActionPreference = 'Stop'

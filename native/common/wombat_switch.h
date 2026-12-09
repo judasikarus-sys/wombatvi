@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later
  * WOMBAT.BOOL: the WOMBATVI on/off switch values for native code, as
- * victory_formats::switch reads them (crates/victory-formats/src/switch.rs).
+ * wombatvi_formats::switch reads them (crates/wombatvi-formats/src/switch.rs).
  * Original WOMBATVI code, 2026-12-07. C17 and C++, header only.
  *
  *   TILL                 on   (canonical)

@@ -11,9 +11,9 @@ try {
     rustc +1.98.1 --edition 2024 --crate-name experimental_memory --crate-type rlib --cfg 'feature=\"native-entropy\"' src/lib.rs -o "$out/libexperimental_memory.rlib"
     if ($LASTEXITCODE) { throw 'Native dispatch build failed' }
 
-    $file = '../victory-formats/src/bcpack.rs'
+    $file = '../wombatvi-formats/src/bcpack.rs'
     $reference = Get-Content -Raw -LiteralPath $file
-    $tables = (Resolve-Path -LiteralPath '../victory-formats/src/bcpack-tables.bin').Path
+    $tables = (Resolve-Path -LiteralPath '../wombatvi-formats/src/bcpack-tables.bin').Path
     $include = 'include_bytes!(r"' + $tables + '")'
     $reference = $reference.Replace('include_bytes!("bcpack-tables.bin")', $include)
     $fixtures = (Get-Content -Raw -LiteralPath tests/reference_fixtures.inc).Replace('BUILTIN_BYTES', $include)

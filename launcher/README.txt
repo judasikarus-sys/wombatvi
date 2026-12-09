@@ -1,4 +1,4 @@
-Foxhound (pre-release)
+WOMBATVI (pre-release)
 ======================
 
 A compatibility layer that runs one Xbox Series title on Windows.
@@ -22,12 +22,12 @@ Windows 11, 1440p, Series X profile, DLSS Quality.
 
 Start
 -----
-1. Unpack the .zip anywhere. Keep Foxhound.exe and victory.exe together.
-2. Start Foxhound.exe. Windows may warn about an unknown publisher (the
+1. Unpack the .zip anywhere. Keep WOMBATVI-Launcher.exe and wombatvi.exe together.
+2. Start WOMBATVI-Launcher.exe. Windows may warn about an unknown publisher (the
    programs are not signed): "More info" > "Run anyway". You can build both
    programs yourself from the source instead (see the repository's README).
 3. First start: choose the folder that holds your copy of the title. This is
-   asked once. A shortcut "Foxhound" is put on the desktop.
+   asked once. A shortcut "WOMBATVI" is put on the desktop.
    "Cache folder" (optional): where the translated shaders and compiled
    pipelines are kept (several GB). The default is on drive C:; choose a
    folder on another drive if C: is short of room. They are made again
@@ -38,10 +38,10 @@ Start
    and Windows' GPU scheduling. It shows what it found and what it would
    set, and sets it only if you agree. Measured on one PC (RTX 4070 SUPER
    12 GB, 1440p); for other hardware its choices are rules, not tests.
-   - First time, and after an update of Foxhound: the title's shaders are
+   - First time, and after an update of WOMBATVI: the title's shaders are
      translated behind a loading screen (2 to 5 minutes).
    - Every time: the pipelines earlier runs asked for are compiled (seconds;
-     minutes after an update of Foxhound or of the graphics driver).
+     minutes after an update of WOMBATVI or of the graphics driver).
    - The first time you reach a scene, its pipelines are compiled while you
      play (short hitches). They are remembered; the next start compiles them
      ahead.
@@ -76,10 +76,14 @@ Further switches One NAME=value a line; see the repository's README.
 
 Where things are
 ----------------
-Settings   %LOCALAPPDATA%\foxhound\launcher.ini
-Logs       %LOCALAPPDATA%\foxhound\logs   (attach the newest to a bug report)
-Caches     %LOCALAPPDATA%\victory\cache   (shaders and pipelines; safe to delete)
-Saves      %LOCALAPPDATA%\victory\data
-Controls   %LOCALAPPDATA%\foxhound\controls.txt
+Settings   %LOCALAPPDATA%\WOMBATVI-Launcher\launcher.ini
+Logs       %LOCALAPPDATA%\WOMBATVI-Launcher\logs   (attach the newest to a bug report)
+Caches     %LOCALAPPDATA%\WOMBATVI\cache   (shaders and pipelines; safe to delete)
+Saves      %LOCALAPPDATA%\WOMBATVI\data
+Controls   %LOCALAPPDATA%\WOMBATVI-Launcher\controls.txt
+
+Existing folders of earlier versions (%LOCALAPPDATA%\foxhound for the launcher,
+%LOCALAPPDATA%\victory for caches and saves) stay in use while the new ones
+do not exist; nothing is moved or overwritten.
 
 Known problems are listed in the release notes and the repository's README.

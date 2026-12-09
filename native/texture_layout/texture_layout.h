@@ -29,7 +29,7 @@ enum {
 /* Plan entry status. */
 enum { WTL_MATCHED = 1, WTL_OUTSIDE = 2, WTL_CONFLICT = 3, WTL_SUB_UNSUPPORTED = 4 };
 
-/* One plane, as victory_formats::texture::Desc. dimension 1, 2, 3;
+/* One plane, as wombatvi_formats::texture::Desc. dimension 1, 2, 3;
  * swizzle is addrlib's ADDR_SW_* number. */
 typedef struct wtl_desc {
     uint32_t dimension, width, height, depth, mips, element_bytes, texel_block, samples, swizzle, reserved;

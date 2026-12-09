@@ -20,7 +20,7 @@ param(
     [ValidateRange(1, 16)][int]$RamCacheGB = 16,
     [ValidateSet('Reference', 'Fortran')][string]$RamBackend = 'Reference',
     [switch]$RamStudy,
-    # Start even if victory.exe is older than the last commit to the emulator's source.
+    # Start even if wombatvi.exe is older than the last commit to the emulator's source.
     [switch]$AllowStaleBuild,
     [hashtable]$More = @{}
 )
@@ -33,10 +33,10 @@ $root = if ((Split-Path -Leaf $PSScriptRoot) -ieq 'scripts') {
     $PSScriptRoot
 }
 
-$binary = Join-Path $root 'target/release/victory.exe'
+$binary = Join-Path $root 'target/release/wombatvi.exe'
 $dll = Join-Path $root 'target/release/fox_bc7_entropy.dll'
 $agility = Join-Path $root 'target/release/D3D12/D3D12Core.dll'
-$play = Join-Path $root 'scripts/play-foxhound.ps1'
+$play = Join-Path $root 'scripts/play-wombatvi.ps1'
 
 Write-Host '========================================'
 Write-Host ' WOMBATVI | Native Experimental'
@@ -58,17 +58,21 @@ if (Test-Path -LiteralPath (Join-Path $root '.git')) {
     if (-not $LASTEXITCODE -and $sourceTime) {
         $sourceDate = [DateTimeOffset]::FromUnixTimeSeconds([long]$sourceTime).LocalDateTime
         if ($binaryItem.LastWriteTime -lt $sourceDate) {
-            $stale = "victory.exe ({0:yyyy-MM-dd HH:mm}) is older than the last commit to the emulator's source ({1:yyyy-MM-dd HH:mm}): rebuild it (cargo build --release) or pass -AllowStaleBuild" -f $binaryItem.LastWriteTime, $sourceDate
+            $stale = "wombatvi.exe ({0:yyyy-MM-dd HH:mm}) is older than the last commit to the emulator's source ({1:yyyy-MM-dd HH:mm}): rebuild it (cargo build --release) or pass -AllowStaleBuild" -f $binaryItem.LastWriteTime, $sourceDate
             if ($AllowStaleBuild) { Write-Warning $stale } else { throw $stale }
         }
     }
     foreach ($native in $dll, (Join-Path $root 'target/release/wombatvi_descriptor_live.dll')) {
         if ((Test-Path -LiteralPath $native) -and (Get-Item -LiteralPath $native).LastWriteTime -gt $binaryItem.LastWriteTime) {
-            Write-Host "Note: $(Split-Path -Leaf $native) is newer than victory.exe (fine unless its interface changed; the run logs both hashes)"
+            Write-Host "Note: $(Split-Path -Leaf $native) is newer than wombatvi.exe (fine unless its interface changed; the run logs both hashes)"
         }
     }
 }
-$runtime = Join-Path $env:LOCALAPPDATA 'FoxhoundExperimental'
+# The experimental runtime folder: WOMBATVI-Experimental, or the legacy FoxhoundExperimental while only
+# that one exists (its saves, caches and logs stay in use; nothing is moved).
+$runtime = Join-Path $env:LOCALAPPDATA 'WOMBATVI-Experimental'
+$legacyRuntime = Join-Path $env:LOCALAPPDATA 'FoxhoundExperimental'
+if (-not (Test-Path -LiteralPath $runtime -PathType Container) -and (Test-Path -LiteralPath $legacyRuntime -PathType Container)) { $runtime = $legacyRuntime }
 # WOMBAT.BOOL: on/off parameters take TILL or FRAN (FRÅN; legacy On/Off still
 # accepted), and WOMBATVI's switches are given TILL or FRAN. Upstream
 # switches below (VICTORY_THIN, VICTORY_TEXTURE_NO_WAIT, ...) keep the 1/0
@@ -125,7 +129,6 @@ if ($RamStudy -or $ramOn) {
     # Not read by the current runtime; kept so logs record the intended setting.
     $overrides.VICTORY_RAM_PREFETCH = 'FRAN'
     $overrides.VICTORY_DSTORAGE_WORKERS = '12'
-    $overrides.VICTORY_NVME_OFFLOAD = 'FRAN'
     $overrides.VICTORY_THIN = '1'
     $overrides.VICTORY_THIN_BAKE = '2'
     $overrides.VICTORY_TEXTURE_NO_WAIT = '0'
@@ -144,10 +147,11 @@ foreach ($entry in $More.GetEnumerator()) {
 }
 
 $saved = @{}
-Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | ForEach-Object { $saved[$_.Name] = $_.Value }
+# Both namespaces: WOMBATVI_* (canonical, wins in the executable) and the legacy VICTORY_*.
+Get-ChildItem Env:VICTORY_*, Env:WOMBATVI_* -ErrorAction SilentlyContinue | ForEach-Object { $saved[$_.Name] = $_.Value }
 $savedLocal = $env:LOCALAPPDATA
 try {
-    Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
+    Get-ChildItem Env:VICTORY_*, Env:WOMBATVI_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
     $env:LOCALAPPDATA = $runtime
     $env:VICTORY_GAME_DIR = $gameDir
     $env:VICTORY_DATA_DIR = Join-Path $runtime 'saves'
@@ -161,6 +165,6 @@ try {
     }
 } finally {
     $env:LOCALAPPDATA = $savedLocal
-    Get-ChildItem Env:VICTORY_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
+    Get-ChildItem Env:VICTORY_*, Env:WOMBATVI_* -ErrorAction SilentlyContinue | ForEach-Object { Remove-Item -LiteralPath "Env:$($_.Name)" }
     foreach ($key in $saved.Keys) { Set-Item -LiteralPath "Env:$key" -Value $saved[$key] }
 }

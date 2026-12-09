@@ -1,7 +1,7 @@
 # Patch A — BCPack BC7 experiments
 
 - `native/bc7_entropy.cpp` decodes entropy records. The scheduler preserves lane order and the shared eight-byte limit per round. Window lookup and reciprocal arithmetic reduce work inside each rANS step.
-- `native/bc7_blocks.cpp` reconstructs endpoints and indices using the dictionary and a 256-block history, then packs standard BC7 blocks. It follows the format constants and behavior in Foxhound's `crates/victory-formats/src/bcpack.rs`.
+- `native/bc7_blocks.cpp` reconstructs endpoints and indices using the dictionary and a 256-block history, then packs standard BC7 blocks. It follows the format constants and behavior in Foxhound's `crates/wombatvi-formats/src/bcpack.rs`.
 - `native/memory.c` provides the combined C ABI in `native/bc7_decode.h`. It borrows caller-provided input, output, tables, and reusable scratch. This avoids cross-language allocation and extra copies at the ABI.
 - `native/resources.cpp` and `native/cache_analytics.f90` implement the same endpoint batch kernel. GNU x64 C++ builds select AVX2 at runtime and use scalar code otherwise. Fortran uses ISO_C_BINDING with bounded integer arithmetic and explicit 16-bit wrapping. The main C++ decoder performs its own endpoint and index reconstruction in block order.
 - `native/resource_admin.asm` implements the optional per-worker statistics ABI in `native/bc7_stats.h` using GNU assembler syntax and the Windows x86-64 calling convention. Callers own the counters and can aggregate them after workers stop. The Pascal and Fortran statistics implementations are archived under `archive/`.

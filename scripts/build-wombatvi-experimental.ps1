@@ -112,7 +112,7 @@ try {
         if ($present -ne $check[0]) { throw "$($check[1]).dll: $($check[3]) $(if ($check[0]) { 'missing' } else { 'present but not requested' })." }
     }
     Write-Output "Native DLLs validated: Fortran RAM $(if ($fortranRamOn) { 'ON' } else { 'OFF' }), texture scheduler $(if ($schedulerOn) { 'ON' } else { 'OFF' }), Fortran layout $(if ($fortranLayoutOn) { 'ON' } else { 'OFF' })."
-    # victory.exe loads these DLLs (raw-dylib); ship them with their GCC runtimes.
+    # wombatvi.exe loads these DLLs (raw-dylib); ship them with their GCC runtimes.
     foreach ($dll in $shipped) {
         Copy-Item -LiteralPath $dll -Destination $bin
         $imports = & $objdump -p $dll
@@ -132,19 +132,19 @@ try {
     # The diagnostics bundle keeps the production features (same code paths;
     # hybrid preload stays off at run time) and adds `diagnostics`.
     $features = if ($Diagnostics) { 'native-bc7,hybrid-preload,diagnostics' } else { 'native-bc7,hybrid-preload' }
-    cargo build --offline --locked --release --target-dir $build -p victory --features $features
-    if ($LASTEXITCODE) { throw 'Foxhound release build failed.' }
+    cargo build --offline --locked --release --target-dir $build -p wombatvi --features $features
+    if ($LASTEXITCODE) { throw 'WOMBATVI release build failed.' }
 } finally {
     Pop-Location
 }
-Copy-Item -LiteralPath (Join-Path $build 'release/victory.exe') -Destination $bin
+Copy-Item -LiteralPath (Join-Path $build 'release/wombatvi.exe') -Destination $bin
 foreach ($file in @($core, $license)) {
     $destination = Join-Path (Join-Path $bin 'D3D12') (Split-Path -Leaf $file)
     if ((Get-Item -LiteralPath $file).FullName -ne $destination) {
         Copy-Item -LiteralPath $file -Destination $destination
     }
 }
-Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'play-foxhound.ps1') -Destination (Join-Path $bundle 'scripts')
+Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'play-wombatvi.ps1') -Destination (Join-Path $bundle 'scripts')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'WombatSwitch.ps1') -Destination (Join-Path $bundle 'scripts')
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Launch-WOMBATVI-Experimental.ps1') -Destination (Join-Path $bundle 'Launch-WOMBATVI-Experimental.ps1')
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD_PARTY_NOTICES.md') -Destination $bundle

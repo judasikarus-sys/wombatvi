@@ -98,8 +98,8 @@ int main(void) {
         EXPECT(check_text("src/table.rs", src) == 0, "short constant table");
     }
 
-    EXPECT(policy_is_exception("crates/victory-formats/src/bcpack-tables.bin"), "exception");
-    EXPECT(!policy_is_exception("crates/victory-formats/src/other.bin"), "not an exception");
+    EXPECT(policy_is_exception("crates/wombatvi-formats/src/bcpack-tables.bin"), "exception");
+    EXPECT(!policy_is_exception("crates/wombatvi-formats/src/other.bin"), "not an exception");
 
     if (failures) {
         fprintf(stderr, "%d policy test(s) failed\n", failures);

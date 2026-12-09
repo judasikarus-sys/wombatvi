@@ -617,3 +617,69 @@ Next action: a release rebuild including these changes, then the run log's ident
   - The root native tree in target/licence-check (scheduler and DXR probe on) built; ctest 13/14 passed.
   - wombatvi_policy_repository FAILED. Pre-existing stray root files "N" (2026-12-03) and one starting "h -LiteralPath $Path -Algorithm SHA256).Hash)" are not on the allowlist. Not deleted; that needs owner approval.
 - Next: the owner reviews the diff and decides on the stray root files. README's licensing section names only "AGPL-3.0-only" components; updating it is optional and was not done. Nothing committed.
+
+## P0.TRIPLE.FIX (2026-12-08)
+- Bundle target/p0-triple-fix (build dir target/p0-triple-fix-build), revision 8c411bb. victory.exe 79150CB3…32AE; wombatvi_descriptor_live.dll 2E5584F1…8FE0. Launcher -Check resolves to the bundle exe; production target/release unchanged (440860CA…). Report: target/p0-triple-fix/P0-TRIPLE-FIX-REPORT.md.
+- 0x1C8 and 0x218: NOT implemented.
+  - 0x218's outer 96-byte layout is known from the run logs; the record, metadata and register-state formats are not. No dumps exist.
+  - The repo's evidence (device.rs notes, 2026-12-08 log) shows both methods called at startup only. 0x218 is almost always followed by a successful usual creation. The play-time drops (~320–350 a frame beyond intentional RT) cannot be attributed to them.
+  - Next: an owner run with VICTORY_DUMP_UNKNOWN_PIPELINES.
+- CBV alignment: no new code.
+  - Root CBVs (fill_scratch) and table CBVs (P0.CBV.ALIGN, 8c411bb) are already aligned, zero-padded copies of the exact guest bytes. GPU-written sources block the submission until their bytes are back.
+  - The warning comes from the eager persistent-slot mirror, which the per-draw path replaces before any read. The gap remains only for the DESC.5BCD guest map (off by default).
+- Tests:
+  - native ctest 7/7;
+  - victory-shader 304/0/4 ignored, with VICTORY_DXIL pointing at DXC 1.10 (4 failed first with the SDK validator 1.5);
+  - victory-gpu lib 494/0/42 ignored;
+  - wave64 GPU fixtures pass.
+  - Marker stripping equals the 01e3fb8 sources. Cargo.lock (8c411bb) changes the translator fingerprint once.
+- NVMe offload: no runtime code reads VICTORY_NVME_OFFLOAD.
+- Not done: no gameplay run, no FPS measured, nothing committed. Phone and skin NOT fixed.
+- Next: the owner runs the bundle (command in the report), optionally with the pipeline dump folder.
+
+## WOMBATVI.P0.PHONE — evidence review (2026-12-08; no code changed)
+- Newest run foxhound-20261208-014243.log: p0-triple-fix bundle (79150CB3…), about 70 s, VICTORY_WAVE_WIDE=0. No frame capture of the phone exists in any run; the phone-diag runs of 12-07 are 70–77 KB.
+- Finding (config regression): since 00:48 every run sets VICTORY_WAVE_WIDE=0. That refuses 2cc4c197ee29e291, 369cbe906ea72764, 5dc3b25986622949 and 6f225b641c5b0708 (the water's tiled light) in addition to 6b82bc7d22016cb5; their dispatches are dropped. With the switch unset only 6b82 is refused. The switch is not the experimental wave64 scope (WOMBATVI_WAVE64_NATIVE).
+- The "texture picked by index changed after its upload" warnings are remaps caught by rechecks (delayed availability; matches the arm corruption clearing after streaming).
+- Phone: the black screen predates WAVE_WIDE=0, so that switch is not the cause. Known facts, all from before this pass:
+  - opt13: the screen's target was drawn and shown at a low (reachable) slot, yet nothing sampled it;
+  - the screen's emissive table entry was 0.55 against thousands for sunlit entries;
+  - the exposure value is GPU-written.
+  - None of this identifies the pass. No code-level evidence links 0x1C8/0x218 or the CBV warning to the phone.
+- Next: an owner run of a diagnostics build of current source, with the capture key pressed while the phone shows, and without VICTORY_WAVE_WIDE=0. Optional A/B: WOMBATVI_WAVE64_NATIVE=6b82bc7d22016cb5, the only compute shader refused in every phone-black run.
+
+## WOMBATVI.REBRAND (2026-12-08)
+Visible branding, executable/workspace names and the runtime configuration namespace. No rendering, translation or GPU-synchronization logic changed.
+
+- Window caption: `WOMBATVI | <fps> fps <ms> ms/frame <draws> draws/frame` (title's own caption no longer prefixed); own window class/title WOMBATVI. Diagnostic prefixes `VIctory:` → `WOMBATVI:`.
+- Workspace: `apps/victory` → `apps/wombatvi` (package and binary `wombatvi`, so `wombatvi.exe`); `crates/victory-*` → `crates/wombatvi-*`; manifests, imports, Cargo.lock, scripts, launcher, native policy table and docs-in-code updated. Upstream attribution lines (DexNom/VIctory paths etc.) left as written.
+- Shader cache preserved: `crates/wombatvi-gpu/build.rs` `legacy_names`/`legacy_lock` hash the inputs under their old names (crate tokens, `apps/wombatvi/`, Cargo.lock package order). VICTORY_TRANSLATOR stays c58847bece7ebd913e005aa922a1724b02471c33fe3082a0189605cc72f250c7 (verified in target/rebrand and the release bundle). VICTORY_WAVE64_NATIVE changed (clippy fixes in wave64_native.rs); it keys only shaders listed in WOMBATVI_WAVE64_NATIVE (off by default).
+- Env: `apps/wombatvi/src/env_alias.rs` copies every `WOMBATVI_<NAME>` over `VICTORY_<NAME>` at the start of `main` (also into the UCRT environment), so canonical wins, legacy alone still works, values (TILL/FRAN/FRÅN, 1/0) unchanged and cache keys identical. Launchers save/clear/restore both namespaces.
+- Folders (never moved/overwritten): `%LOCALAPPDATA%\WOMBATVI` (else legacy `victory` while only it exists; `wombatvi-core::config::app_dir`, also mods), launcher settings `WOMBATVI-Launcher` (else `foxhound`), experimental runtime `WOMBATVI-Experimental` (else `FoxhoundExperimental`). Config file `wombatvi.toml`, else `victory.toml`.
+- Scripts: `scripts/play-foxhound.ps1` → `scripts/play-wombatvi.ps1` (logs `wombatvi-*.log`), `Play-VIctory.cmd` → `Play-WOMBATVI.cmd`, GUI launcher → `WOMBATVI-Launcher.exe`, package `target\wombatvi-windows-x64`. Bug template updated. CI unchanged (crate-name independent).
+- NVMe: `VICTORY_NVME_OFFLOAD` removed from both launchers (no runtime reader).
+- Kept on purpose:
+  - `VICTORY_*` reader names and the `VICTORY_TRANSLATOR`/`VICTORY_WAVE64_NATIVE` build constants (cache keys);
+  - DXIL metadata ident and D3DCompile source name `victory` (shader bytes);
+  - DXGI adapter text `VIctory console GPU`, gameinput id `victory` (guest-visible);
+  - Streamline engine version `VIctory 0.1` (DLSS);
+  - `foxhound-*-v1` preload-cache domains;
+  - `victory.example.toml`;
+  - `target/foxhound-experimental` default bundle path;
+  - fixture names;
+  - upstream attribution and issue references;
+  - historical docs.
+
+Tests (this pass):
+- cargo clippy --workspace --all-targets (also --all-features) -D warnings: clean.
+- wombatvi 20 + census 2 + env_alias 3 (legacy only / canonical only / canonical wins); wombatvi-core 14 (incl. app_dir fallback); wombatvi-hle 181/0/2; wombatvi-loader 50/0; wombatvi-shader --features host (DXC 1.10, Agility 620) 304/0/4; wombatvi-gpu --features native-dxr-test 494/0/42 three times.
+- Intermittent failures, each passed on rerun:
+  - one wombatvi-gpu run failed descriptor::tests::records_copied_as_bytes_are_made_at_the_next_sync once in four (passes alone);
+  - crash::tests::memory_at_names_what_an_access_hit failed once under the parallel workspace run (address reused by another test).
+- Native ctest: all pass except wombatvi_policy_repository. It fails only on files that were already there before this pass:
+  - tracked junk `N` and `h -LiteralPath $Path -Algorithm SHA256).Hash)…` (in HEAD);
+  - untracked `*.wave64-backup`, `*.graph-backup` and `*.trace-backup` files, and the stray `victory-shadersrcemitlower.rs'; …` file.
+  - Removing them needs owner approval.
+- Release bundle target/wombatvi-rebrand: wombatvi.exe 350BBD64531EA6A5F9BC058ADF0A6DA2B31A5D0C961EFCCD52BD6AED13FB1A72; launcher -Check OK, falls back to the existing FoxhoundExperimental runtime. GUI launcher compiles (target\launcher\WOMBATVI-Launcher.exe).
+- Not run: gameplay, FPS.
+- Next: owner gameplay check with the bundle; promote to main only after that.

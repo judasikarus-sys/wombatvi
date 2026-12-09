@@ -1,8 +1,8 @@
-# Runs the victory-gpu and victory-shader tests on Shader Model 6.6 on Windows 10:
+# Runs the wombatvi-gpu and wombatvi-shader tests on Shader Model 6.6 on Windows 10:
 # the test executables export D3D12SDKVersion/D3D12SDKPath (the existing
 # WOMBATVI_DXR_TEST_AGILITY / WOMBATVI_DESC_SHADER_TEST_AGILITY switches, 620 only)
 # and load D3D12Core.dll from target\debug\deps\D3D12. Only these two packages:
-# with the switches set, victory.exe would define the same exports twice.
+# with the switches set, wombatvi.exe would define the same exports twice.
 # Also builds the native DLLs the tests load (raw-dylib) and puts them on PATH.
 [CmdletBinding()]
 param(
@@ -63,17 +63,17 @@ try {
     try {
         $env:WOMBATVI_DESC_SHADER_TEST_AGILITY = '620'
         $log = Join-Path $LogDir "test-sm66-shader-$stamp.log"
-        Invoke-CargoLogged $log 'test -p victory-shader --lib --locked --no-fail-fast'
-        if ($LASTEXITCODE) { $failed += 'victory-shader' }
-        Write-Output "victory-shader: $((Select-String -LiteralPath $log -Pattern '^test result').Line) ($log)"
+        Invoke-CargoLogged $log 'test -p wombatvi-shader --lib --locked --no-fail-fast'
+        if ($LASTEXITCODE) { $failed += 'wombatvi-shader' }
+        Write-Output "wombatvi-shader: $((Select-String -LiteralPath $log -Pattern '^test result').Line) ($log)"
         Remove-Item Env:WOMBATVI_DESC_SHADER_TEST_AGILITY
 
         # The DXR scene tests need WOMBATVI_DXR=1 and run on their own.
         $env:WOMBATVI_DXR_TEST_AGILITY = '620'
         $log = Join-Path $LogDir "test-sm66-gpu-$stamp.log"
-        Invoke-CargoLogged $log 'test -p victory-gpu --lib --features native-dxr-test --locked --no-fail-fast -- --skip host::dxr_test'
-        if ($LASTEXITCODE) { $failed += 'victory-gpu' }
-        Write-Output "victory-gpu: $((Select-String -LiteralPath $log -Pattern '^test result').Line) ($log)"
+        Invoke-CargoLogged $log 'test -p wombatvi-gpu --lib --features native-dxr-test --locked --no-fail-fast -- --skip host::dxr_test'
+        if ($LASTEXITCODE) { $failed += 'wombatvi-gpu' }
+        Write-Output "wombatvi-gpu: $((Select-String -LiteralPath $log -Pattern '^test result').Line) ($log)"
     } finally {
         Pop-Location
     }

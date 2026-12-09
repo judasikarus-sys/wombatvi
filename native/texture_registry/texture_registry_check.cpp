@@ -248,7 +248,7 @@ static void concurrent() {
 static void contended() {
     // Win32 threads, as the host's (Rust's) are. (This program passed with
     // either lock; the deadlock showed only in the Rust process, which
-    // victory-gpu's the_texture_registry_takes_concurrent_host_threads
+    // wombatvi-gpu's the_texture_registry_takes_concurrent_host_threads
     // checks. Kept as a correctness check of the lock's contract.)
     struct Work {
         wombatvi_texreg *r;

@@ -2,11 +2,11 @@
 #
 # Windows 10's built-in Direct3D 12 stops at Shader Model 6.5 and refuses the root signatures with directly
 # indexed descriptor heaps that every translated shader uses ("Unsupported bit-flag set (root signature flags
-# c00)"). victory.exe exports D3D12SDKVersion and D3D12SDKPath (apps\victory\src\agility.rs), so Direct3D 12
+# c00)"). wombatvi.exe exports D3D12SDKVersion and D3D12SDKPath (apps\wombatvi\src\agility.rs), so Direct3D 12
 # loads a newer runtime from a D3D12 folder beside it when there is one. Windows 11 needs none of this.
 #
 #   .\scripts\get-d3d12.ps1                 into agility\D3D12 (git-ignored; build-launcher.ps1 -Package copies it)
-#   .\scripts\get-d3d12.ps1 -Dir <folder>   into <folder>\D3D12, e.g. the folder of your victory.exe
+#   .\scripts\get-d3d12.ps1 -Dir <folder>   into <folder>\D3D12, e.g. the folder of your wombatvi.exe
 #
 # The package comes from nuget.org (Microsoft.Direct3D.D3D12, about 20 MB); the DLL is kept only when it is
 # validly signed by Microsoft. The version must match D3D12SDKVersion in agility.rs (1.620.x = 620).

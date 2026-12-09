@@ -1,6 +1,6 @@
 /* SPDX-License-Identifier: AGPL-3.0-or-later
  * WOMBAT.BOOL: every spelling wombat_switch_parse accepts or rejects (the
- * same table as victory_formats::switch's tests). Original WOMBATVI code. */
+ * same table as wombatvi_formats::switch's tests). Original WOMBATVI code. */
 #include "wombat_switch.h"
 
 #include <stdio.h>

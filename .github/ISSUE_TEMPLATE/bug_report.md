@@ -1,6 +1,6 @@
 ---
 name: Bug report
-about: A fault, crash or slowdown in foxhound
+about: A fault, crash or slowdown in WOMBATVI
 ---
 
 <!--
@@ -11,12 +11,12 @@ Before you post:
   Posts that name download sites, release groups or link to game files are deleted.
 -->
 
-**foxhound version:**
+**WOMBATVI version (commit or release):**
 
 **GPU / CPU / RAM / Windows:**
 
-**Launcher settings (resolution, DLSS, Frame Generation, VRAM limit):**
+**Launcher settings (resolution, DLSS, Frame Generation, VRAM limit) and any WOMBATVI_* / VICTORY_* switches set:**
 
 **What happens, and when:**
 
-**Log** (the newest file in `%LOCALAPPDATA%\foxhound\logs`, game folder replaced with `<game>`):
+**Log** (the newest file in `%LOCALAPPDATA%\WOMBATVI-Launcher\logs`, `%LOCALAPPDATA%\WOMBATVI\logs` or `%LOCALAPPDATA%\WOMBATVI-Experimental\WOMBATVI\logs`; with an older install the legacy `foxhound`, `victory` or `FoxhoundExperimental\victory` folders; game folder replaced with `<game>`):

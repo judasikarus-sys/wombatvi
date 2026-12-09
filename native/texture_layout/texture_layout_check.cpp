@@ -2,7 +2,7 @@
 // Test vectors from crates/victory-formats/src/texture.rs (upstream,
 // GPL-3.0-or-later; addrlib-derived, MIT notice in texture_layout.f90).
 // RT.A5: unit tests of the Fortran layout engine. Layouts and element
-// addresses against AMD addrlib (the vectors of victory-formats'
+// addresses against AMD addrlib (the vectors of wombatvi-formats'
 // `layouts_match_addrlib`, hand-checked tail and volume addresses), then
 // named alias plans, then a randomized check that every MATCHED plan entry
 // is element-for-element identical and every OUTSIDE one disjoint, using

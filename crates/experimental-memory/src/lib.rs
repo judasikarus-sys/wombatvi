@@ -1,6 +1,6 @@
-/// On/off switches; the same file as `victory_formats::switch`, which this
+/// On/off switches; the same file as `wombatvi_formats::switch`, which this
 /// crate cannot depend on.
-#[path = "../../victory-formats/src/switch.rs"]
+#[path = "../../wombatvi-formats/src/switch.rs"]
 pub mod switch;
 
 /// Reads the decoder switch once when configuring a caller.

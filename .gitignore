@@ -91,7 +91,7 @@
 *.spv
 
 # Permitted BCPack format constant tables
-!/crates/victory-formats/src/bcpack-tables.bin
+!/crates/wombatvi-formats/src/bcpack-tables.bin
 
 # Audio and video assets
 *.wav

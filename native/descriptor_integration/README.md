@@ -23,7 +23,7 @@ ctest --test-dir target/desc-native -R '^desc5a_(query|allocator)$' --no-tests=e
 
 Check each command's exit status. The DLL is in
 `target/desc-native/native/descriptor_integration/wombatvi_descriptor_live.dll`.
-Package it next to each newly built `victory.exe` or Windows x64 MSVC GPU test
+Package it next to each newly built `wombatvi.exe` or Windows x64 MSVC GPU test
 executable, with its required UCRT64 runtime DLLs (or UCRT64 on PATH). This is
 now a mandatory runtime dependency even when the old Cargo feature is absent.
 Existing release binaries and launchers are not automatically updated by the

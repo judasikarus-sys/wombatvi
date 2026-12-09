@@ -30,7 +30,7 @@ static const struct {
     const char *path;
     const char *reason;
 } EXCEPTIONS[] = {
-    {"crates/victory-formats/src/bcpack-tables.bin",
+    {"crates/wombatvi-formats/src/bcpack-tables.bin",
      "the BCPack format's constant tables: nothing decodes without them and they cannot be "
      "derived (owner's decision, 2026-11-23; docs/asset-policy.md)"},
 };

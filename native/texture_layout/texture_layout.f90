@@ -17,7 +17,7 @@
 ! EXPRESS OR IMPLIED.
 !
 ! RT.A3.F: guest texture layout engine (GFX10 addrlib placement, as
-! verified in crates/victory-formats/src/texture.rs `Layout`), subresource
+! verified in crates/wombatvi-formats/src/texture.rs `Layout`), subresource
 ! footprints, overlap analysis and exact subresource matching for alias
 ! copy plans. Deterministic integer computation only: no I/O, no runtime
 ! library calls, no allocation. C ABI in texture_layout.h.

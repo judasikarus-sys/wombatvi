@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-or-later
 // Test-only reference. find_in_slice/find_free_run copied from inherited
-// victory-gpu/src/descriptor/host.rs, commit 21d67e400e52e0cb32ae7520d61148796cfa2c27.
+// wombatvi-gpu/src/descriptor/host.rs, commit 21d67e400e52e0cb32ae7520d61148796cfa2c27.
 // Retain the upstream license and attribution; no production Rust added.
 fn find_in_slice(slice: &[bool], n: usize) -> Option<usize> {
     let mut i = 0;

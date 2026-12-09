@@ -1,7 +1,7 @@
 <!-- SPDX-License-Identifier: GPL-3.0-or-later -->
 # WOMBATVI DESC.1 - isolated native descriptor allocator
 
-Source reference: `crates/victory-gpu/src/descriptor/host.rs`, audited at
+Source reference: `crates/wombatvi-gpu/src/descriptor/host.rs`, audited at
 `21d67e400e52e0cb32ae7520d61148796cfa2c27`, SHA256
 `B43822459532B27416C1C64DB44007DD4B60A3138EFD4608466123A7FE5A79BF`.
 The reference Rust search functions retain their inherited licensing; preserve

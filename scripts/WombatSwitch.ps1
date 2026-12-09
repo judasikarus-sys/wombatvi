@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 # WOMBAT.BOOL: WOMBATVI on/off switch values for PowerShell, as
-# victory_formats::switch and native/common/wombat_switch.h read them.
+# wombatvi_formats::switch and native/common/wombat_switch.h read them.
 # Original WOMBATVI code, 2026-12-07. Dot-source it.
 #
 #   TILL                on  (canonical; what launchers write)
