@@ -1535,3 +1535,9 @@ $settings = @{ Game = $game; Resolution = '1440'; Dlss = 'balanced'; FrameGen = 
 - Bundle `target/texture-nuke-native-20261209-182642444`: exe 39A4227379EEC8A1BB82712EA84E9D94ACBD6160F9BF9CD5C7EF72587ECA4399, descriptor DLL 753A53D44886F713664B8D009BBC26F36F4AAC0CC87B5B3A242D33090DB175B8 (unchanged), wombatvi_diag.dll 3C66E169486240CE85BEF9CC30B2983F98D45CF034B08AD1D571B15DA226C6B4; `-Check` 0, `--help` 0. Revision 66e1c98 + uncommitted. Not run in game.
 - Owner run: the 18:15 commands with `$bundle = '.\target\texture-nuke-native-20261209-182642444'`; search the log for `texture not detiled: this generation is not uploaded` in addition to the 18:15 lines.
 - Next: P0.5 audit of staging/pool ownership (staging reuse before fence retirement), then P0.6 format/view metadata for stand-ins; P0.4 SKIN trace still owner-gated.
+
+## 2026-12-09 — CI clippy (`-D warnings`) fix
+
+- CI failed on `clippy::manual_dangling_ptr` at `crates/wombatvi-gpu/src/host.rs:12567`: `PCWSTR(1 as *const u16)` is `MAKEINTRESOURCEW(1)` (the icon resource id), not a dangling pointer; now `PCWSTR(std::ptr::without_provenance::<u16>(1))`, same value.
+- Also `-D warnings`: unequal hex digit groups in a test seed (`layout_engine.rs`, `0x0b0a_7e5f_f007`; the random inputs of `d3d12_footprints_hold_the_guest_subresources` changed, still passes).
+- `cargo clippy --workspace --all-targets -- -D warnings`: exit 0. wombatvi-gpu lib: 503/0/42 on rerun; one full-run failure of `watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view` (watch.rs unchanged; 5/5 alone, full rerun passes) — second watch-test parallel-timing flake, recorded, not fixed.

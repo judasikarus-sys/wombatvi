@@ -12564,7 +12564,8 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
         let icon = |w: SYSTEM_METRICS_INDEX, h: SYSTEM_METRICS_INDEX| {
             LoadImageW(
                 Some(instance.into()),
-                PCWSTR(1 as *const u16),
+                // MAKEINTRESOURCEW(1): an integer resource id in a pointer.
+                PCWSTR(std::ptr::without_provenance::<u16>(1)),
                 IMAGE_ICON,
                 GetSystemMetrics(w),
                 GetSystemMetrics(h),

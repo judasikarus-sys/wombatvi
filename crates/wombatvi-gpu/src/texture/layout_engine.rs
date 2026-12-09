@@ -302,7 +302,7 @@ fn d3d12_footprints_hold_the_guest_subresources() {
     // DXGI format, bytes per element, block.
     const FORMATS: [(i32, u32, u32); 10] =
         [(28, 4, 1), (30, 4, 1), (10, 8, 1), (2, 16, 1), (61, 1, 1), (49, 2, 1), (71, 8, 4), (77, 16, 4), (98, 16, 4), (80, 8, 4)];
-    let mut r = Rng(0x0b0a_7e5_f007);
+    let mut r = Rng(0x0b0a_7e5f_f007);
     let (mut checked, mut subresources, mut stand_ins) = (0, 0usize, 0);
     for _ in 0..4_000 {
         let (format, element_bytes, block) = r.pick(&FORMATS);
