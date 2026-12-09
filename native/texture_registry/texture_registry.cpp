@@ -3,6 +3,7 @@
 #include "texture_registry.h"
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <map>
 #include <mutex>
@@ -18,6 +19,36 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <unknwn.h>
+
+void wtr_com_init(wtr_com_owner* owner, void* object) {
+    owner->object = object;
+}
+
+void wtr_com_drop(wtr_com_owner* owner) {
+    auto* object = static_cast<IUnknown*>(owner->object);
+    owner->object = nullptr;
+    if (object) {
+        object->Release();
+    }
+}
+
+void wtr_backing_init(wtr_backing* backing, void* base, uint64_t offset,
+                      void* owner, wtr_backing_release release) {
+    static std::atomic<uint64_t> generation{0};
+    void* data = offset == 0 ? base : static_cast<unsigned char*>(base) + offset;
+    *backing = {data, owner, release,
+                generation.fetch_add(1, std::memory_order_relaxed) + 1};
+}
+
+void wtr_backing_drop(wtr_backing* backing) {
+    const auto owner = backing->owner;
+    const auto release = backing->release;
+    *backing = {};
+    if (release) {
+        release(owner);
+    }
+}
 
 namespace {
 // The registry's reader/writer lock: a Windows slim reader/writer lock, for
@@ -176,7 +207,32 @@ bool alike(const wtr_shape &o, const wtr_shape &v, bool whole) {
 }
 }  // namespace
 
+namespace {
+using PlacedKey = std::pair<uint64_t, std::array<uint32_t, 14>>;
+
+PlacedKey placed_key(uint64_t address, const uint32_t* words) {
+    PlacedKey key{};
+    key.first = address;
+    std::copy_n(words, key.second.size(), key.second.begin());
+    return key;
+}
+
+struct PlacedReference {
+    void* guest;
+    void (*release)(void*);
+
+    PlacedReference(void* value, void (*drop)(void*)) : guest(value), release(drop) {}
+    PlacedReference(const PlacedReference&) = delete;
+    PlacedReference& operator=(const PlacedReference&) = delete;
+
+    ~PlacedReference() {
+        if (guest) release(guest);
+    }
+};
+}
+
 struct wombatvi_texreg {
+    std::map<PlacedKey, PlacedReference> placed;
     SrwLock lock;
     std::unordered_map<uint64_t, Entry> ids;
     // Indexed ranges by start; several may share a start.
@@ -230,7 +286,51 @@ struct wombatvi_texreg {
 extern "C" {
 WTR_API wombatvi_texreg *wombatvi_texreg_create_v1(void) { return new (std::nothrow) wombatvi_texreg; }
 
-WTR_API void wombatvi_texreg_destroy_v1(wombatvi_texreg *r) { delete r; }
+WTR_API void wombatvi_texreg_destroy_v1(wombatvi_texreg *r) {
+    if (!r) return;
+    // Destruction is quiescent. Unlink before a guest release callback.
+    while (!r->placed.empty()) {
+        auto entry = r->placed.extract(r->placed.begin());
+    }
+    delete r;
+}
+
+WTR_API void* wombatvi_texreg_placed_find_v1(wombatvi_texreg* registry, uint64_t address,
+                                            const uint32_t* words) {
+    if (!registry || !words) return nullptr;
+    std::shared_lock guard(registry->lock);
+    auto it = registry->placed.find(placed_key(address, words));
+    return it == registry->placed.end() ? nullptr : it->second.guest;
+}
+
+WTR_API int32_t wombatvi_texreg_placed_insert_v1(wombatvi_texreg* registry, uint64_t address,
+                                               const uint32_t* words, void* guest,
+                                               void (*release)(void*)) {
+    if (!registry || !words || !guest || !release) return -1;
+    std::unique_lock guard(registry->lock);
+    try {
+        return registry->placed.try_emplace(placed_key(address, words), guest, release).second ? 1 : 0;
+    } catch (const std::bad_alloc&) {
+        return -2;
+    }
+}
+
+WTR_API uint64_t wombatvi_texreg_placed_count_v1(wombatvi_texreg* registry) {
+    if (!registry) return 0;
+    std::shared_lock guard(registry->lock);
+    return registry->placed.size();
+}
+
+WTR_API int32_t wombatvi_texreg_placed_take_v1(wombatvi_texreg* registry, void* guest) {
+    if (!registry || !guest) return 0;
+    std::unique_lock guard(registry->lock);
+    auto it = std::find_if(registry->placed.begin(), registry->placed.end(),
+                           [guest](const auto& entry) { return entry.second.guest == guest; });
+    if (it == registry->placed.end()) return 0;
+    it->second.guest = nullptr;
+    registry->placed.erase(it);
+    return 1;
+}
 
 WTR_API int32_t wombatvi_texreg_mark_v1(wombatvi_texreg *r, uint64_t id, uint64_t start,
                                         uint64_t bytes, uint32_t flags, const wtr_shape *shape) {

@@ -19,6 +19,9 @@ mod warm;
 
 use std::path::PathBuf;
 
+// Shared by runtime translation, offline preparation, and PSO warming.
+const SHADER_CACHE_PATH: &str = "shader-native-p0-v1/shaders";
+
 use anyhow::Result;
 use clap::{Parser, Subcommand, ValueEnum};
 

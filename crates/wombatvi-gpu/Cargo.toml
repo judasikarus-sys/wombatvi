@@ -28,6 +28,8 @@ native-dxr-test = []
 # Compatibility feature: native descriptors are mandatory on Windows x64 MSVC.
 native-descriptors = []
 native-texture-scheduler = []
+# Opt-in snapshot kernels; requires wombatvi_p1p2.dll beside the executable.
+native-p1p2 = []
 hybrid-preload = ["wombatvi-formats/hybrid-preload"]
 # Debugging switches (frame capture, the host debug layer, per-draw data).
 diagnostics = []

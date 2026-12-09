@@ -19,6 +19,10 @@ pub(crate) fn folder() -> Option<&'static PathBuf> {
 /// Frames listed in `VICTORY_CAPTURE_FRAMES` (comma-separated): saved
 /// too, and their draws traced at debug level.
 pub(crate) fn listed(n: u64) -> bool {
+    if once_on() {
+        let first = FIRST_CAPTURE_FRAME.load(std::sync::atomic::Ordering::Acquire);
+        return first != 0 && n == first;
+    }
     static LIST: std::sync::OnceLock<Vec<u64>> = std::sync::OnceLock::new();
     let named = LIST
         .get_or_init(|| {
@@ -48,6 +52,13 @@ pub(crate) fn listed(n: u64) -> bool {
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let after = n.wrapping_sub(first);
     named || native::listed(n) || first != u64::MAX && ([2, 6, 30, 80].contains(&after) || also.contains(&after))
+}
+
+static FIRST_CAPTURE_FRAME: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+fn once_on() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| crate::switch::on("VICTORY_CAPTURE_ONCE"))
 }
 
 /// PHONE.P0: the native rendering diagnostics DLL (`native/diag_trigger`,
@@ -206,14 +217,23 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     let what = what();
     let mut file = FILE.lock().unwrap_or_else(|e| e.into_inner());
     if file.as_ref().is_none_or(|f| f.0 != frame) {
-        let Ok(made) = std::fs::File::create(folder.join(format!("frame-{frame}-ops.txt"))) else {
-            return;
+        let path = folder.join(format!("frame-{frame}-ops.txt"));
+        let made = match std::fs::File::create(&path) {
+            Ok(made) => made,
+            Err(e) => {
+                note_file(&path, Err(e.to_string()));
+                return;
+            }
         };
+        note_file(&path, Ok(()));
         *file = Some((frame, 0, made));
     }
     if let Some((_, n, f)) = file.as_mut() {
         *n += 1;
-        let _ = writeln!(f, "{n} list {list:#x} {what}");
+        if !once_on() || *n <= 16_384 {
+            let what = if once_on() { what.get(..what.floor_char_boundary(4096)).unwrap_or(&what) } else { &what };
+            let _ = writeln!(f, "{n} list {list:#x} {what}");
+        }
     }
 }
 
@@ -262,6 +282,7 @@ pub(crate) fn wanted(n: u64) -> bool {
     // run, so single frames cannot be compared between runs).
     let first = WORLD.load(std::sync::atomic::Ordering::Relaxed);
     let in_world = world_on() && first != u64::MAX && n > first && (n - first).is_multiple_of(8);
+    if once_on() { return folder().is_some() && listed(n); }
     folder().is_some() && (n.is_power_of_two() || listed(n) || before_world || in_world)
 }
 
@@ -288,11 +309,165 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
-    let png = encode(w, h, &raw);
+    write_png(folder, name, encode(w, h, 2, &raw));
+}
+
+fn write_png(folder: &std::path::Path, name: &str, png: Vec<u8>) -> bool {
     let path = folder.join(format!("{name}.png"));
     match std::fs::write(&path, png) {
-        Ok(()) => tracing::info!(path = %path.display(), "frame saved"),
-        Err(e) => tracing::warn!(error = %e, path = %path.display(), "frame not saved"),
+        Ok(()) => {
+            tracing::info!(path = %path.display(), "frame saved");
+            note_file(&path, Ok(()));
+            true
+        }
+        Err(e) => {
+            tracing::warn!(error = %e, path = %path.display(), "frame not saved");
+            note_file(&path, Err(e.to_string()));
+            false
+        }
+    }
+}
+
+/// CAPTURE.PREFLIGHT: the files the capture wrote, and the ones it failed
+/// to write, since the last [`finished`] report.
+static FILES: std::sync::Mutex<(Vec<String>, Vec<String>)> = std::sync::Mutex::new((Vec::new(), Vec::new()));
+
+/// Notes a capture file written (or not: the error).
+fn note_file(path: &std::path::Path, result: Result<(), String>) {
+    let mut files = FILES.lock().unwrap_or_else(|e| e.into_inner());
+    match result {
+        Ok(()) => files.0.push(path.display().to_string()),
+        Err(e) => files.1.push(format!("{} ({e})", path.display())),
+    }
+}
+
+/// The files written and failed since the last call.
+fn take_files() -> (Vec<String>, Vec<String>) {
+    std::mem::take(&mut *FILES.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// CAPTURE.PREFLIGHT: once, at the first present: what the capture will
+/// do in this process, from the controls it actually sees (a launcher may
+/// clear the window's variables: `Launch-WOMBATVI-Experimental.ps1` passes
+/// only its own settings and `-More`). The capture folder is made and a
+/// probe file written and removed, so an unusable folder is reported here
+/// and not after a gameplay run.
+pub(crate) fn preflight() {
+    static ONCE: std::sync::Once = std::sync::Once::new();
+    ONCE.call_once(|| {
+        let dump_asked = crate::switch::on("VICTORY_DUMP_TARGETS");
+        let frames = std::env::var("VICTORY_CAPTURE_FRAMES").unwrap_or_default();
+        let Some(folder) = folder() else {
+            if dump_asked || !frames.is_empty() {
+                tracing::warn!(
+                    dump_targets_asked = dump_asked,
+                    frames = %frames,
+                    "capture preflight: VICTORY_CAPTURE is not set in this process: no frame or target is written, whatever key is pressed (through the experimental launcher, pass it with -More)"
+                );
+            } else {
+                tracing::info!("capture preflight: VICTORY_CAPTURE is not set in this process: no frame or target is written");
+            }
+            return;
+        };
+        match probe_folder(folder) {
+            Ok(()) if once_on() => tracing::info!(
+                folder = %folder.display(),
+                dump_targets = dump_on(),
+                hdr_draws = crate::switch::on("VICTORY_BLEND_TRACE"),
+                "capture preflight: writable; Pause captures one frame"
+            ),
+            Ok(()) => tracing::info!(
+                folder = %folder.display(),
+                dump_targets = dump_on(),
+                frames = %frames,
+                world = world_on(),
+                "capture preflight: the capture folder is writable; frames whose number is a power of two are saved there, and the frames listed (VICTORY_CAPTURE_FRAMES, the diagnostic capture key or frame ranges) with their targets when dump_targets is true"
+            ),
+            Err(e) => tracing::warn!(
+                folder = %folder.display(),
+                error = %e,
+                "capture preflight: the capture folder cannot be written: nothing will be saved"
+            ),
+        }
+    });
+}
+
+/// Makes `folder` and writes and removes a probe file in it.
+fn probe_folder(folder: &std::path::Path) -> std::io::Result<()> {
+    std::fs::create_dir_all(folder)?;
+    let probe = folder.join(".wombatvi-capture-probe");
+    std::fs::write(&probe, b"probe")?;
+    std::fs::remove_file(&probe)
+}
+
+/// CAPTURE.PREFLIGHT: the diagnostic capture key was seen at present
+/// `frame`; frames from `first` on are captured.
+pub(crate) fn armed(frame: u64, first: u64) {
+    if once_on() {
+        if FIRST_CAPTURE_FRAME.compare_exchange(
+            0, first, std::sync::atomic::Ordering::AcqRel, std::sync::atomic::Ordering::Acquire,
+        ).is_err() {
+            return;
+        }
+        tracing::info!(frame, first, "one-frame diagnostic capture activated");
+        return;
+    }
+    match folder() {
+        Some(folder) if dump_on() => tracing::info!(
+            frame,
+            first,
+            folder = %folder.display(),
+            "diagnostic capture key detected: capturing frames and targets from frame {first} (VICTORY_DIAG_WINDOW frames, 4 unless set)"
+        ),
+        Some(folder) => tracing::warn!(
+            frame,
+            first,
+            folder = %folder.display(),
+            "diagnostic capture key detected: frames from {first} are captured, but VICTORY_DUMP_TARGETS is off: no targets are dumped"
+        ),
+        None => tracing::warn!(
+            frame,
+            first,
+            "diagnostic capture key detected, but VICTORY_CAPTURE is not set in this process: nothing is written"
+        ),
+    }
+}
+
+/// CAPTURE.PREFLIGHT: after the targets of listed frame `frame` were
+/// dumped: the files written since the last report, by name, and the ones
+/// that could not be.
+pub(crate) fn finished(frame: u64) {
+    let (written, failed) = take_files();
+    if once_on() && folder().is_none() {
+        tracing::info!(frame, "texture trace capture marker completed; see the texture trace stage records");
+        return;
+    }
+    const SHOWN: usize = 64;
+    let names = |v: &[String]| {
+        let mut s = v.iter().take(SHOWN).map(String::as_str).collect::<Vec<_>>().join(", ");
+        if v.len() > SHOWN {
+            s += &format!(" and {} more", v.len() - SHOWN);
+        }
+        s
+    };
+    if written.is_empty() {
+        tracing::warn!(
+            frame,
+            failed = failed.len(),
+            failures = %names(&failed),
+            capture_folder = folder().is_some(),
+            dump_targets = dump_on(),
+            "capture of frame {frame} complete: no file written"
+        );
+    } else {
+        tracing::info!(
+            frame,
+            written = written.len(),
+            failed = failed.len(),
+            files = %names(&written),
+            failures = %names(&failed),
+            "capture of frame {frame} complete"
+        );
     }
 }
 
@@ -304,16 +479,26 @@ pub(crate) fn png(width: u32, height: u32, rgb: &[u8]) -> Vec<u8> {
         raw.push(0);
         raw.extend_from_slice(line);
     }
-    encode(width, height, &raw)
+    encode(width, height, 2, &raw)
 }
 
-/// A PNG of rows of RGB, each behind its filter byte.
-fn encode(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
+fn rgba_png(width: u32, height: u32, rgba: &[u8]) -> Vec<u8> {
+    let row = width as usize * 4;
+    let mut raw = Vec::with_capacity((row + 1) * height as usize);
+    for line in rgba.chunks_exact(row.max(1)) {
+        raw.push(0);
+        raw.extend_from_slice(line);
+    }
+    encode(width, height, 6, &raw)
+}
+
+/// A PNG of unfiltered rows of 8-bit RGB or RGBA.
+fn encode(w: u32, h: u32, color_type: u8, raw: &[u8]) -> Vec<u8> {
     let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
     let mut header = Vec::new();
     header.extend(w.to_be_bytes());
     header.extend(h.to_be_bytes());
-    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    header.extend([8, color_type, 0, 0, 0]);
     chunk(&mut png, b"IHDR", &header);
     let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
     let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
@@ -377,6 +562,9 @@ fn read_back_of(
             Some(&mut total),
         );
     }
+    // Existing image readers span the full pitch, including the final
+    // row. The size reported by D3D12 can omit that row's padding.
+    let total = total.max(u64::from(footprint.Footprint.RowPitch) * u64::from(footprint.Footprint.Height));
     let heap = D3D12_HEAP_PROPERTIES {
         Type: D3D12_HEAP_TYPE_READBACK,
         ..Default::default()
@@ -397,16 +585,17 @@ fn read_back_of(
     let mut buffer: Option<ID3D12Resource> = None;
     // SAFETY: plain creation; an open list; locations naming live resources.
     unsafe {
-        device
-            .CreateCommittedResource(
-                &heap,
-                D3D12_HEAP_FLAG_NONE,
-                &desc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut buffer,
-            )
-            .ok()?;
+        if let Err(e) = device.CreateCommittedResource(
+            &heap,
+            D3D12_HEAP_FLAG_NONE,
+            &desc,
+            D3D12_RESOURCE_STATE_COPY_DEST,
+            None,
+            &mut buffer,
+        ) {
+            tracing::warn!(error = %e, bytes = total, sub, "capture: read-back buffer not made: this texture is not saved");
+            return None;
+        }
         let buffer = buffer?;
         let to = D3D12_TEXTURE_COPY_LOCATION {
             pResource: std::mem::transmute_copy(&buffer),
@@ -424,6 +613,150 @@ fn read_back_of(
         };
         list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
         Some((buffer, footprint))
+    }
+}
+
+// Draw snapshots are tied to the recording and are mapped by the existing
+// submission completion path. Closing or discarding an unsubmitted list
+// never makes its readback eligible for CPU access.
+const HDR_SHADERS: [&str; 4] = [
+    "ebe3cfbb7f589b5a", "bf05ff89f149bb54", "53d5053666960035", "4eb407bd8e8d0223",
+];
+
+pub(crate) fn hdr_shader(pipeline: &crate::pipeline::host::HostPipeline) -> Option<usize> {
+    if !crate::switch::on("VICTORY_BLEND_TRACE")
+        || pipeline.compute
+        || !listed(crate::queue::presented() + 1)
+        || folder().is_none()
+    {
+        return None;
+    }
+    let pixel = pipeline.stages.get(1)?.shader.hash.as_str();
+    HDR_SHADERS.iter().position(|&candidate| pixel.starts_with(candidate))
+}
+
+type Readback = (ID3D12Resource, D3D12_PLACED_SUBRESOURCE_FOOTPRINT);
+
+pub(crate) struct HdrReadback {
+    name: String,
+    target: std::sync::Arc<crate::resource::HostTexture>,
+    before: Readback,
+    after: Option<Readback>,
+    metadata: String,
+}
+
+fn copy_hdr(list: &crate::host::HostList, texture: &ID3D12Resource) -> Option<Readback> {
+    let host = crate::host::host()?;
+    let rt = D3D12_RESOURCE_STATE_RENDER_TARGET;
+    let src = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    // SAFETY: the draw binding prepared this single-subresource target in RT
+    // state. Both barriers are on the recording that uses it and restore RT.
+    unsafe {
+        list.list.ResourceBarrier(&[crate::host::transition(texture, rt, src)]);
+        let copy = read_back(&host.device, &list.list, texture);
+        list.list.ResourceBarrier(&[crate::host::transition(texture, src, rt)]);
+        copy
+    }
+}
+
+#[derive(Default)]
+struct HdrBudget {
+    draws: [u32; 4],
+    bytes: u64,
+}
+
+impl HdrBudget {
+    fn reserve(&mut self, shader: usize, bytes: u64) -> Option<u32> {
+        const MAX_BYTES: u64 = 384 << 20;
+        let draws = &mut self.draws[shader];
+        if *draws >= 4 || bytes > MAX_BYTES - self.bytes {
+            return None;
+        }
+        *draws += 1;
+        self.bytes += bytes;
+        Some(*draws)
+    }
+}
+
+pub(crate) fn hdr_before(
+    list: &crate::host::HostList, shader: usize, targets: &[usize],
+) -> Option<HdrReadback> {
+    let frame = crate::queue::presented() + 1;
+    let resource = *targets.first()?;
+    let target = crate::resource::host_copy(resource as crate::object::This)?;
+    // SAFETY: the Arc holds the target through recording.
+    let desc = unsafe { target.texture.GetDesc() };
+    if desc.Dimension != D3D12_RESOURCE_DIMENSION_TEXTURE2D
+        || !matches!(desc.Format.0, 9 | 10)
+        || desc.SampleDesc.Count != 1
+        || desc.MipLevels != 1
+        || desc.DepthOrArraySize != 1
+    {
+        return None;
+    }
+    static BUDGET: std::sync::Mutex<HdrBudget> = std::sync::Mutex::new(HdrBudget {
+        draws: [0; 4], bytes: 0,
+    });
+    let bytes = (desc.Width * 8).next_multiple_of(256) * u64::from(desc.Height) * 2;
+    let sequence = BUDGET.lock().unwrap_or_else(|e| e.into_inner()).reserve(shader, bytes)?;
+    let name = format!("frame-{frame}-hdr-{}-{sequence}-{resource:#x}", HDR_SHADERS[shader]);
+    let before = copy_hdr(list, &target.texture)?;
+    Some(HdrReadback { name, target, before, after: None, metadata: String::new() })
+}
+
+pub(crate) fn hdr_after(list: &crate::host::HostList, mut readback: HdrReadback, metadata: String) {
+    readback.after = copy_hdr(list, &readback.target.texture);
+    readback.metadata = metadata;
+    // Keep both buffers alive until reset even if the same recording is
+    // submitted again after the capture has already been written.
+    list.keep(&readback.before.0);
+    if let Some((buffer, _)) = &readback.after {
+        list.keep(buffer);
+    }
+    list.hdr_readbacks.lock().unwrap_or_else(|e| e.into_inner()).push(readback);
+}
+
+fn write_texel_rows(path: &std::path::Path, rows: &[u8], pitch: usize, row_bytes: usize) -> Result<(), String> {
+    use std::io::Write;
+    let file = std::fs::File::create(path).map_err(|e| e.to_string())?;
+    let mut writer = std::io::BufWriter::new(file);
+    for row in rows.chunks(pitch) {
+        writer.write_all(&row[..row_bytes]).map_err(|e| e.to_string())?;
+    }
+    writer.flush().map_err(|e| e.to_string())
+}
+
+pub(crate) fn save_hdr(list: &crate::host::HostList) {
+    let Some(folder) = folder() else { return };
+    let captures = std::mem::take(&mut *list.hdr_readbacks.lock().unwrap_or_else(|e| e.into_inner()));
+    for capture in captures {
+        for (phase, read) in [("before", Some(&capture.before)), ("after", capture.after.as_ref())] {
+            let Some((buffer, footprint)) = read else {
+                tracing::warn!(capture = %capture.name, phase, "HDR readback unavailable");
+                continue;
+            };
+            let f = footprint.Footprint;
+            let row_bytes = f.Width as usize * 8;
+            let name = format!("{}-{phase}-{}x{}-p{row_bytes}-f{}.bin", capture.name, f.Width, f.Height, f.Format.0);
+            let path = folder.join(name);
+            let mut data = std::ptr::null_mut();
+            // SAFETY: the submission has completed. D3D12's allocation is
+            // only guaranteed to include the logical bytes of the final row.
+            let result = unsafe {
+                buffer.Map(0, None, Some(&mut data)).map_err(|e| e.to_string()).and_then(|()| {
+                    let len = f.RowPitch as usize * (f.Height as usize - 1) + f.Width as usize * 8;
+                    let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
+                    let result = write_texel_rows(&path, rows, f.RowPitch as usize, row_bytes);
+                    buffer.Unmap(0, None);
+                    result
+                })
+            };
+            tracing::info!(file = %path.display(), ?result, "HDR draw readback completed");
+            note_file(&path, result);
+        }
+        let path = folder.join(format!("{}.txt", capture.name));
+        let result = std::fs::write(&path, capture.metadata).map_err(|e| e.to_string());
+        note_file(&path, result);
     }
 }
 
@@ -446,7 +779,8 @@ pub(crate) fn save_read_back(
     // SAFETY: the copy finished (every submission is waited for); the
     // mapping spans the footprint's rows.
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
+        if let Err(e) = buffer.Map(0, None, Some(&mut data)) {
+            tracing::warn!(frame, error = %e, "frame not saved: its read-back could not be mapped");
             return;
         }
         let len = f.RowPitch as usize * f.Height as usize;
@@ -477,11 +811,24 @@ pub(crate) fn note_target(resource: crate::object::This) {
         return;
     }
     let mut targets = TARGETS.lock().unwrap_or_else(|e| e.into_inner());
-    if !targets.iter().any(|&(r, _)| r == resource as usize)
+    if (!crate::switch::on("VICTORY_BLEND_TRACE") || targets.len() < 96)
+        && !targets.iter().any(|&(r, _)| r == resource as usize)
         && let Some(copy) = crate::resource::host_copy(resource)
     {
         targets.push((resource as usize, copy));
     }
+}
+
+/// Reserve a conservative upper bound covering readback planes and image
+/// output, including row alignment. The unified session uses one shared cap.
+fn reserve_target_bytes(desc: &D3D12_RESOURCE_DESC) -> bool {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+    static BYTES: AtomicU64 = AtomicU64::new(0);
+    const MAX_BYTES: u64 = 768 << 20;
+    let bytes = (desc.Width * 16).next_multiple_of(256) * u64::from(desc.Height) * 2;
+    BYTES.fetch_update(Relaxed, Relaxed, |used| {
+        used.checked_add(bytes).filter(|&total| total <= MAX_BYTES)
+    }).is_ok()
 }
 
 /// At the present of frame `frame`: saves the noted targets.
@@ -489,7 +836,18 @@ pub(crate) fn dump_targets(frame: u64) {
     use std::sync::atomic::Ordering::Relaxed;
     let targets = std::mem::take(&mut *TARGETS.lock().unwrap_or_else(|e| e.into_inner()));
     let Some(host) = crate::host::host() else { return };
-    for (i, (resource, copy)) in targets.iter().enumerate() {
+    // PHONE.LIGHTING: 24-bit depth planes first, so that a classification
+    // plane (few distinct values: a material class per texel) is known when
+    // the colour targets of its size are dumped ([`ClassPlane`]).
+    let mut order: Vec<usize> = (0..targets.len()).collect();
+    order.sort_by_key(|&i| {
+        // SAFETY: a live resource.
+        let f = unsafe { targets[i].1.texture.GetDesc() }.Format.0;
+        !matches!(f, 44..=47)
+    });
+    let mut planes: Vec<ClassPlane> = Vec::new();
+    for i in order {
+        let (resource, copy) = &targets[i];
         let texture = &copy.texture;
         // SAFETY: a live resource.
         let d = unsafe { texture.GetDesc() };
@@ -497,11 +855,158 @@ pub(crate) fn dump_targets(frame: u64) {
             continue;
         }
         // Every submission has run; the dump's list moves it there and back.
+        if crate::switch::on("VICTORY_BLEND_TRACE") && !reserve_target_bytes(&d) {
+            continue;
+        }
         let state = copy.state.load(Relaxed);
-        dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d);
+        if let Some(plane) = dump_one(host, texture, state, frame, i, *resource as crate::object::This, &d, &planes) {
+            planes.push(plane);
+        }
+    }
+    indirect_arguments(host, frame);
+    // PHONE.TRACE: the title memory each saved target takes, and the view
+    // slots that read it (shaders take those by index: the frame listing
+    // does not name them).
+    #[cfg(windows)]
+    {
+        let spans: Vec<(usize, u64, u64)> = targets
+            .iter()
+            .filter_map(|(resource, _)| {
+                crate::resource::guest_span(*resource as crate::object::This).map(|(start, bytes)| (*resource, start, bytes))
+            })
+            .collect();
+        for (i, (resource, start, bytes)) in spans.iter().enumerate() {
+            tracing::info!(frame, i, resource = format_args!("{resource:#x}"), start = format_args!("{start:#x}"), bytes, "target in title memory");
+        }
+        let lines = crate::descriptor::slots_reading(&spans, 512);
+        tracing::info!(frame, slots = lines.len(), "view slots that read the saved targets (at most 512)");
+        for line in lines {
+            tracing::info!(frame, "{line}");
+        }
     }
 }
 
+/// PHONE.LIGHTING: a 24-bit depth plane of at most [`CLASSES`] distinct
+/// values (the title's deferred lighting draws each material class's tiles
+/// at its own depth and tests for equality): the value of every texel.
+struct ClassPlane {
+    resource: crate::object::This,
+    width: usize,
+    height: usize,
+    values: Vec<u32>,
+}
+
+/// At most this many distinct values make a depth plane a classification.
+const CLASSES: usize = 64;
+
+/// Per class of `plane`: of a colour target's texels (8-bit RGBA as
+/// dumped, so float targets scaled as in their picture), how many, how
+/// many are not black, and their mean colour. Says per pass which class's
+/// texels a pass left black.
+fn class_stats(frame: u64, resource: crate::object::This, format: u32, plane: &ClassPlane, rgba: &[u8]) {
+    let mut by: std::collections::BTreeMap<u32, [u64; 5]> = std::collections::BTreeMap::new();
+    for (t, &class) in plane.values.iter().enumerate() {
+        let Some(p) = rgba.get(t * 4..t * 4 + 4) else { break };
+        let e = by.entry(class).or_default();
+        e[0] += 1;
+        e[1] += u64::from(u32::from(p[0]) + u32::from(p[1]) + u32::from(p[2]) > 3);
+        e[2] += u64::from(p[0]);
+        e[3] += u64::from(p[1]);
+        e[4] += u64::from(p[2]);
+    }
+    let text: Vec<String> = by
+        .iter()
+        .map(|(class, e)| {
+            let n = e[0].max(1);
+            format!(
+                "{class:#x}: {} texels, {:.1}% not black, mean rgb {} {} {}",
+                e[0],
+                100.0 * e[1] as f64 / n as f64,
+                e[2] / n,
+                e[3] / n,
+                e[4] / n
+            )
+        })
+        .collect();
+    tracing::info!(frame, ?resource, format, plane = ?plane.resource, "per class: {}", text.join("; "));
+}
+
+/// The alpha bytes of an 8-bit RGBA target:
+/// lowest, highest, mean and share of zero. PHONE.P0: a lighting pass reads
+/// such a G-buffer texel as one packed word, its exponent in alpha's top
+/// five bits.
+fn alpha_stats(resource: crate::object::This, format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) {
+    let (mut low, mut high, mut sum, mut zero) = (255u8, 0u8, 0u64, 0u64);
+    for y in 0..h {
+        for x in 0..w {
+            let Some(&a) = rows.get(y * pitch + x * 4 + 3) else { return };
+            low = low.min(a);
+            high = high.max(a);
+            sum += u64::from(a);
+            zero += u64::from(a == 0);
+        }
+    }
+    let n = (w * h).max(1) as u64;
+    tracing::info!(?resource, format, low, high, mean = sum / n, zero_percent = 100 * zero / n, "target alpha");
+}
+
+/// Per class of `plane`, an 8-bit RGBA target's texels read as one packed
+/// word each (bytes in order, little-endian), as a lighting pass reads its
+/// emissive channel: 9-bit mantissas at bits 1-8, 10-17, 19-26 (`& 0x1fe`
+/// after shifts 0, 9, 18), exponent bits 27-31 (scale 2^(e-24)), and a
+/// 3-bit index from bits 0, 9 and 18. Logs per class the mean alpha, the
+/// most common exponents and indices, and the mean decoded value.
+fn class_packed(frame: u64, resource: crate::object::This, format: u32, plane: &ClassPlane, pitch: usize, rows: &[u8]) {
+    #[derive(Default)]
+    struct Class {
+        n: u64,
+        alpha: u64,
+        exps: [u64; 32],
+        index: [u64; 8],
+        rgb: [f64; 3],
+    }
+    let mut by: std::collections::BTreeMap<u32, Class> = std::collections::BTreeMap::new();
+    for (t, &class) in plane.values.iter().enumerate() {
+        let (x, y) = (t % plane.width, t / plane.width);
+        let Some(b) = rows.get(y * pitch + x * 4..y * pitch + x * 4 + 4) else { break };
+        let w = u32::from_le_bytes([b[0], b[1], b[2], b[3]]);
+        let e = (w >> 27) as i32;
+        let scale = 2f64.powi(e - 24);
+        let c = by.entry(class).or_default();
+        c.n += 1;
+        c.alpha += u64::from(b[3]);
+        c.exps[e as usize] += 1;
+        c.index[((w & 1) | (w >> 8 & 2) | (w >> 16 & 4)) as usize] += 1;
+        for (k, shift) in [0u32, 9, 18].into_iter().enumerate() {
+            c.rgb[k] += f64::from(w >> shift & 0x1fe) * scale;
+        }
+    }
+    let top = |counts: &[u64]| {
+        let mut v: Vec<(usize, u64)> = counts.iter().copied().enumerate().filter(|e| e.1 != 0).collect();
+        v.sort_by_key(|e| std::cmp::Reverse(e.1));
+        v.truncate(4);
+        v
+    };
+    let text: Vec<String> = by
+        .iter()
+        .map(|(class, c)| {
+            let n = c.n.max(1) as f64;
+            format!(
+                "{class:#x}: {} texels, mean alpha {:.0}, exponents {:?}, indices {:?}, mean decoded {:.4} {:.4} {:.4}",
+                c.n,
+                c.alpha as f64 / n,
+                top(&c.exps),
+                top(&c.index),
+                c.rgb[0] / n,
+                c.rgb[1] / n,
+                c.rgb[2] / n
+            )
+        })
+        .collect();
+    tracing::info!(frame, ?resource, format, plane = ?plane.resource, "per class as packed light: {}", text.join("; "));
+}
+
+#[allow(clippy::too_many_arguments)]
 fn dump_one(
     host: &crate::host::Host,
     texture: &ID3D12Resource,
@@ -510,8 +1015,10 @@ fn dump_one(
     i: usize,
     resource: crate::object::This,
     d: &D3D12_RESOURCE_DESC,
-) {
-    let Ok(list) = host.new_list() else { return };
+    planes: &[ClassPlane],
+) -> Option<ClassPlane> {
+    let mut found = None;
+    let Ok(list) = host.new_list() else { return None };
     let state = D3D12_RESOURCE_STATES(crate::host::legal_state(texture, state) as i32);
     let copy = D3D12_RESOURCE_STATE_COPY_SOURCE;
     // SAFETY: an open list of ours and a live texture.
@@ -542,13 +1049,14 @@ fn dump_one(
     if let Some((buffer, footprint)) = stencil {
         stencil_values(&buffer, &footprint, frame, resource);
     }
-    let Some((buffer, footprint)) = read else { return };
+    let (buffer, footprint) = read?;
     let f = footprint.Footprint;
     let mut data = std::ptr::null_mut();
     // SAFETY: the copy finished; the mapping spans the footprint's rows.
     unsafe {
-        if buffer.Map(0, None, Some(&mut data)).is_err() {
-            return;
+        if let Err(e) = buffer.Map(0, None, Some(&mut data)) {
+            tracing::warn!(frame, ?resource, error = %e, "target not dumped: its read-back could not be mapped");
+            return None;
         }
         let pitch = f.RowPitch as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), pitch * f.Height as usize);
@@ -570,18 +1078,115 @@ fn dump_one(
                 v.sort_by_key(|e| std::cmp::Reverse(e.1));
                 (v.len(), v.into_iter().take(12).collect::<Vec<_>>())
             };
+            if depths.len() <= CLASSES {
+                let (w, h) = (f.Width as usize, f.Height as usize);
+                let mut values = Vec::with_capacity(w * h);
+                for y in 0..h {
+                    for x in 0..w {
+                        let at = y * pitch + x * 4;
+                        values.push(u32::from_le_bytes(rows[at..at + 4].try_into().unwrap_or([0; 4])) & 0xff_ffff);
+                    }
+                }
+                found = Some(ClassPlane { resource, width: w, height: h, values });
+            }
             tracing::info!(?resource, depths = ?most(depths), top_bytes = ?most(tops), "24-bit depth plane values (value, texels)");
         }
+        let name = format!(
+            "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
+            d.Width, d.Height, d.Format.0
+        );
+        if crate::switch::on("VICTORY_BLEND_TRACE")
+            && matches!(f.Format.0, 9 | 10 | 27..=32 | 42)
+            && let Some(folder) = folder()
+        {
+            let pixel_bytes = if matches!(f.Format.0, 9 | 10) { 8 } else { 4 };
+            let row_bytes = f.Width as usize * pixel_bytes;
+            let path = folder.join(format!("{name}-p{row_bytes}.bin"));
+            let result = write_texel_rows(&path, rows, pitch, row_bytes);
+            note_file(&path, result);
+        }
         if let Some(rgba) = to_rgba(f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows) {
-            let name = format!(
-                "frame-{frame}-{i:02}-{resource:?}-{}x{}-f{}",
-                d.Width, d.Height, d.Format.0
-            );
-            save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            let rgba8 = matches!(f.Format.0, 27..=32);
+            if rgba8 {
+                if let Some(folder) = folder() {
+                    write_png(folder, &name, rgba_png(f.Width, f.Height, &rgba));
+                }
+                alpha_stats(resource, f.Format.0 as u32, f.Width as usize, f.Height as usize, pitch, rows);
+            } else {
+                save_as(&name, f.Width, f.Height, f.Width as usize * 4, false, &rgba);
+            }
+            if !matches!(d.Format.0, 44..=47) {
+                for plane in planes.iter().filter(|p| p.width == f.Width as usize && p.height == f.Height as usize) {
+                    class_stats(frame, resource, f.Format.0 as u32, plane, &rgba);
+                    if rgba8 {
+                        class_packed(frame, resource, f.Format.0 as u32, plane, pitch, rows);
+                    }
+                }
+            }
         } else {
             tracing::info!(format = f.Format.0, ?resource, "target not dumped: format");
         }
         buffer.Unmap(0, None);
+    }
+    found
+}
+
+/// PHONE.LIGHTING: the argument records of the listed frame's indirect
+/// executions ([`note_indirect`]), by title address.
+static INDIRECT: std::sync::Mutex<Vec<(u64, u64)>> = std::sync::Mutex::new(Vec::new());
+
+/// An indirect execution of a listed frame reads `bytes` of arguments at
+/// title address `address` (at most 1,024 kept a frame).
+pub(crate) fn note_indirect(address: u64, bytes: u64) {
+    if !listed(crate::queue::presented() + 1) {
+        return;
+    }
+    let mut all = INDIRECT.lock().unwrap_or_else(|e| e.into_inner());
+    if all.len() < 1024 && !all.iter().any(|e| e.0 == address) {
+        all.push((address, bytes.clamp(4, 64)));
+    }
+}
+
+/// At the dump: what the host's copy of each noted argument record holds
+/// (what the card read: the title's GPU passes write these), and what
+/// title memory holds there, as dwords.
+fn indirect_arguments(host: &crate::host::Host, frame: u64) {
+    let all = std::mem::take(&mut *INDIRECT.lock().unwrap_or_else(|e| e.into_inner()));
+    if all.is_empty() {
+        return;
+    }
+    let Ok(list) = host.new_list() else { return };
+    let total: u64 = all.iter().map(|e| e.1).sum();
+    let Some(back) = host.read_back_buffer(total) else { return };
+    let mut at = 0u64;
+    let mut placed = Vec::with_capacity(all.len());
+    for &(address, bytes) in &all {
+        let shadow = crate::shadow::find(address, bytes);
+        if let Some(s) = &shadow {
+            // SAFETY: an open list of ours; every submission has run, so the
+            // buffer is back in the common state (promoted to copy source).
+            unsafe { list.list.CopyBufferRegion(&back, at, &s.buffer, s.offset(address), bytes) };
+        }
+        placed.push((address, bytes, at, shadow.is_some()));
+        at += bytes;
+    }
+    list.close();
+    host.execute(&[&list]);
+    let mut data = std::ptr::null_mut();
+    // SAFETY: the copies finished; the mapping spans `total` bytes.
+    unsafe {
+        if back.Map(0, None, Some(&mut data)).is_err() {
+            return;
+        }
+        let bytes_of = std::slice::from_raw_parts(data.cast::<u8>(), total as usize);
+        for (address, bytes, at, copied) in placed {
+            let words = |b: &[u8]| -> Vec<u32> { b.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])).collect() };
+            let host_words = copied.then(|| words(&bytes_of[at as usize..(at + bytes) as usize]));
+            let mut title = vec![0u8; bytes as usize];
+            let title_words = crate::host::read_into(address as *const u8, &mut title).then(|| words(&title));
+            tracing::info!(frame, address = format_args!("{address:#x}"), host = ?host_words, title = ?title_words, "indirect arguments");
+        }
+        back.Unmap(0, None);
     }
 }
 
@@ -683,7 +1288,7 @@ fn to_rgba(format: u32, w: usize, h: usize, pitch: usize, rows: &[u8]) -> Option
             for y in 0..h {
                 for x in 0..w {
                     let p = px(x, y, 4);
-                    out.extend([p[0], p[1], p[2], 255]);
+                    out.extend_from_slice(p);
                 }
             }
             return Some(out);
@@ -953,6 +1558,72 @@ pub(crate) fn recent_levels() -> Vec<u8> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn hdr_budget_caps_each_shader_and_the_combined_bytes() {
+        let mut budget = super::HdrBudget::default();
+        for draw in 1..=4 {
+            assert_eq!(budget.reserve(0, 32 << 20), Some(draw));
+        }
+        assert_eq!(budget.reserve(0, 1), None);
+        assert_eq!(budget.reserve(1, 257 << 20), None);
+        assert_eq!(budget.reserve(1, 256 << 20), Some(1));
+        assert_eq!(budget.reserve(2, 1), None);
+    }
+
+    #[test]
+    fn raw_hdr_writer_keeps_half_words_and_excludes_row_padding() {
+        let path = std::env::temp_dir().join(format!("wombatvi-raw-hdr-{}.bin", std::process::id()));
+        let before = [1, 0, 0xff, 0x7b, 0, 0x80, 1, 0x7e];
+        let after = [0, 0x7c, 0, 0xfc, 0, 0x3c, 1, 0x80];
+        let rows = [before.as_slice(), &[0xff; 8], after.as_slice()].concat();
+        super::write_texel_rows(&path, &rows, 16, 8).unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), [before, after].concat());
+        std::fs::remove_file(path).unwrap();
+    }
+
+    #[test]
+    fn rgba8_dump_preserves_packed_light_bytes_across_padded_rows() {
+        let rows = [17, 34, 51, 192, 255, 255, 255, 255, 68, 85, 102, 7];
+        let rgba = super::to_rgba(28, 1, 2, 8, &rows).unwrap();
+        assert_eq!(rgba, [17, 34, 51, 192, 68, 85, 102, 7]);
+        let exponent = |bytes: &[u8]| {
+            (u32::from_le_bytes(bytes.try_into().unwrap()) >> 27) as i32 - 24
+        };
+        assert_eq!(exponent(&rgba[..4]), 0);
+        assert_eq!(exponent(&rgba[4..]), -24);
+        let png = super::rgba_png(1, 2, &rgba);
+        assert_eq!(png[25], 6);
+        let len = u32::from_be_bytes(png[33..37].try_into().unwrap()) as usize;
+        let mut raw = [0; 10];
+        let (decoded, rc) = zlib_rs::decompress_slice(&mut raw, &png[41..41 + len], Default::default());
+        assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+        assert_eq!(decoded, [0, 17, 34, 51, 192, 0, 68, 85, 102, 7]);
+    }
+
+    /// CAPTURE.PREFLIGHT: the writer the dumps use records what it wrote and
+    /// what it failed to write, and the probe tells a usable folder from one
+    /// that cannot be made.
+    #[test]
+    fn capture_writer_records_written_and_failed_files() {
+        let dir = std::env::temp_dir().join(format!("wombatvi-capture-fixture-{}", std::process::id()));
+        super::probe_folder(&dir).expect("a temporary folder is writable");
+        assert!(!dir.join(".wombatvi-capture-probe").exists(), "the probe file is removed");
+        let png = super::rgba_png(1, 1, &[1, 2, 3, 4]);
+        assert!(super::write_png(&dir, "fixture-ok", png.clone()));
+        let missing = dir.join("no-such-folder");
+        assert!(!super::write_png(&missing, "fixture-fail", png.clone()));
+        let (written, failed) = super::take_files();
+        let ok = dir.join("fixture-ok.png");
+        assert!(written.contains(&ok.display().to_string()), "{written:?}");
+        assert!(failed.iter().any(|f| f.contains("fixture-fail.png")), "{failed:?}");
+        assert_eq!(std::fs::read(&ok).unwrap(), png);
+        assert!(std::fs::read(&ok).unwrap().starts_with(b"\x89PNG\r\n\x1a\n"));
+        // A path under a file cannot be a folder.
+        assert!(super::probe_folder(&ok.join("sub")).is_err());
+        std::fs::remove_file(&ok).unwrap();
+        std::fs::remove_dir(&dir).unwrap();
+    }
+
     #[test]
     fn crc_matches_the_png_check_value() {
         assert_eq!(super::crc32(b"IEND"), 0xae42_6082);

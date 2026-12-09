@@ -43,7 +43,7 @@ pub fn ensure_outside_repo(path: &Path) -> Result<(), PolicyError> {
 
     if let Ok(root) = std::fs::canonicalize(compiled_workspace_root())
         && root.join(ROOT_MARKER).is_file()
-        && resolved.starts_with(&root)
+        && native_path_prefix(&resolved, &root)
     {
         return Err(PolicyError::InsideRepo {
             path: path.to_path_buf(),
@@ -168,5 +168,40 @@ mod tests {
         let path = base.join("a").join("..").join("b");
         let resolved = resolve(&path).expect("a `..` in the missing tail must resolve lexically");
         assert_eq!(resolved, resolve(&base.join("b")).unwrap());
+    }
+}
+
+#[cfg(windows)]
+unsafe extern "C" {
+    fn wombatvi_path_prefix_v1(
+        path: *const u16,
+        path_len: usize,
+        root: *const u16,
+        root_len: usize,
+    ) -> i32;
+}
+
+fn native_path_prefix(path: &Path, root: &Path) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::ffi::OsStrExt;
+
+        let p: Vec<u16> = path.as_os_str().encode_wide().collect();
+        let r: Vec<u16> = root.as_os_str().encode_wide().collect();
+
+        let native = unsafe {
+            wombatvi_path_prefix_v1(
+                p.as_ptr(), p.len(),
+                r.as_ptr(), r.len(),
+            )
+        };
+
+        // Retain the reference policy as a fail-safe during migration.
+        native == 1 || path.starts_with(root)
+    }
+
+    #[cfg(not(windows))]
+    {
+        path.starts_with(root)
     }
 }

@@ -4156,7 +4156,10 @@ impl HostHeap {
         let kept = make_twinned(view, self.at(index), self.twin(index));
         if kept.is_none() {
             #[cfg(feature = "diagnostics")]
-            crate::capture::native::null(index, crate::capture::native::MAKE_FAILED, view);
+            {
+                crate::capture::native::null(index, crate::capture::native::MAKE_FAILED, view);
+                unmade::note(view);
+            }
             null_for(view, self.at(index));
         }
         self.put(index);
@@ -4943,6 +4946,9 @@ impl HostHeap {
                 {
                     use crate::capture::native::{MIRROR_FAILED, WAITING, null};
                     null(index, if later { WAITING } else { MIRROR_FAILED }, &view);
+                    if !later {
+                        unmade::note(&view);
+                    }
                 }
                 null_for(&view, self.at(index));
             }
@@ -5011,7 +5017,8 @@ impl HostHeap {
             return Some("null".into());
         }
         let view = view_at(key as u32, (key >> 32) as u32)?;
-        let mut text: String = format!("{view:?}").chars().take(120).collect();
+        let mut text = format!("published view {} generation {} ", key as u32, key >> 32);
+        text.extend(format!("{view:?}").chars().take(240));
         if let Some((address, len)) = buffer_range(&view) {
             let host = crate::shadow::find(address, len.max(1)).map(|s| s.gpu(address));
             text.push_str(&format!(" title {address:#x}+{len:#x} host {host:#x?}"));
@@ -5827,7 +5834,7 @@ fn make_twinned_owned(
         View::Shader(resource, desc) => {
             let resource = *resource as crate::object::This;
             if let Some(copy) = crate::resource::host_copy(resource) {
-                let texture = &copy.texture;
+                let texture = copy.texture.as_resource();
                 // The title's views of textures with a stencil plane, as it
                 // describes them (format, dimension, component mapping, a
                 // pad, then first level, levels, plane): each distinct one
@@ -5854,6 +5861,8 @@ fn make_twinned_owned(
                 }
                 let mut desc = desc.as_ref().map(srv_desc);
                 if !fits(texture, desc.as_mut().map(|d| &mut d.Format), false) {
+                    #[cfg(feature = "diagnostics")]
+                    unmade::NOT_FIT[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                     return None;
                 }
                 // Levels on demand (`crate::tiles`): a texture made level by
@@ -5911,7 +5920,7 @@ fn make_twinned_owned(
             // Preserve the old borrowed-resource path when no version owner
             // is requested. High versions keep the exact HostTexture alive.
             let copy = if owner.is_some() { crate::resource::host_copy(resource) } else { None };
-            let texture = if owner.is_some() { copy.as_ref().map(|c| &c.texture) }
+            let texture = if owner.is_some() { copy.as_ref().map(|c| c.texture.as_resource()) }
                 else { crate::resource::host_resource(resource) };
             let Some(texture) = texture else {
                 return match (crate::resource::buffer_bytes(resource), desc) {
@@ -5953,6 +5962,8 @@ fn make_twinned_owned(
                 None => texture,
             };
             if !fits(texture, desc.as_mut().map(|d| &mut d.Format), true) {
+                #[cfg(feature = "diagnostics")]
+                unmade::NOT_FIT[1].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 return None;
             }
             // SAFETY: a live texture and a slot of our heap.
@@ -5987,7 +5998,16 @@ fn make_twinned_owned(
         }
         View::Placed(unordered, resource, desc) => {
             if let Some(view) = placed_texture(view) {
-                return make_twinned_owned(&view, at, None, owner);
+                let made = make_twinned_owned(&view, at, None, owner);
+                // RENDERING.CORRECTNESS: a traced texture's views (levels, layers).
+                #[cfg(feature = "diagnostics")]
+                crate::texture_trace::view(
+                    u64::from(desc[10]) | u64::from(desc[11]) << 32,
+                    &resource[..],
+                    &desc[..],
+                    made.is_some(),
+                );
+                return made;
             }
             const BUFFER: u32 = 1;
             if resource[0] != BUFFER {
@@ -6048,6 +6068,47 @@ fn from_base(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, base: u32) {
         t.MipLevels = t.MipLevels.saturating_sub(lost).max(1);
     }
     t.ResourceMinLODClamp = (t.ResourceMinLODClamp - base as f32).max(0.0);
+}
+
+/// RENDERING.CORRECTNESS evidence (diagnostics): slots the host could not
+/// make a view for (null-slot reasons make-failed and mirror-failed), by
+/// the title's kind of view, with the `fits` refusals apart. Counted since
+/// the start; logged each frame line ([`unmade::report`]).
+#[cfg(feature = "diagnostics")]
+pub(crate) mod unmade {
+    use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+
+    const KINDS: [&str; 6] = ["constant", "shader", "unordered", "placed-texture", "placed-buffer", "sampler"];
+    static BY_KIND: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
+    /// `fits` refused the texture's format or shape: shader views, unordered.
+    pub(super) static NOT_FIT: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+    pub(super) fn note(view: &super::View) {
+        use super::View;
+        let kind = match view {
+            View::Constant(..) => 0,
+            View::Shader(..) => 1,
+            View::Unordered(..) => 2,
+            View::Placed(_, resource, _) if resource[0] != 1 => 3,
+            View::Placed(..) => 4,
+            View::Sampler(..) | View::ConsoleSampler(..) => 5,
+        };
+        BY_KIND[kind].fetch_add(1, Relaxed);
+    }
+
+    pub(crate) fn report() -> Option<String> {
+        let counts: Vec<u64> = BY_KIND.iter().map(|n| n.load(Relaxed)).collect();
+        if counts.iter().all(|&n| n == 0) {
+            return None;
+        }
+        let kinds: Vec<String> = KINDS.iter().zip(&counts).map(|(k, n)| format!("{k} {n}")).collect();
+        Some(format!(
+            "views the host could not make, since the start, by the title's kind: {}; refused by format or shape: shader {}, unordered {}",
+            kinds.join(", "),
+            NOT_FIT[0].load(Relaxed),
+            NOT_FIT[1].load(Relaxed),
+        ))
+    }
 }
 
 /// Writes of a slot with another view of the placed texture it showed,

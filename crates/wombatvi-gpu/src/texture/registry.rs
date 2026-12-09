@@ -198,7 +198,7 @@ impl Shape {
 }
 
 /// The process's registry (made on first use, kept for the process).
-fn handle() -> *mut std::ffi::c_void {
+pub(crate) fn handle() -> *mut std::ffi::c_void {
     static HANDLE: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
     // SAFETY: no arguments; a null result makes every call below a no-op.
     *HANDLE.get_or_init(|| unsafe { wombatvi_texreg_create_v1() } as usize) as *mut std::ffi::c_void

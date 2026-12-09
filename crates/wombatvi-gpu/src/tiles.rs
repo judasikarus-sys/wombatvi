@@ -652,21 +652,9 @@ impl Drop for Tiled {
 /// remaining levels), and reduces `ResourceMinLODClamp` by the same shift so
 /// the effective minimum LOD stays at the same resource level.
 pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, levels: u32) {
-    if first >= levels {
-        return;
-    }
     let clamp = |most: &mut u32, mips: &mut u32, min_lod: &mut f32| {
-        if first <= *most {
-            return;
-        }
-        let fewer = first - *most;
-        *most = first;
-        if *mips != u32::MAX {
-            *mips = mips.saturating_sub(fewer).clamp(1, levels - first);
-        }
-        if *min_lod > 0.0 {
-            *min_lod = (*min_lod - fewer as f32).max(0.0);
-        }
+        // SAFETY: three distinct, initialized fields of the selected SRV member.
+        unsafe { wombatvi_srv_mip_window_v1(first, levels, most, mips, min_lod) };
     };
     match desc.ViewDimension {
         D3D12_SRV_DIMENSION_TEXTURE2D => {
@@ -681,6 +669,17 @@ pub(crate) fn show_from(desc: &mut D3D12_SHADER_RESOURCE_VIEW_DESC, first: u32, 
         }
         _ => {}
     }
+}
+
+#[link(name = "wombatvi_descriptor_live", kind = "raw-dylib")]
+unsafe extern "C" {
+    fn wombatvi_srv_mip_window_v1(
+        first: u32,
+        levels: u32,
+        most: *mut u32,
+        count: *mut u32,
+        min_lod: *mut f32,
+    );
 }
 
 /// For the log, with the texture queue's line: what this saves, and what
@@ -731,7 +730,8 @@ pub(crate) fn status() {
 /// Tools"), its messages are printed after every step, and the test stops
 /// at the first error or lost device with the step's name, before
 /// anything else is sent. On the card it does not run without the layer,
-/// and no wait is longer than 1.5 s.
+/// and no wait is longer than 1.5 s. The focused SRV readback also
+/// runs without the debug layer when it is unavailable.
 #[cfg(test)]
 mod tests {
     use windows::Win32::Foundation::{HANDLE, WAIT_OBJECT_0};
@@ -760,8 +760,8 @@ RWByteAddressBuffer words : register(u0);
 void look() {
     float4 a = clamped.SampleLevel(nearest, float2(0.3, 0.3), 0);
     float4 b = whole.SampleLevel(nearest, float2(0.3, 0.3), 0);
-    words.Store(0, (uint)(a.x * 255.0 + 0.5));
-    words.Store(4, (uint)(b.x * 255.0 + 0.5));
+    words.Store4(0, uint4(a * 255.0 + 0.5));
+    words.Store4(16, uint4(b * 255.0 + 0.5));
 }
 "#;
 
@@ -795,17 +795,16 @@ void look() {
         /// The software adapter, or the default one with
         /// `VICTORY_TILES_TEST_CARD=1`; `None` without one, without tiled
         /// resources of tier 2, or on the card without the debug layer.
-        fn new() -> Option<Rig> {
+        fn new(card: bool, require_debug: bool) -> Option<Rig> {
             // SAFETY: plain object creation on a device of our own.
             unsafe {
-                let card = wombatvi_formats::switch::on("VICTORY_TILES_TEST_CARD");
                 // The debug layer, before the device is made: a call that
                 // is not well formed is then refused and named by the
                 // runtime, not handed to the driver.
                 let mut layer: Option<ID3D12Debug> = None;
                 let layered = D3D12GetDebugInterface(&mut layer).is_ok() && layer.is_some();
                 layer.iter().for_each(|l| l.EnableDebugLayer());
-                if card && !layered {
+                if card && require_debug && !layered {
                     eprintln!("no D3D12 debug layer (Windows optional feature \"Graphics Tools\"): not run on the card without it");
                     return None;
                 }
@@ -1280,6 +1279,22 @@ void look() {
         rig.give(&tiled, &texture, from_level(1));
         assert_eq!(tiled.first_shown(), Some(1));
         let upload = rig.filled(&layout, |level| (level as u8 + 1) * 16);
+        // Put distinct RGBA bytes in the resident mip, including row padding.
+        let mip = layout.footprints[1];
+        let bytes = (mip.Footprint.RowPitch * layout.rows[1]) as usize;
+        let start = mip.Offset as usize;
+        // SAFETY: the copyable footprint's rows lie in the mapped upload buffer.
+        unsafe {
+            let mut data = std::ptr::null_mut();
+            let no_reads = D3D12_RANGE { Begin: 0, End: 0 };
+            upload.Map(0, Some(&no_reads), Some(&mut data)).unwrap();
+            let data = std::slice::from_raw_parts_mut(data.cast::<u8>().add(start), bytes);
+            for pixel in data.chunks_exact_mut(4) {
+                pixel.copy_from_slice(&[17, 31, 63, 127]);
+            }
+            let written = D3D12_RANGE { Begin: start, End: start + bytes };
+            upload.Unmap(0, Some(&written));
+        }
         rig.round_trip(&texture, &layout, Some(&upload));
         // SAFETY: plain object creation; the views are made in a heap
         // that lives to the end of the function, of a live texture.
@@ -1319,6 +1334,8 @@ void look() {
                 },
             };
             let mut shown = as_asked;
+            // B, R, constant one, constant zero.
+            shown.Shader4ComponentMapping = (1 << 12) | 2 | (5 << 6) | (4 << 9);
             show_from(&mut shown, tiled.first_shown()?, u32::from(LEVELS));
             assert_eq!(shown.Anonymous.Texture2D.MostDetailedMip, 1);
             let step = rig.device.GetDescriptorHandleIncrementSize(D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV) as usize;
@@ -1348,21 +1365,20 @@ void look() {
                 list.SetComputeRootUnorderedAccessView(1, words.GetGPUVirtualAddress());
                 list.Dispatch(1, 1, 1);
                 list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
-                list.CopyBufferRegion(&back, 0, &words, 0, 16);
+                list.CopyBufferRegion(&back, 0, &words, 0, 32);
             }
         });
-        // SAFETY: a read-back buffer the finished list copied sixteen bytes into.
+        // SAFETY: a read-back buffer the finished list copied 32 bytes into.
         let read = unsafe {
             let mut data = std::ptr::null_mut();
-            let range = D3D12_RANGE { Begin: 0, End: 16 };
+            let range = D3D12_RANGE { Begin: 0, End: 32 };
             back.Map(0, Some(&range), Some(&mut data)).unwrap();
-            let read = std::slice::from_raw_parts(data.cast::<u32>(), 2).to_vec();
+            let read = std::slice::from_raw_parts(data.cast::<u32>(), 8).to_vec();
             back.Unmap(0, None);
             read
         };
-        eprintln!("a sample at level 0: {} through the view from level 1, {} through the view as asked", read[0], read[1]);
-        assert_eq!(read[0], 32, "the view from the first level with tiles reads level 1");
-        assert_eq!(read[1], 0, "the view from level 0 reads a level without tiles");
+        assert_eq!(&read[..4], &[63, 17, 255, 0], "the resident mip and SRV swizzle");
+        assert_eq!(&read[4..], &[0; 4], "the level without tiles");
         Some(())
     }
 
@@ -1440,7 +1456,8 @@ void look() {
     #[test]
     #[ignore = "on the card: run it by name with --ignored --nocapture"]
     fn levels_on_demand_on_the_card() {
-        let Some(mut rig) = Rig::new() else {
+        let card = wombatvi_formats::switch::on("VICTORY_TILES_TEST_CARD");
+        let Some(mut rig) = Rig::new(card, true) else {
             eprintln!("no adapter with tiled resources of tier 2, or no debug layer for a run on the card; skipped");
             return;
         };
@@ -1470,6 +1487,399 @@ void look() {
             s[3] >> 20,
             s[8]
         );
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter with tiled resources tier 2"]
+    fn native_mip_window_gpu_readback() {
+        let mut rig = Rig::new(true, false).expect("hardware D3D12 tiled-resource fixture unavailable");
+        the_view_starts_at_the_first_level_with_tiles(&mut rig)
+            .expect("hardware mip fixture shader or pipeline unavailable");
+        eprintln!("hardware resident mip and SRV swizzle matched all eight readback words");
+    }
+
+    const BLOCK_LOOK: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0), RootConstants(num32BitConstants = 3, b0)"
+Texture2D<float4> texels : register(t0);
+RWByteAddressBuffer words : register(u0);
+cbuffer Level : register(b0) { uint level; uint side; uint base; };
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void look(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= side || id.y >= side) return;
+    uint4 u = uint4(saturate(texels.Load(int3(id.xy, level))) * 255.0 + 0.5);
+    words.Store(base + (id.y * side + id.x) * 4, u.r | (u.g << 8) | (u.b << 16) | (u.a << 24));
+}
+"#;
+
+    /// What a texel of a block format decodes to by the format's own
+    /// definition, and whether every decoder must give it exactly
+    /// (endpoints, constants) or the card rounds it (interpolants).
+    /// Interpolants come with the per-channel endpoint range they must lie in.
+    type Texel = fn(&[u8], usize, usize) -> ([u8; 4], Range);
+    type Range = Option<([u8; 4], [u8; 4])>;
+
+    /// Per-channel range of two endpoints, alpha fixed.
+    fn between(a: [f32; 3], b: [f32; 3], alpha: u8) -> Range {
+        let lo = [0, 1, 2].map(|i| a[i].min(b[i]) as u8);
+        let hi = [0, 1, 2].map(|i| a[i].max(b[i]) as u8);
+        Some(([lo[0], lo[1], lo[2], alpha], [hi[0], hi[1], hi[2], alpha]))
+    }
+
+    fn rgb565(v: u16) -> [f32; 3] {
+        let (r, g, b) = ((v >> 11) & 31, (v >> 5) & 63, v & 31);
+        [f32::from((r << 3 | r >> 2) as u8), f32::from((g << 2 | g >> 4) as u8), f32::from((b << 3 | b >> 2) as u8)]
+    }
+
+    fn bc1_texel(block: &[u8], x: usize, y: usize) -> ([u8; 4], Range) {
+        let (v0, v1) = (u16::from_le_bytes([block[0], block[1]]), u16::from_le_bytes([block[2], block[3]]));
+        let (a, b) = (rgb565(v0), rgb565(v1));
+        let selector = (u32::from_le_bytes([block[4], block[5], block[6], block[7]]) >> (2 * (y * 4 + x))) & 3;
+        let mix = |wa: f32, wb: f32, d: f32| [0, 1, 2].map(|i| ((a[i] * wa + b[i] * wb) / d).round() as u8);
+        let (rgb, exact) = match (selector, v0 > v1) {
+            (0, _) => (a.map(|v| v as u8), None),
+            (1, _) => (b.map(|v| v as u8), None),
+            (2, true) => (mix(2.0, 1.0, 3.0), between(a, b, 255)),
+            (3, true) => (mix(1.0, 2.0, 3.0), between(a, b, 255)),
+            (2, false) => (mix(1.0, 1.0, 2.0), between(a, b, 255)),
+            _ => return ([0, 0, 0, 0], None),
+        };
+        ([rgb[0], rgb[1], rgb[2], 255], exact)
+    }
+
+    fn bc4_texel(block: &[u8], x: usize, y: usize) -> ([u8; 4], Range) {
+        let (r0, r1) = (f32::from(block[0]), f32::from(block[1]));
+        let bits = u64::from_le_bytes([block[2], block[3], block[4], block[5], block[6], block[7], 0, 0]);
+        let s = ((bits >> (3 * (y * 4 + x))) & 7) as u8;
+        let range = between([r0, 0.0, 0.0], [r1, 0.0, 0.0], 255);
+        let (v, range) = match (s, block[0] > block[1]) {
+            (0, _) => (r0, None),
+            (1, _) => (r1, None),
+            (s, true) => ((r0 * f32::from(8 - s) + r1 * f32::from(s - 1)) / 7.0, range),
+            (6, false) => (0.0, None),
+            (7, false) => (255.0, None),
+            (s, false) => ((r0 * f32::from(6 - s) + r1 * f32::from(s - 1)) / 5.0, range),
+        };
+        ([v.round() as u8, 0, 0, 255], range)
+    }
+
+    /// BC7 mode 6 with every index 0: endpoint 0 with its p-bit, exactly.
+    fn bc7_mode6_texel(block: &[u8], _: usize, _: usize) -> ([u8; 4], Range) {
+        let v = u128::from_le_bytes(block.try_into().expect("16 bytes"));
+        assert_eq!(v & 0x7f, 0x40, "a mode 6 block");
+        let p0 = ((v >> 63) & 1) as u8;
+        let end0 = |at: u32| (((v >> at) & 0x7f) as u8) << 1 | p0;
+        ([end0(7), end0(21), end0(35), end0(49)], None)
+    }
+
+    fn rgba8_texel(texel: &[u8], _: usize, _: usize) -> ([u8; 4], Range) {
+        ([texel[0], texel[1], texel[2], texel[3]], None)
+    }
+
+    /// The first byte where the level's own bytes of each row in
+    /// `rows` (at `pitch`) differ from the packed rows: `None` if none.
+    fn first_wrong_byte(rows: &[u8], pitch: usize, packed: &[u8], row_bytes: usize) -> Option<(usize, u8, u8)> {
+        packed.chunks_exact(row_bytes).enumerate().find_map(|(row, want)| {
+            let got = &rows[row * pitch..][..row_bytes];
+            got.iter().zip(want).position(|(g, w)| g != w).map(|i| (row * row_bytes + i, got[i], want[i]))
+        })
+    }
+
+    struct BlockCase {
+        name: &'static str,
+        format: DXGI_FORMAT,
+        element_bytes: u32,
+        block: u32,
+        texel: Texel,
+        /// Each level's elements, packed row after row.
+        levels: Vec<Vec<u8>>,
+    }
+
+    const CASE_SIDE: u32 = 64;
+    const CASE_LEVELS: u32 = 4;
+
+    fn xorshift(seed: &mut u32) -> u32 {
+        *seed ^= *seed << 13;
+        *seed ^= *seed >> 17;
+        *seed ^= *seed << 5;
+        *seed
+    }
+
+    /// Elements across level `level` of the case's texture.
+    fn across(case: &BlockCase, level: u32) -> usize {
+        (CASE_SIDE >> level).max(1).div_ceil(case.block) as usize
+    }
+
+    /// The cases: BC1 and BC4 from the production serializer (native
+    /// Fortran with `wombatvi-formats/native-bc7`), BC7 mode 6 and RGBA8
+    /// from known bytes. Every level has its own values.
+    fn block_cases() -> Vec<BlockCase> {
+        let mut seed = 0x2f6b_91d3u32;
+        let mut cases = Vec::new();
+        for (name, bc, format) in [("BC1", 1u8, DXGI_FORMAT_BC1_UNORM), ("BC4", 4, DXGI_FORMAT_BC4_UNORM)] {
+            let mut case = BlockCase { name, format, element_bytes: 8, block: 4, texel: if bc == 1 { bc1_texel } else { bc4_texel }, levels: Vec::new() };
+            for level in 0..CASE_LEVELS {
+                let n = across(&case, level).pow(2);
+                let fields: Vec<([u8; 8], [u8; 32])> = (0..n)
+                    .map(|_| {
+                        let mut ep = [0u8; 8];
+                        let masks: &[u32] = if bc == 1 { &[31, 63, 31, 31, 63, 31] } else { &[255, 255] };
+                        for (e, &mask) in ep.iter_mut().zip(masks) {
+                            *e = (xorshift(&mut seed) & mask) as u8;
+                        }
+                        let mut ix = [0u8; 32];
+                        for i in &mut ix[..16] {
+                            *i = (xorshift(&mut seed) & if bc == 1 { 3 } else { 7 }) as u8;
+                        }
+                        (ep, ix)
+                    })
+                    .collect();
+                let mut packed = vec![0u8; n * 8];
+                wombatvi_formats::bcpack::serialize_fixture_blocks(bc, &fields, &mut packed).expect("the production serializer");
+                case.levels.push(packed);
+            }
+            cases.push(case);
+        }
+        let mut bc7 = BlockCase { name: "BC7 mode 6", format: DXGI_FORMAT_BC7_UNORM, element_bytes: 16, block: 4, texel: bc7_mode6_texel, levels: Vec::new() };
+        let mut rgba8 = BlockCase { name: "RGBA8", format: DXGI_FORMAT_R8G8B8A8_UNORM, element_bytes: 4, block: 1, texel: rgba8_texel, levels: Vec::new() };
+        for level in 0..CASE_LEVELS {
+            let n = across(&bc7, level).pow(2);
+            let mut packed = Vec::with_capacity(n * 16);
+            for _ in 0..n {
+                // Mode 6, eight 7-bit endpoints, p-bits; indices 0.
+                let mut v: u128 = 0x40;
+                for k in 0..8 {
+                    v |= u128::from(xorshift(&mut seed) & 0x7f) << (7 + 7 * k);
+                }
+                v |= u128::from(xorshift(&mut seed) & 3) << 63;
+                packed.extend_from_slice(&v.to_le_bytes());
+            }
+            bc7.levels.push(packed);
+            let n = across(&rgba8, level).pow(2);
+            rgba8.levels.push((0..n * 4).map(|_| xorshift(&mut seed) as u8).collect());
+        }
+        cases.push(bc7);
+        cases.push(rgba8);
+        cases
+    }
+
+    /// TEXTURE.NUKE P0.2/P0.7 end to end, for each case's four-level
+    /// 64x64 texture: tiled in a GFX10 layout (SW_64KB_S; the XOR modes have
+    /// no address pattern here, and the layout's addresses are checked
+    /// against addrlib by `texture_layout_check`), detiled at the card's
+    /// pitches by the production paths (native plan with `hybrid-preload`,
+    /// and the Rust walk), uploaded, read back whole, and every texel of
+    /// every level loaded by a shader. Negative controls: one changed byte
+    /// is found by the byte comparison, one changed texel by the texel one.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn known_blocks_survive_tiling_upload_and_sampling() {
+        use wombatvi_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        let mut rig = Rig::new(true, false).expect("hardware D3D12 fixture unavailable");
+        rig.step = "TEXTURE.NUKE known blocks end to end";
+        let cs = compile(BLOCK_LOOK, s!("look"), s!("cs_5_1")).expect("the load shader");
+        let (root, pipeline): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            // SAFETY: plain object creation from the compiled shader.
+            let root: ID3D12RootSignature = rig.device.CreateRootSignature(0, &cs[..]).expect("the root signature");
+            let pipeline = rig
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE {
+                        pShaderBytecode: cs.as_ptr().cast(),
+                        BytecodeLength: cs.len(),
+                    },
+                    ..Default::default()
+                })
+                .expect("the load pipeline");
+            (root, pipeline)
+        };
+        let mut negative_done = false;
+        for case in block_cases() {
+            // S2: the title's tiled bytes.
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: CASE_SIDE,
+                height: CASE_SIDE,
+                depth: 1,
+                mips: CASE_LEVELS,
+                element_bytes: case.element_bytes,
+                block: case.block,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            })
+            .expect("a GFX10 layout");
+            let mut tiled = vec![0u8; layout.size as usize];
+            for (level, packed) in case.levels.iter().enumerate() {
+                let row = across(&case, level as u32) * case.element_bytes as usize;
+                layout.tile(&mut tiled, level as u32, 0, packed, row, 0).expect("tiling the known elements");
+            }
+            // S3/S4: detiled into staging at the card's footprints.
+            let desc = Rig::desc(case.format, CASE_SIDE, CASE_LEVELS as u16, false);
+            let laid = rig.footprints(&desc);
+            let mut staging = vec![0xa5u8; laid.total as usize];
+            for level in 0..CASE_LEVELS as usize {
+                let f = laid.footprints[level];
+                let (pitch, rows) = (f.Footprint.RowPitch as usize, laid.rows[level] as usize);
+                let row = across(&case, level as u32) * case.element_bytes as usize;
+                // The last row of the last level is not padded to the pitch (as in production).
+                let len = (pitch * rows).min(staging.len() - f.Offset as usize);
+                let part = &mut staging[f.Offset as usize..][..len];
+                layout.detile(&tiled, level as u32, 0, part, pitch, 0).expect("the Rust detile walk");
+                if let Some((at, got, want)) = first_wrong_byte(part, pitch, &case.levels[level], row) {
+                    panic!("{} level {level}: staged byte {at} is {got:#04x}, the known value {want:#04x}", case.name);
+                }
+                #[cfg(feature = "hybrid-preload")]
+                {
+                    let plan = layout.cached_detile_plan(level as u32, 0, pitch).expect("a native detile plan");
+                    let mut planned = vec![0x5au8; pitch * rows];
+                    assert!(plan.execute(&tiled, &mut planned), "{} level {level}: the native plan ran", case.name);
+                    if let Some((at, got, want)) = first_wrong_byte(&planned, pitch, &case.levels[level], row) {
+                        panic!("{} level {level}: native plan byte {at} is {got:#04x}, the known value {want:#04x}", case.name);
+                    }
+                }
+            }
+            // S5/S6: upload, whole read-back, every texel loaded.
+            let heap = D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_DEFAULT,
+                ..Default::default()
+            };
+            let upload = rig.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, laid.total);
+            let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, laid.total);
+            let bases: Vec<u32> = (0..CASE_LEVELS).scan(0u32, |at, level| {
+                let here = *at;
+                *at += ((CASE_SIDE >> level).pow(2)) * 4;
+                Some(here)
+            }).collect();
+            let texel_bytes = u64::from(bases[CASE_LEVELS as usize - 1] + (CASE_SIDE >> (CASE_LEVELS - 1)).pow(2) * 4);
+            let words = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, texel_bytes);
+            let seen = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, texel_bytes);
+            // SAFETY: plain object creation; the staging bytes fill the
+            // mapped upload buffer; the view's heap outlives the run.
+            let (texture, views) = unsafe {
+                let mut texture: Option<ID3D12Resource> = None;
+                rig.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)
+                    .expect("the texture");
+                let texture = texture.expect("the texture");
+                let mut data = std::ptr::null_mut();
+                upload.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)).unwrap();
+                std::slice::from_raw_parts_mut(data.cast::<u8>(), staging.len()).copy_from_slice(&staging);
+                upload.Unmap(0, None);
+                let views: ID3D12DescriptorHeap = rig
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .expect("a view heap");
+                rig.device.CreateShaderResourceView(&texture, None, views.GetCPUDescriptorHandleForHeapStart());
+                (texture, views)
+            };
+            rig.check("the texture and its view made");
+            rig.run(|list| {
+                // SAFETY: an open list; every object outlives the run.
+                unsafe {
+                    for (level, f) in laid.footprints.iter().enumerate() {
+                        list.CopyTextureRegion(&sub(&texture, level as u32), 0, 0, 0, &placed(&upload, *f), None);
+                    }
+                    list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    for (level, f) in laid.footprints.iter().enumerate() {
+                        list.CopyTextureRegion(&placed(&back, *f), 0, 0, 0, &sub(&texture, level as u32), None);
+                    }
+                    list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                    list.SetDescriptorHeaps(&[Some(views.clone())]);
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&pipeline);
+                    list.SetComputeRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+                    list.SetComputeRootUnorderedAccessView(1, words.GetGPUVirtualAddress());
+                    for level in 0..CASE_LEVELS {
+                        let side = CASE_SIDE >> level;
+                        let constants = [level, side, bases[level as usize]];
+                        list.SetComputeRoot32BitConstants(2, 3, constants.as_ptr().cast(), 0);
+                        list.Dispatch(side.div_ceil(8), side.div_ceil(8), 1);
+                    }
+                    list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyBufferRegion(&seen, 0, &words, 0, texel_bytes);
+                }
+            });
+            // SAFETY: read-back buffers the finished list copied into.
+            let (read, loaded) = unsafe {
+                let mut data = std::ptr::null_mut();
+                back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: laid.total as usize }), Some(&mut data)).unwrap();
+                let read = std::slice::from_raw_parts(data.cast::<u8>(), laid.total as usize).to_vec();
+                back.Unmap(0, None);
+                seen.Map(0, Some(&D3D12_RANGE { Begin: 0, End: texel_bytes as usize }), Some(&mut data)).unwrap();
+                let loaded = std::slice::from_raw_parts(data.cast::<u8>(), texel_bytes as usize).to_vec();
+                seen.Unmap(0, None);
+                (read, loaded)
+            };
+            let (mut interpolated, mut worst) = (0usize, 0u8);
+            for level in 0..CASE_LEVELS as usize {
+                let f = laid.footprints[level];
+                let pitch = f.Footprint.RowPitch as usize;
+                let row = across(&case, level as u32) * case.element_bytes as usize;
+                let part = &read[f.Offset as usize..];
+                if let Some((at, got, want)) = first_wrong_byte(part, pitch, &case.levels[level], row) {
+                    panic!("{} level {level}: read-back byte {at} is {got:#04x}, the known value {want:#04x}", case.name);
+                }
+                if !negative_done {
+                    // Negative control: the same comparison finds one changed byte.
+                    let mut wrong = part[..(pitch * laid.rows[level] as usize).min(part.len())].to_vec();
+                    wrong[pitch + 3] ^= 0x10;
+                    assert!(first_wrong_byte(&wrong, pitch, &case.levels[level], row).is_some(), "the byte comparison finds a changed byte");
+                }
+                let side = (CASE_SIDE >> level) as usize;
+                let per = across(&case, level as u32);
+                let elem = case.element_bytes as usize;
+                let mut check = |x: usize, y: usize, got: [u8; 4], counted: bool| -> Result<(), String> {
+                    let (bx, by) = (x / case.block as usize, y / case.block as usize);
+                    let element = &case.levels[level][(by * per + bx) * elem..][..elem];
+                    let (want, range) = (case.texel)(element, x % case.block as usize, y % case.block as usize);
+                    let d = (0..4).map(|c| want[c].abs_diff(got[c])).max().unwrap_or(0);
+                    if range.is_some() && counted {
+                        interpolated += 1;
+                        worst = worst.max(d);
+                    }
+                    // Endpoints and constants exactly; interpolants (whose
+                    // precision D3D leaves to the card) between their
+                    // endpoints, the deviation measured and reported.
+                    let fits = match range {
+                        None => d == 0,
+                        Some((lo, hi)) => (0..4).all(|c| lo[c] <= got[c] && got[c] <= hi[c]),
+                    };
+                    if want[3] != got[3] || !fits {
+                        return Err(format!("{} level {level} texel ({x}, {y}): loaded {got:?}, the format gives {want:?} (element {element:02x?})", case.name));
+                    }
+                    Ok(())
+                };
+                for y in 0..side {
+                    for x in 0..side {
+                        let at = bases[level] as usize + (y * side + x) * 4;
+                        let got: [u8; 4] = loaded[at..at + 4].try_into().unwrap();
+                        if let Err(e) = check(x, y, got, true) {
+                            panic!("{e}");
+                        }
+                    }
+                }
+                if !negative_done {
+                    // Negative control: the same check refuses a changed texel.
+                    let at = bases[level] as usize;
+                    let mut got: [u8; 4] = loaded[at..at + 4].try_into().unwrap();
+                    got[3] ^= 0x40;
+                    assert!(check(0, 0, got, false).is_err(), "the texel check refuses a changed texel");
+                    negative_done = true;
+                }
+            }
+            eprintln!(
+                "{}: {CASE_LEVELS} levels tiled, detiled{}, uploaded, read back byte-exact, every texel loaded (endpoints exact; {interpolated} interpolants between their endpoints, at most {worst} from the format's rounding)",
+                case.name,
+                if cfg!(feature = "hybrid-preload") { " (native plan and Rust walk)" } else { " (Rust walk)" }
+            );
+        }
+        assert!(negative_done);
     }
 
     #[test]
@@ -1525,6 +1935,42 @@ void look() {
         assert_eq!(varr.MostDetailedMip, 2);
         assert_eq!(varr.MipLevels, 4);
         assert_eq!(varr.ResourceMinLODClamp, 0.0);
+    }
+
+    #[test]
+    fn native_mip_window_matches_reference() {
+        for levels in [0, 1, 4, 16, u32::MAX] {
+            for first in [0u32, 1, 3, 15, 16, u32::MAX - 1, u32::MAX] {
+                for most in [0, 1, 3, 16, u32::MAX] {
+                    for count in [0u32, 1, 4, 16, u32::MAX] {
+                        for lod in [-0.0f32, 0.0, -1.0, 0.25, 5.75, f32::INFINITY, f32::NAN] {
+                            let expected = if first < levels && first > most {
+                                let skip = first - most;
+                                let count = if count == u32::MAX {
+                                    count
+                                } else {
+                                    count.saturating_sub(skip).clamp(1, levels - first)
+                                };
+                                let lod = if lod > 0.0 {
+                                    (lod - skip as f32).max(0.0)
+                                } else {
+                                    lod
+                                };
+                                (first, count, lod.to_bits())
+                            } else {
+                                (most, count, lod.to_bits())
+                            };
+                            let (mut start, mut mips, mut clamp) = (most, count, lod);
+                            // SAFETY: all three pointers are to distinct mutable locals.
+                            unsafe {
+                                wombatvi_srv_mip_window_v1(first, levels, &mut start, &mut mips, &mut clamp)
+                            };
+                            assert_eq!((start, mips, clamp.to_bits()), expected);
+                        }
+                    }
+                }
+            }
+        }
     }
 
     #[test]

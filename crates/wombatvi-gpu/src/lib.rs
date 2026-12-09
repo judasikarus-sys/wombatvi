@@ -17,6 +17,9 @@
 
 #[cfg(windows)]
 mod ahead;
+// AGILITY.TEST: the test executables' Agility SDK exports and runtime check.
+#[cfg(all(test, windows, target_env = "msvc", target_arch = "x86_64"))]
+mod agility_test;
 mod ambient;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod capture;
@@ -60,6 +63,8 @@ pub mod pipeline;
 #[cfg(windows)]
 mod picked;
 #[cfg(windows)]
+pub mod texture_trace;
+#[cfg(windows)]
 mod pool;
 #[cfg(all(windows, feature = "diagnostics"))]
 mod popwatch;
@@ -77,6 +82,8 @@ pub mod resource;
 pub mod root;
 #[cfg(windows)]
 mod safecopy;
+#[cfg(all(windows, feature = "native-p1p2"))]
+mod native_p1p2;
 #[cfg(windows)]
 mod sampler;
 #[cfg(windows)]

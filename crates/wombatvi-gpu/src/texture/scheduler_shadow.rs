@@ -4,6 +4,7 @@ use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
 use std::sync::OnceLock;
 
 #[repr(C)]
+#[derive(Clone, Copy)]
 struct Batch {
     n: i32,
     flags: *const i32,
@@ -42,9 +43,23 @@ unsafe extern "C" {
 #[derive(Clone, Copy)]
 struct Candidate { flags: i32, age: i32, bytes: i64 }
 
+#[cfg(feature = "native-p1p2")]
+#[repr(C)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct Stamp { lifetime: u64, generation: u64 }
+#[cfg(feature = "native-p1p2")]
+#[link(name = "wombatvi_p1p2", kind = "raw-dylib")]
+unsafe extern "C" {
+    fn wb_texture_plan_stamped(batch:*const Batch, limits:*const Limits, expected:*const Stamp,
+        observed:*const Stamp, out:*mut i32, capacity:i32, result:*mut ResultV1,
+        strategy:*mut i32, asm_used:*mut i32)->i32;
+}
+
 pub(super) struct Snapshot {
     candidates: Vec<Candidate>,
     depth: usize,
+    #[cfg(feature = "native-p1p2")]
+    jobs: Option<Vec<std::sync::Arc<super::Job>>>,
 }
 
 // Disabled by default; sample at most every 128 nonempty batches.
@@ -67,7 +82,12 @@ pub(super) fn sample(queue: &JobQueue) -> Option<Snapshot> {
                 bytes: cost.min(i64::MAX as u64) as i64,
             }
         }).collect();
-    Some(Snapshot { candidates, depth })
+    #[cfg(feature = "native-p1p2")]
+    let jobs = crate::native_p1p2::texture_on().then(|| queue.urgent.iter().chain(queue.ordinary.iter()).take(1024).cloned().collect());
+    Some(Snapshot { candidates, depth,
+        #[cfg(feature = "native-p1p2")]
+        jobs,
+    })
 }
 
 // Deliberately uses zero additional local bytes: ready-queue resources are already
@@ -110,6 +130,13 @@ fn compare(candidates: &[Candidate]) -> Result<(ResultV1, i32, i32, u128, u128),
 
 pub(super) fn observe(snapshot: Snapshot, actual_count: usize) {
     let count = snapshot.candidates.len();
+    #[cfg(feature = "native-p1p2")]
+    if let Some(jobs) = &snapshot.jobs {
+        match compare_stamped(&snapshot.candidates, jobs) {
+            Ok((selected, stale)) => tracing::info!(selected, stale, "TEXTURE.NATIVE stamped shadow (no execution)"),
+            Err(error) => tracing::warn!(error, "TEXTURE.NATIVE stamped shadow rejected (no execution)"),
+        }
+    }
     match compare(&snapshot.candidates) {
         Ok((r, strategy, asm_used, reference_ns, native_ns)) => tracing::info!(
             queue_depth = snapshot.depth, sampled = count, actual_count,
@@ -118,6 +145,41 @@ pub(super) fn observe(snapshot: Snapshot, actual_count: usize) {
             "K5 texture scheduler shadow (no execution)"),
         Err(error) => tracing::warn!(error, "K5 texture scheduler shadow rejected (no execution)"),
     }
+}
+
+// Outside the queue lock. We borrow retained jobs and take provisional observations;
+// this must never choose or submit real work. Worker::work retains its original checks.
+#[cfg(feature = "native-p1p2")]
+fn compare_stamped(candidates:&[Candidate],jobs:&[std::sync::Arc<super::Job>])->Result<(i32,usize), &'static str> {
+    if candidates.len()!=jobs.len(){return Err("snapshot length mismatch");}
+    let n=i32::try_from(jobs.len()).map_err(|_|"batch too large")?;
+    let flags:Vec<_>=candidates.iter().map(|c|c.flags).collect();
+    let age:Vec<_>=candidates.iter().map(|c|c.age).collect();
+    let demand=vec![0i32;jobs.len()];
+    let bytes:Vec<_>=candidates.iter().map(|c|c.bytes).collect();
+    let local=vec![0i64;jobs.len()];
+    let expected:Vec<_>=jobs.iter().map(|j|Stamp{lifetime:j.copy.serial,generation:j.epoch}).collect();
+    let observed:Vec<_>=jobs.iter().map(|j|Stamp{
+        // If staging identity or generation is invalid, force a mismatch. Ordinary
+        // jobs retain the existing epoch-only check (no hybrid staging claim).
+        lifetime:if !j.hybrid || j.current(){j.copy.serial}else{j.copy.serial^1},
+        generation:super::super::registry::epoch(j.resource),
+    }).collect();
+    let stale=expected.iter().zip(&observed).filter(|(e,o)|e!=o).count();
+    let masked:Vec<_>=flags.iter().zip(expected.iter().zip(&observed)).map(|(&f,(e,o))|if e==o{f}else{0}).collect();
+    let batch=Batch{n,flags:flags.as_ptr(),age:age.as_ptr(),demand:demand.as_ptr(),upload_bytes:bytes.as_ptr(),new_local_bytes:local.as_ptr()};
+    let ref_batch=Batch{flags:masked.as_ptr(),..batch};
+    let limits=Limits{local_budget:0,local_used:0,reserve:0,pending_local:0,staging_free:BATCH.0 as i64,transfer_cap:BATCH.0 as i64};
+    let mut a=vec![0i32;jobs.len()];let mut b=vec![0i32;jobs.len()];
+    let(mut r,mut z)=(ResultV1::default(),ResultV1::default());
+    let(mut strategy,mut asm_used)=(0,0);
+    // SAFETY: all arrays have n entries, output buffers are disjoint, and no pointer is retained.
+    let rc=unsafe{fox_texture_plan_v1(0,&ref_batch,&limits,a.as_mut_ptr(),n,&mut r)};
+    // SAFETY: same stable arrays, stamps are C-layout with n entries.
+    let nc=unsafe{wb_texture_plan_stamped(&batch,&limits,expected.as_ptr(),observed.as_ptr(),b.as_mut_ptr(),n,&mut z,&mut strategy,&mut asm_used)};
+    if rc!=0||nc!=0||r!=z||r.selected<0||r.selected>n{return Err("stamped plan mismatch");}
+    if a[..r.selected as usize]!=b[..z.selected as usize]{return Err("stamped order mismatch");}
+    Ok((z.selected,stale))
 }
 
 #[cfg(test)]

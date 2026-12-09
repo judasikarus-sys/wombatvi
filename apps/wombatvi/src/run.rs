@@ -218,7 +218,7 @@ pub fn run(
     } else {
         cfg.cache_subdir("images")?
     };
-    wombatvi_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    wombatvi_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir(crate::SHADER_CACHE_PATH)?);
     let image = wombatvi_loader::load(&prepared, &images)?;
     // The program is mapped from the copy `load` wrote: the file's bytes
     // and their patched copy are not read again, and were held for the
@@ -587,7 +587,7 @@ fn poke(base: usize, size: usize) {
 /// DLLs the host or our runtime provide are never taken from the title.
 #[cfg(windows)]
 fn title_dll(host: &wombatvi_hle::HostPolicy, dll: &str) -> bool {
-    !host.allows(dll) && !wombatvi_hle::registry().iter().any(|m| m.serves(dll))
+    !host.allows(dll) && !wombatvi_hle::serves(dll)
 }
 
 /// The DLLs among `imported` (the main image's static imports) that must

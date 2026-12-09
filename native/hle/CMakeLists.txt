@@ -1,0 +1,7 @@
+# SPDX-License-Identifier: AGPL-3.0-or-later (original WOMBATVI code)
+add_library(wombatvi_hle_native STATIC registry.cpp)
+target_compile_features(wombatvi_hle_native PUBLIC cxx_std_20)
+find_package(Threads REQUIRED)
+add_executable(wombatvi_hle_check registry_check.cpp)
+target_link_libraries(wombatvi_hle_check PRIVATE wombatvi_hle_native Threads::Threads)
+add_test(NAME wombatvi_hle_check COMMAND wombatvi_hle_check)

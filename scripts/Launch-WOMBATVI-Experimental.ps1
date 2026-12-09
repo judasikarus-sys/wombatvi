@@ -14,6 +14,7 @@ param(
     [switch]$CompareBc7,
     [switch]$NoPrepare,
     [switch]$Check,
+    [string]$RuntimeLog,
     [ValidateRange(1, 256)][int]$PreloadWorkers = 8,
     [ValidateSet('TILL', 'FRAN', 'FRÅN', 'On', 'Off')][string]$NativeDetile = 'FRAN',
     [ValidateSet('TILL', 'FRAN', 'FRÅN', 'On', 'Off')][string]$RamOffload = 'FRAN',
@@ -119,7 +120,7 @@ if ($Game) {
 } elseif (-not $Check) {
     throw 'Pass -Game with the title executable or its directory.'
 }
-if ($Check) { return }
+if ($Check -and $More.Count -eq 0) { return }
 $overrides = @{ VICTORY_BC7_NATIVE = Get-Bit $backendOn; VICTORY_HYBRID_PRELOAD = Get-Bit $preloadOn; VICTORY_PRELOAD_CACHE = Get-Bit $preloadCacheOn; VICTORY_NATIVE_DETILE = Get-Bit $nativeDetileOn }
 if ($RamStudy -or $ramOn) {
     $overrides.VICTORY_RAM_OFFLOAD = Get-Bit $ramOn
@@ -146,6 +147,24 @@ foreach ($entry in $More.GetEnumerator()) {
     $overrides[$entry.Key] = [string]$entry.Value
 }
 
+# CAPTURE.PREFLIGHT: switches set in this window are NOT passed to the game (cleared below); only the
+# launcher's own settings and -More are. Name the ones dropped, and show the diagnostic controls that go in.
+$kept = 'VICTORY_GAME_DIR', 'VICTORY_DATA_DIR', 'VICTORY_CACHE_DIR', 'VICTORY_STREAMLINE_DIR'
+$dropped = @(Get-ChildItem Env:VICTORY_*, Env:WOMBATVI_* -ErrorAction SilentlyContinue |
+    Where-Object { $_.Name -notin $kept -and -not $overrides.ContainsKey($_.Name) } | ForEach-Object Name)
+if ($dropped.Count) {
+    Write-Warning ("Not passed to the game (set in this window; pass them with -More @{ NAME = 'value' }): " + ($dropped -join ', '))
+}
+$diagnostic = @($overrides.Keys | Where-Object { $_ -match '^(VICTORY|WOMBATVI)_(CAPTURE|DUMP_TARGETS|DIAG_|LOG$|TEXTURE_TRACE)' } | Sort-Object)
+if ($diagnostic.Count) {
+    Write-Host ('Diagnostics passed to the game: ' + (($diagnostic | ForEach-Object { "$_=$($overrides[$_])" }) -join ' '))
+    $captureDir = if ($overrides.ContainsKey('WOMBATVI_CAPTURE')) { $overrides.WOMBATVI_CAPTURE } else { $overrides.VICTORY_CAPTURE }
+    if ($captureDir -and -not $Check) {
+        New-Item -ItemType Directory -Force -Path $captureDir | Out-Null
+        Write-Host "Capture folder: $((Resolve-Path -LiteralPath $captureDir).Path)"
+    }
+}
+
 $saved = @{}
 # Both namespaces: WOMBATVI_* (canonical, wins in the executable) and the legacy VICTORY_*.
 Get-ChildItem Env:VICTORY_*, Env:WOMBATVI_* -ErrorAction SilentlyContinue | ForEach-Object { $saved[$_.Name] = $_.Value }
@@ -161,7 +180,7 @@ try {
         # Windows PowerShell 5.1 turns redirected native stderr into error records.
         # Let the play script consume them and check the native exit code.
         $ErrorActionPreference = 'Continue'
-        & $play -Exe $gamePath.FullName -Res $Resolution -Dlss $Dlss -SeriesS:$SeriesS -FrameGen:$FrameGen -NoPrepare:$NoPrepare -More $overrides
+        & $play -Exe $gamePath.FullName -Check:$Check -RuntimeLog $RuntimeLog -Res $Resolution -Dlss $Dlss -SeriesS:$SeriesS -FrameGen:$FrameGen -NoPrepare:$NoPrepare -More $overrides
     }
 } finally {
     $env:LOCALAPPDATA = $savedLocal

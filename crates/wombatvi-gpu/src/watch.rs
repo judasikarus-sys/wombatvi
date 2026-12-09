@@ -65,6 +65,22 @@ impl Journal {
             return before;
         }
         let all = self.parts.entry(page).or_insert([before; PARTS]);
+        #[cfg(feature = "native-p1p2")]
+        if crate::native_p1p2::watch_on() {
+            let before_parts = *all;
+            crate::native_p1p2::note_parts(all, parts, now);
+            if crate::native_p1p2::verify() {
+                let mut reference = before_parts;
+                for (k, at) in reference.iter_mut().enumerate() {
+                    if parts >> k & 1 != 0 { *at = now; }
+                }
+                if *all != reference {
+                    tracing::error!("WATCH.NATIVE update mismatch; using reference");
+                    *all = reference;
+                }
+            }
+            return before;
+        }
         for (k, at) in all.iter_mut().enumerate() {
             if parts >> k & 1 != 0 {
                 *at = now;
@@ -76,7 +92,17 @@ impl Journal {
     /// The parts of `page` written by an asking after `taken`.
     fn parts_since(&self, page: usize, taken: u64) -> u16 {
         match self.parts.get(&page) {
-            Some(all) => all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k),
+            Some(all) => {
+                #[cfg(feature = "native-p1p2")]
+                if crate::native_p1p2::watch_on() {
+                    let native = crate::native_p1p2::parts_since(all, taken);
+                    if !crate::native_p1p2::verify() { return native; }
+                    let reference = all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k);
+                    if native != reference { tracing::error!("WATCH.NATIVE mask mismatch; using reference"); }
+                    return reference;
+                }
+                all.iter().enumerate().filter(|(_, at)| **at > taken).fold(0, |m, (k, _)| m | 1 << k)
+            },
             None => WHOLE,
         }
     }
@@ -2268,6 +2294,12 @@ fn shown_at(at: usize, len: usize, block: usize, others: &[usize]) -> impl Itera
 /// to the texture pass ([`gpu_journal`]).
 pub(crate) fn landing(at: usize, len: usize) -> crate::texture::registry::Landing {
     let others = elsewhere(at, len);
+    if crate::texture_trace::active() {
+        crate::texture_trace::notified(at, len, "GPU landing");
+        for (block, alias) in &others {
+            shown_at(at, len, *block, alias).for_each(|(at, len)| crate::texture_trace::notified(at, len, "GPU landing (another address of its pages)"));
+        }
+    }
     // PHONE.P0 / SHADOW.ALIAS evidence: against placed textures, here and
     // at the other addresses the same pages are shown at.
     #[cfg(all(windows, feature = "diagnostics"))]
@@ -2955,6 +2987,7 @@ fn unguard(g: &mut Guards, blocks: &[usize]) {
 /// The runtime calls it (as `kernel_will_write`) before the title's kernel
 /// reads into its own memory.
 pub fn writing(at: usize, len: usize) {
+    crate::texture_trace::notified(at, len, "kernel or DirectStorage write (writing)");
     open_for_write(at, len);
     // A placed texture there changes with no descriptor written.
     crate::descriptor::host::remapped(at, len);
@@ -2987,6 +3020,7 @@ pub struct KernelWrite(usize, usize);
 /// write fail (the kernel does not fault into our handler): a read cut
 /// short, which the title takes for what the file holds.
 pub fn kernel_writing(at: usize, len: usize) -> KernelWrite {
+    crate::texture_trace::notified(at, len, "kernel write begins (kernel_writing)");
     // The kernel's write does not fault into the handler.
     materialize(at, len);
     let (first, last) = (at / BLOCK, at.saturating_add(len).div_ceil(BLOCK));
@@ -3072,6 +3106,7 @@ pub fn title_memory_written(at: usize, len: usize, pages: bool) {
     if len == 0 {
         return;
     }
+    crate::texture_trace::notified(at, len, if pages { "page write (title_memory_written)" } else { "read finished (title_memory_written)" });
     let mode = page_writes();
     let end = at.saturating_add(len);
     if pages {
@@ -3648,6 +3683,8 @@ pub(crate) fn install() {
         }
         let at = r.ExceptionInformation[1];
         let block = at / BLOCK;
+        // A traced texture's title CPU writes (atomics only).
+        crate::texture_trace::faulted(at);
         if ours.is_none()
             && PROTECTED.any(block, block + 1)
             // SAFETY: the context the system passes, to go on from.

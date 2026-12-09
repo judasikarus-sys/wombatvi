@@ -131,19 +131,30 @@ const TEXTURE_3D: u32 = 4;
 /// formats. The console adds 116/117 (10-bit float color), 118-120 (16-bit
 /// depth with 8-bit stencil, two planes: 3 bytes per texel), 189 (signed
 /// 10-bit color), 190 (two 4-bit channels) and 191 (24/8 color).
+/// TEXTURE.NUKE P0.1: the table is native (`native/texture_layout/
+/// texture_format.f90`, fixture `rta_texture_format`).
 pub(crate) fn element(format: u32) -> Option<(u64, u64)> {
-    Some(match format {
-        1..=4 => (16, 1),
-        5..=8 => (12, 1),
-        9..=22 => (8, 1),
-        23..=47 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1),
-        118..=120 => (3, 1),
-        48..=59 | 68 | 69 | 85 | 86 | 115 => (2, 1),
-        60..=65 | 190 => (1, 1),
-        70..=72 | 79..=81 => (8, 4),
-        73..=78 | 82..=84 | 94..=99 => (16, 4),
-        _ => return None,
-    })
+    let format = i32::try_from(format).ok()?;
+    let mut out = [0i32; 4];
+    // SAFETY: four writable words; the table has no other effect.
+    (unsafe { wombatvi_wtl_format_v1(format, &mut out) } == 0).then(|| (out[0] as u64, out[1] as u64))
+}
+
+// The native format table: host bytes, texels per edge, console
+// first-plane bytes (0: none), separate console stencil plane.
+#[link(name = "wombatvi_descriptor_live", kind = "raw-dylib")]
+unsafe extern "C" {
+    fn wombatvi_wtl_format_v1(dxgi: i32, out: &mut [i32; 4]) -> i32;
+}
+
+/// The native table's console plane, as `wombatvi_formats::texture::format`
+/// has it (pinned by `format_table_matches_formats`).
+#[cfg(test)]
+fn console_plane(format: u32) -> Option<(u32, u32, bool)> {
+    let mut out = [0i32; 4];
+    // SAFETY: as in `element`.
+    let ok = unsafe { wombatvi_wtl_format_v1(format as i32, &mut out) } == 0;
+    (ok && out[2] != 0).then(|| (out[2] as u32, out[1] as u32, out[3] != 0))
 }
 
 /// A texture's layout in console memory, as the console's layout library
@@ -361,7 +372,9 @@ pub(crate) struct Twin {
     /// that plane (8 bits a texel) and this the buffer the two are copied
     /// through: no colour format shares a family with a depth-stencil
     /// format, but the host copies between a buffer and one plane.
-    pub(crate) through: Option<windows::Win32::Graphics::Direct3D12::ID3D12Resource>,
+    /// The native COM owner lives with the twin, including when a recorded
+    /// host list retains the twin after the guest resource is released.
+    pub(crate) through: Option<NativeTexture>,
     /// For a depth texture with a stencil plane: the twin of its depth
     /// plane, 16 bits a texel for the console's 16-bit depth-stencil
     /// formats and a 32-bit float otherwise. No host colour format holds
@@ -413,7 +426,7 @@ pub(crate) fn twin_resource<'a>(
     let (_, twin) = hosted(this, true)?;
     // SAFETY: as in `host_resource`: the twin lives as long as the host
     // copy, which a depth texture keeps until the title releases it.
-    twin.map(|t| unsafe { &*std::ptr::from_ref(&t.colour.texture) })
+    twin.map(|t| unsafe { &*std::ptr::from_ref(t.colour.texture.as_resource()) })
 }
 
 /// The texture of the twin of the depth plane of `this`, a depth texture
@@ -430,7 +443,7 @@ pub(crate) fn twin_plane_resource<'a>(
     // SAFETY: as in `twin_resource`.
     twin.plane
         .as_ref()
-        .map(|p| unsafe { &*std::ptr::from_ref(&p.texture) })
+        .map(|p| unsafe { &*std::ptr::from_ref(p.texture.as_resource()) })
 }
 
 /// The colour twin for a texture described by `desc` whose host copy is
@@ -538,7 +551,7 @@ fn twin_texture(
             TWINS[1].fetch_add(1, Relaxed);
             return None;
         };
-        Some(buffer)
+        Some(NativeTexture::new(buffer))
     } else {
         None
     };
@@ -1216,6 +1229,83 @@ extern "system" fn heap_desc(this: This, out: *mut HeapDesc) {
     }
 }
 
+#[cfg(windows)]
+#[repr(C)]
+struct NativeBacking {
+    data: *mut u8,
+    owner: *mut c_void,
+    release: Option<extern "C" fn(*mut c_void)>,
+    generation: u64,
+}
+
+#[cfg(windows)]
+#[link(name = "wombatvi_descriptor_live", kind = "raw-dylib")]
+unsafe extern "C" {
+    fn wombatvi_texreg_placed_find_v1(registry: *mut c_void, address: u64, words: *const u32) -> This;
+    fn wombatvi_texreg_placed_insert_v1(
+        registry: *mut c_void,
+        address: u64,
+        words: *const u32,
+        guest: *mut c_void,
+        release: extern "C" fn(*mut c_void),
+    ) -> i32;
+    #[cfg(feature = "diagnostics")]
+    fn wombatvi_texreg_placed_count_v1(registry: *mut c_void) -> u64;
+    #[cfg(test)]
+    fn wombatvi_texreg_placed_take_v1(registry: *mut c_void, guest: *mut c_void) -> i32;
+    fn wtr_backing_init(
+        out: *mut NativeBacking,
+        base: *mut u8,
+        offset: u64,
+        owner: *mut c_void,
+        release: Option<extern "C" fn(*mut c_void)>,
+    );
+    fn wtr_backing_drop(backing: *mut NativeBacking);
+    fn wtr_com_init(owner: *mut NativeTexture, object: *mut c_void);
+    fn wtr_com_drop(owner: *mut NativeTexture);
+}
+
+#[cfg(windows)]
+impl NativeBacking {
+    fn new(backing: Backing) -> Self {
+        extern "C" fn free_memory(owner: *mut c_void) {
+            // SAFETY: init receives the sole Box reference.
+            drop(unsafe { Box::from_raw(owner.cast::<Memory>()) });
+        }
+        extern "C" fn release_heap(owner: *mut c_void) {
+            heap_release(owner.cast());
+        }
+
+        let (base, offset, owner, release): (_, _, _, Option<extern "C" fn(*mut c_void)>) =
+            match backing {
+                Backing::Committed(memory) => {
+                    let base = memory.ptr.as_ptr();
+                    (base, 0, Box::into_raw(Box::new(memory)).cast(), Some(free_memory))
+                }
+                Backing::Placed { heap, offset } => {
+                    // SAFETY: creation validated the heap and retained one reference.
+                    let base = unsafe { (*heap.cast::<Heap>()).memory.ptr.as_ptr() };
+                    (base, offset, heap.cast_mut().cast::<c_void>(), Some(release_heap))
+                }
+                Backing::Address(at) => (at, 0, std::ptr::null_mut(), None),
+            };
+        let mut backing = std::mem::MaybeUninit::uninit();
+        // SAFETY: the native initializer writes the entire record and takes the owner.
+        unsafe {
+            wtr_backing_init(backing.as_mut_ptr(), base, offset, owner, release);
+            backing.assume_init()
+        }
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NativeBacking {
+    fn drop(&mut self) {
+        // SAFETY: this record owns the reference transferred to init.
+        unsafe { wtr_backing_drop(self) };
+    }
+}
+
 /// A resource's memory: its own, or a range of a heap it holds a reference
 /// to.
 enum Backing {
@@ -1228,6 +1318,7 @@ enum Backing {
     Address(*mut u8),
 }
 
+#[cfg(not(windows))]
 impl Drop for Backing {
     fn drop(&mut self) {
         if let Backing::Placed { heap, .. } = *self {
@@ -1236,18 +1327,77 @@ impl Drop for Backing {
     }
 }
 
+#[cfg(all(windows, feature = "diagnostics"))]
+enum BackingDescription {
+    Committed(Option<u64>),
+    Placed(u64),
+    Address,
+}
+
 #[repr(C)]
 struct Resource {
     object: Object,
     desc: ResourceDesc,
     heap: HeapProperties,
     heap_flags: u32,
+    #[cfg(windows)]
+    backing: NativeBacking,
+    #[cfg(all(windows, feature = "diagnostics"))]
+    backing_description: BackingDescription,
+    #[cfg(not(windows))]
     backing: Backing,
     /// Textures also live on the host GPU (decision 0007); buffers do not
     /// yet. With, for a depth texture the title also writes as unordered
     /// access, the colour texture shaders write instead ([`Twin`]).
     #[cfg(windows)]
     host: Hosted,
+}
+
+#[cfg(windows)]
+#[repr(C)]
+pub(crate) struct NativeTexture(*mut c_void);
+
+// SAFETY: ID3D12Resource is free-threaded, and the owner pointer is immutable
+// until exclusive destruction.
+#[cfg(windows)]
+unsafe impl Send for NativeTexture {}
+#[cfg(windows)]
+unsafe impl Sync for NativeTexture {}
+
+#[cfg(windows)]
+impl NativeTexture {
+    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> Self {
+        use windows::core::Interface;
+        let mut owner = std::mem::MaybeUninit::uninit();
+        // SAFETY: init takes the owned COM reference and initializes the record.
+        unsafe {
+            wtr_com_init(owner.as_mut_ptr(), texture.into_raw());
+            owner.assume_init()
+        }
+    }
+
+    pub(crate) fn as_resource(&self) -> &windows::Win32::Graphics::Direct3D12::ID3D12Resource {
+        use windows::core::Interface;
+        // SAFETY: the native record owns a non-null ID3D12Resource for this borrow.
+        unsafe { Interface::from_raw_borrowed(&self.0).unwrap_unchecked() }
+    }
+}
+
+#[cfg(windows)]
+impl std::ops::Deref for NativeTexture {
+    type Target = windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+
+    fn deref(&self) -> &Self::Target {
+        self.as_resource()
+    }
+}
+
+#[cfg(windows)]
+impl Drop for NativeTexture {
+    fn drop(&mut self) {
+        // SAFETY: this record owns the reference transferred at initialization.
+        unsafe { wtr_com_drop(self) };
+    }
 }
 
 /// A title texture's host copy and the state it is in. The title's barriers
@@ -1258,7 +1408,7 @@ struct Resource {
 /// lists that name it).
 #[cfg(windows)]
 pub(crate) struct HostTexture {
-    pub(crate) texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource,
+    pub(crate) texture: NativeTexture,
     pub(crate) state: std::sync::atomic::AtomicU32,
     /// The bytes the host gives it.
     bytes: u64,
@@ -1321,7 +1471,7 @@ struct Hosted {
     refused: std::sync::atomic::AtomicBool,
     /// Its host copy was let go as idle once.
     gone: std::sync::atomic::AtomicBool,
-    /// A texture of [`PLACED_TEXTURES`].
+    /// A texture in the native placed-view cache.
     placed: std::sync::atomic::AtomicBool,
     /// The lowest level a view asked for since it had no host copy
     /// ([`want_level`]; `u32::MAX`: none said).
@@ -2322,8 +2472,7 @@ pub(crate) fn placed_known(address: u64, desc: &[u32; 14]) -> Option<This> {
     let mut key = *desc;
     key[1] = 0;
     key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    map.get(&(address, key)).or_else(|| map.get(&(address, *desc))).map(|&r| r as This)
+    cached_placed_view(address, &key).or_else(|| cached_placed_view(address, desc))
 }
 
 /// For the card accounting line: whether title texture `this` has a host
@@ -2640,7 +2789,7 @@ pub(crate) fn let_go_idle() {
             let idle = made.as_ref().is_some_and(|(host, _)| {
                 crate::host::long_ago(r.host.used.load(Relaxed), idle_ms, IDLE_FRAMES)
                     && std::sync::Arc::strong_count(host) == 1
-                    && crate::host::references(&host.texture) == 1
+                    && crate::host::references(host.texture.as_resource()) == 1
             });
             if idle {
                 // Under the lock: the next use must not find the staging
@@ -2748,7 +2897,7 @@ fn back_to_card(all: &std::collections::BTreeSet<usize>, memory: Option<[u64; 4]
             && crate::host::long_ago(used, IDLE_MS, IDLE_FRAMES)
             && !crate::texture::host_wrote(at)
             && std::sync::Arc::strong_count(host) == 1
-            && crate::host::references(&host.texture) == 1;
+            && crate::host::references(host.texture.as_resource()) == 1;
         if !idle {
             return true;
         }
@@ -2843,7 +2992,7 @@ pub(crate) fn targets_census() -> [u64; 12] {
         let unmapped = placed && !crate::texture::committed(r.data().cast_const(), 1);
         let idle = crate::host::long_ago(r.host.used.load(Relaxed), 30_000, 60)
             && std::sync::Arc::strong_count(host) == 1
-            && crate::host::references(&host.texture) == 1;
+            && crate::host::references(host.texture.as_resource()) == 1;
         if unmapped {
             add(2);
         }
@@ -2898,7 +3047,7 @@ pub(crate) fn census() -> [u64; 10] {
                     // and are mapped first and unmapped last.
                     if placed_filled.is_multiple_of(EVERY) && !crate::texture::committed(r.data().cast_const(), 1) {
                         count[8] += host.bytes * EVERY;
-                        if crate::host::references(&host.texture) > 1 {
+                        if crate::host::references(host.texture.as_resource()) > 1 {
                             count[9] += host.bytes * EVERY;
                         }
                     }
@@ -2946,7 +3095,7 @@ impl HostTexture {
         HOST_TEXTURES[0].fetch_add(1, Relaxed);
         HOST_TEXTURES[1].fetch_add(bytes, Relaxed);
         HostTexture {
-            texture,
+            texture: NativeTexture::new(texture),
             state: std::sync::atomic::AtomicU32::new(state),
             bytes,
             filled: false,
@@ -2971,7 +3120,7 @@ impl HostTexture {
         // SAFETY: a live texture.
         let flags = unsafe { texture.GetDesc() }.Flags.0 as u32;
         HostTexture {
-            texture,
+            texture: NativeTexture::new(texture),
             state: std::sync::atomic::AtomicU32::new(state),
             bytes: 0,
             filled: false,
@@ -3003,7 +3152,8 @@ impl Drop for HostTexture {
 /// (never released), for the memory line.
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn placed_textures() -> u64 {
-    PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner()).len() as u64
+    // SAFETY: the process registry outlives this call.
+    unsafe { wombatvi_texreg_placed_count_v1(crate::texture::registry::handle()) }
 }
 
 /// Moves the host texture to `wanted` (a host texture state); the host
@@ -3428,7 +3578,13 @@ pub(crate) fn texture_memory(this: This) -> Option<(*const u8, ResourceDesc)> {
 /// resource lives. A committed resource's memory and a heap's are ours,
 /// allocated and zeroed whole when they were made.
 pub(crate) fn at_title_address(this: This) -> bool {
-    !this.is_null() && matches!(resource(this).backing, Backing::Address(_))
+    if this.is_null() {
+        return false;
+    }
+    #[cfg(windows)]
+    return resource(this).backing.release.is_none();
+    #[cfg(not(windows))]
+    matches!(resource(this).backing, Backing::Address(_))
 }
 
 /// A buffer's host memory and size; `None` for textures.
@@ -3441,6 +3597,12 @@ pub(crate) fn buffer_bytes(this: This) -> Option<(*mut u8, u64)> {
 }
 
 impl Resource {
+    #[cfg(windows)]
+    fn data(&self) -> *mut u8 {
+        self.backing.data
+    }
+
+    #[cfg(not(windows))]
     fn data(&self) -> *mut u8 {
         match self.backing {
             Backing::Committed(ref memory) => memory.ptr.as_ptr(),
@@ -3481,6 +3643,15 @@ fn hand_out_resource(
         desc,
         heap,
         heap_flags,
+        #[cfg(all(windows, feature = "diagnostics"))]
+        backing_description: match &backing {
+            Backing::Committed(memory) => BackingDescription::Committed(memory.attributes),
+            Backing::Placed { offset, .. } => BackingDescription::Placed(*offset),
+            Backing::Address(_) => BackingDescription::Address,
+        },
+        #[cfg(windows)]
+        backing: NativeBacking::new(backing),
+        #[cfg(not(windows))]
         backing,
         #[cfg(windows)]
         host: Hosted {
@@ -3748,8 +3919,16 @@ pub(crate) extern "system" fn create_at_address(
 /// its host texture is let go when nothing names it any more
 /// ([`let_go_idle`]) and made again on the next use.
 #[cfg(windows)]
-static PLACED_TEXTURES: std::sync::Mutex<std::collections::BTreeMap<(u64, [u32; 14]), usize>> =
-    std::sync::Mutex::new(std::collections::BTreeMap::new());
+static PLACED_CREATION: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+#[cfg(windows)]
+fn cached_placed_view(address: u64, words: &[u32; 14]) -> Option<This> {
+    // SAFETY: native lookup borrows the description only for this call.
+    let found = unsafe {
+        wombatvi_texreg_placed_find_v1(crate::texture::registry::handle(), address, words.as_ptr())
+    };
+    (!found.is_null()).then_some(found)
+}
 
 /// The placed textures asked for with filler words set, as asked
 /// (address and description): for [`PLACED_TWINS`]. Diagnostics builds
@@ -3836,12 +4015,46 @@ pub(crate) fn placed_bytes(desc: &[u32; 14]) -> Option<u64> {
 /// frame listing, which must not count as a use).
 #[cfg(all(windows, feature = "diagnostics"))]
 pub(crate) fn texture_at_made(address: u64, desc: &[u32; 14]) -> Option<This> {
-    let mut key = *desc;
-    key[1] = 0;
-    key[13] = 0;
-    let map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
-    let found = map.get(&(address, key)).or_else(|| map.get(&(address, *desc)))?;
-    Some(*found as This)
+    placed_known(address, desc)
+}
+
+/// PHONE.TRACE (diagnostics): the title memory a texture takes, as the
+/// texture registry and [`alias_of`] compare it: its start and its bytes.
+/// `None` for a buffer or a texture whose size is not known.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn guest_span(this: This) -> Option<(u64, u64)> {
+    if this.is_null() {
+        return None;
+    }
+    let r = resource(this);
+    if r.desc.dimension == BUFFER {
+        return None;
+    }
+    footprint(&r.desc).map(|f| (r.data() as u64, f.size))
+}
+
+/// PHONE.TRACE (diagnostics): a resource description given as words, in
+/// short (dimension, size, levels, format, layout, flags).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn describe_words(desc: &[u32; 14]) -> String {
+    // SAFETY: 56 bytes in the description's layout.
+    let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
+    format!(
+        "dim {} {}x{}x{} levels {} f{} layout {:#x} flags {:#x}",
+        d.dimension, d.width, d.height, d.depth_or_array_size, d.mip_levels, d.format, d.layout, d.flags
+    )
+}
+
+/// PHONE.TRACE (diagnostics): for a texture made for a placed view, what
+/// the host does with it: whether it has a host copy, and which target
+/// [`alias_of`] copies it from (whole or in part), if any.
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn placed_fate(this: This) -> String {
+    let copy = if made_copy(this).is_some() { "has a host copy" } else { "no host copy yet" };
+    match alias_of(this) {
+        Some(a) => format!("{copy}; alias of {:?} ({})", a.source, if a.complete { "complete" } else { "partial" }),
+        None => format!("{copy}; no alias (filled from title memory)"),
+    }
 }
 
 /// From which level on the title texture's host copy was filled, and from
@@ -3872,7 +4085,7 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
         key[13] = 0;
     }
     let desc = &key;
-    let mut map = PLACED_TEXTURES.lock().unwrap_or_else(|e| e.into_inner());
+    let _creation = PLACED_CREATION.lock().unwrap_or_else(|e| e.into_inner());
     // How many resources the filler alone would have added (a count for
     // the log: `placed_filler_twins`). Diagnostics builds only: without
     // that feature this whole block -- its mutex, its set, and its O(seen
@@ -3893,8 +4106,8 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
             }
         }
     }
-    if let Some(&r) = map.get(&(address, *desc)) {
-        return Some(r as This);
+    if let Some(view) = cached_placed_view(address, desc) {
+        return Some(view);
     }
     // SAFETY: 56 bytes in the description's layout.
     let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
@@ -3914,7 +4127,6 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     if made != S_OK {
         return None;
     }
-    map.insert((address, *desc), out as usize);
     // PHONE.P0 / SHADOW.ALIAS evidence: textures filled from title memory.
     #[cfg(feature = "diagnostics")]
     if fills(&d)
@@ -3930,6 +4142,20 @@ pub(crate) fn texture_at(address: u64, desc: &[u32; 14]) -> Option<This> {
     // (RT.A3: a view inside a target that has an exact source is copied.)
     if alias_of(out).is_none() {
         placed_inside_target(address, out);
+    }
+    extern "C" fn release_view(guest: *mut c_void) {
+        resource_release(guest.cast());
+    }
+    // SAFETY: out owns the new guest reference. The registry takes it only
+    // on success. PLACED_CREATION serializes the lookup and publication.
+    let inserted = unsafe {
+        wombatvi_texreg_placed_insert_v1(
+            crate::texture::registry::handle(), address, desc.as_ptr(), out.cast_mut().cast(), release_view,
+        )
+    };
+    if inserted != 1 {
+        resource_release(out);
+        return None;
     }
     Some(out)
 }
@@ -4052,6 +4278,13 @@ extern "system" fn gpu_address(this: This) -> u64 {
     #[cfg(feature = "diagnostics")]
     if at >> 40 != 0 {
         static ONCE: [std::sync::Once; 2] = [std::sync::Once::new(), std::sync::Once::new()];
+        #[cfg(windows)]
+        let backing = match r.backing_description {
+            BackingDescription::Committed(attributes) => format!("committed, attributes {attributes:?}"),
+            BackingDescription::Placed(offset) => format!("placed in a heap at {offset:#x}"),
+            BackingDescription::Address => "at a title address".into(),
+        };
+        #[cfg(not(windows))]
         let backing = match r.backing {
             Backing::Committed(ref m) => format!("committed, attributes {:?}", m.attributes),
             Backing::Placed { offset, .. } => format!("placed in a heap at {offset:#x}"),
@@ -4146,6 +4379,36 @@ pub(crate) fn test_buffer(width: u64) -> This {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TEXTURE.NUKE P0.1: the native format table gives, for every format
+    /// number, what the retired Rust `element` table gave (kept here as the
+    /// reference), and the console plane `wombatvi_formats::texture::format`
+    /// still has (that duplicate stays until wombatvi-formats links the DLL
+    /// unconditionally).
+    #[test]
+    fn format_table_matches_formats() {
+        fn reference(format: u32) -> Option<(u64, u64)> {
+            Some(match format {
+                1..=4 => (16, 1),
+                5..=8 => (12, 1),
+                9..=22 => (8, 1),
+                23..=47 | 67 | 87..=93 | 116 | 117 | 189 | 191 => (4, 1),
+                118..=120 => (3, 1),
+                48..=59 | 68 | 69 | 85 | 86 | 115 => (2, 1),
+                60..=65 | 190 => (1, 1),
+                70..=72 | 79..=81 => (8, 4),
+                73..=78 | 82..=84 | 94..=99 => (16, 4),
+                _ => return None,
+            })
+        }
+        for f in (0..=300).chain([u32::MAX, i32::MAX as u32, 1 << 31]) {
+            assert_eq!(element(f), reference(f), "element({f})");
+            let console = wombatvi_formats::texture::format(f).map(|c| (c.bytes, c.block, c.stencil));
+            if f <= 300 {
+                assert_eq!(console_plane(f), console, "console plane of {f}");
+            }
+        }
+    }
 
     /// A mipped BC texture in the PC's memory that the card reads
     /// ([`textures_in_pc`]): the runtime takes the heap (custom, no CPU
@@ -4885,7 +5148,7 @@ mod tests {
             });
             let entries = found.as_ref().map_or(0, |a| a.copies.len());
             println!("{name}: alias_of {plan_ns:.0} ns ({entries} entries); executor measuring pass {measure_ns:.0?} ns");
-            assert_eq!(slot::<Release>(view, 0x10)(view), 0);
+            release_cached_view(view);
         }
         assert_eq!(slot::<Release>(target, 0x10)(target), 0);
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 0);
@@ -5189,7 +5452,7 @@ mod tests {
         assert!(partial >= 1, "partial plans: {partial}");
         eprintln!("alias GPU check: {compared} subresources exact, {partial} partial plans, {plans} layout-engine plans");
         for v in views {
-            assert_eq!(slot::<Release>(v, 0x10)(v), 0);
+            release_cached_view(v);
         }
         assert_eq!(slot::<Release>(target, 0x10)(target), 0);
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 0);
@@ -5263,7 +5526,7 @@ mod tests {
                     // layout than the target's chain there.)
                     assert_eq!(sources, 0, "layer {layer}, {mips} levels: no plan, but the model has exact sources");
                     without += 1;
-                    assert_eq!(slot::<Release>(view, 0x10)(view), 0);
+                    release_cached_view(view);
                     continue;
                 };
                 assert_eq!(sources, usize::from(mips), "layer {layer}, {mips} levels: the model");
@@ -5306,7 +5569,7 @@ mod tests {
         // hold them until the card is done.
         views.push((late, late_alias));
         for (view, _) in &views {
-            assert_eq!(slot::<Release>(*view, 0x10)(*view), 0);
+            release_cached_view(*view);
             assert!(through_of(*view).is_none(), "a released view's buffer is given back");
         }
         drop(held);
@@ -5556,7 +5819,7 @@ mod tests {
         // SAFETY: mapped above.
         unsafe { readback.Unmap(0, None) };
         eprintln!("drawn partial view: {} texels from the target, {} from title memory, exact", texels[0], texels[1]);
-        assert_eq!(slot::<Release>(view, 0x10)(view), 0);
+        release_cached_view(view);
         assert_eq!(slot::<Release>(target, 0x10)(target), 0);
         assert_eq!(slot::<Release>(heap, 0x10)(heap), 0);
     }
@@ -6560,5 +6823,16 @@ float4 lit() : SV_Target { return 1.0; }
         let d = unsafe { more.texture.GetDesc() };
         assert_eq!((more.base, d.Width, d.MipLevels), (0, 256, 9));
         assert!(more.serial != copy.serial && more.grown.load(std::sync::atomic::Ordering::Relaxed));
+    }
+    // The cache owns its guest reference for the run. Tests that tear down
+    // a heap must evict its views before releasing that reference.
+    #[cfg(windows)]
+    fn release_cached_view(view: This) {
+        // SAFETY: the fixture has finished borrowing this view.
+        let taken = unsafe {
+            wombatvi_texreg_placed_take_v1(crate::texture::registry::handle(), view.cast_mut().cast())
+        };
+        assert_eq!(taken, 1);
+        assert_eq!(slot::<Release>(view, 0x10)(view), 0);
     }
 }

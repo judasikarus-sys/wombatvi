@@ -23,7 +23,7 @@ const SLOW_MS: f64 = 1000.0;
 
 fn folder() -> Result<PathBuf> {
     let cfg = wombatvi_core::Config::load()?;
-    Ok(cfg.cache_subdir("shaders")?.with_file_name("pipelines"))
+    Ok(cfg.cache_subdir(crate::SHADER_CACHE_PATH)?.with_file_name("pipelines"))
 }
 
 pub fn run(jobs: Option<usize>, limit: Option<usize>, again: bool, used: bool, these: Option<String>) -> Result<()> {
@@ -196,7 +196,7 @@ fn child(these: &[usize], mut each: impl FnMut(usize, f64, bool)) -> (usize, Opt
 fn make(dir: &Path, these: &str) -> Result<()> {
     let these: Vec<usize> = these.split(',').map(|n| n.parse().context("--these")).collect::<Result<_>>()?;
     let cfg = wombatvi_core::Config::load()?;
-    wombatvi_hle::known_pipelines::use_translations(cfg.cache_subdir("shaders")?);
+    wombatvi_hle::known_pipelines::use_translations(cfg.cache_subdir(crate::SHADER_CACHE_PATH)?);
     let mut out = std::io::stdout();
     known::make(dir, &these, |n, came| {
         let told = match came {

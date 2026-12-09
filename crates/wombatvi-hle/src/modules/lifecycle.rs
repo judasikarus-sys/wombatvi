@@ -239,6 +239,39 @@ fn hook(hwnd: HWND) {
         wm::SetPropW(hwnd, TITLE_PROC, title as *mut c_void);
         wm::SetWindowLongPtrW(hwnd, wm::GWLP_WNDPROC, window_proc as *const () as isize);
     }
+    set_icon(hwnd);
+}
+
+/// Gives a title's top-level window wombatvi.exe's icon (resource 1, see
+/// apps/wombatvi/build.rs) in its title bar, Alt+Tab and the
+/// taskbar: the title's class carries the console title's icon or none.
+/// An executable built without the resource leaves the window as it is.
+fn set_icon(hwnd: HWND) {
+    use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+    // (big, small), loaded once at the system's sizes; 0 when absent.
+    static ICONS: std::sync::OnceLock<(usize, usize)> = std::sync::OnceLock::new();
+    // SAFETY: plain queries and loads from our own executable's resources.
+    let (big, small) = *ICONS.get_or_init(|| unsafe {
+        let module = GetModuleHandleW(std::ptr::null());
+        let load = |w: i32, h: i32| {
+            wm::LoadImageW(module, 1 as PCWSTR, wm::IMAGE_ICON, wm::GetSystemMetrics(w), wm::GetSystemMetrics(h), wm::LR_SHARED)
+                as usize
+        };
+        (load(wm::SM_CXICON, wm::SM_CYICON), load(wm::SM_CXSMICON, wm::SM_CYSMICON))
+    });
+    // SAFETY: a window this thread just created; shared icons of ours that
+    // live as long as the process.
+    unsafe {
+        if wm::GetWindowLongPtrW(hwnd, wm::GWL_STYLE) as u32 & wm::WS_CHILD != 0 {
+            return;
+        }
+        if big != 0 {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_BIG as usize, big as isize);
+        }
+        if small != 0 {
+            wm::SendMessageW(hwnd, wm::WM_SETICON, wm::ICON_SMALL as usize, small as isize);
+        }
+    }
 }
 
 /// The console does not sleep while a title runs; Windows does, and a

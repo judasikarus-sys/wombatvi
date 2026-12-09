@@ -113,7 +113,7 @@ struct wd_allocator {
         return cleared;
     }
 };
-static_assert(sizeof(wd_range)==8 && sizeof(wd_stats)==48);
+static_assert(sizeof(wd_range)==8 && sizeof(wd_stats)==48 && sizeof(wd_alloc_result)==8);
 extern "C" int32_t wombatvi_desc_create_v1(uint64_t id,uint32_t base,uint32_t capacity,uint32_t backend,wd_allocator** out) {
     if(!out) return WD_INVALID;
     *out=nullptr;
@@ -126,20 +126,39 @@ extern "C" int32_t wombatvi_desc_matches_v1(const wd_allocator* a,uint64_t id,ui
     return a && a->id==id && a->base==base && a->cap==capacity ? WD_OK : WD_INVALID;
 }
 extern "C" void wombatvi_desc_destroy_v1(wd_allocator* a) { delete a; }
-extern "C" int32_t wombatvi_desc_allocate_v1(wd_allocator* a,uint32_t n,uint32_t* first) {
+namespace {
+int32_t allocate_locked(wd_allocator* a, uint32_t n, uint32_t* first) {
+    *first=none;
+    if(!n || n>a->cap) return WD_INVALID;
+    if(n>a->free || n>=a->too_long) { ++a->refused; return WD_NO_SPACE; }
+    ++a->searches;
+    const auto at=a->find(n);
+    if(at==none) { a->too_long=std::min(a->too_long,n); ++a->refused; return WD_NO_SPACE; }
+    a->change(at,at+n,true);
+    a->free-=n;
+    a->cursor=(at+n==a->cap)?0:at+n;
+    *first=a->base+at;
+    return WD_OK;
+}
+}
+extern "C" int32_t wombatvi_desc_allocate_v1(wd_allocator* a, uint32_t n, uint32_t* first) {
     if(!first) return WD_INVALID;
     *first=none;
     if(!a || !n || n>a->cap) return WD_INVALID;
     try {
         std::lock_guard g(a->lock);
-        if(n>a->free || n>=a->too_long) { ++a->refused; return WD_NO_SPACE; }
-        ++a->searches;
-        const auto at=a->find(n);
-        if(at==none) { a->too_long=std::min(a->too_long,n); ++a->refused; return WD_NO_SPACE; }
-        a->change(at,at+n,true);
-        a->free-=n;
-        a->cursor=(at+n==a->cap)?0:at+n;
-        *first=a->base+at;
+        return allocate_locked(a,n,first);
+    } catch(...) { return WD_ERROR; }
+}
+extern "C" int32_t wombatvi_desc_allocate_many_v1(wd_allocator* a, const uint32_t* sizes,
+    uint32_t count, wd_alloc_result* results) {
+    if(!a || (count && (!sizes || !results))) return WD_INVALID;
+    if(!count) return WD_OK;
+    try {
+        std::lock_guard g(a->lock);
+        for(uint32_t i=0;i<count;++i) {
+            results[i].status=allocate_locked(a,sizes[i],&results[i].first);
+        }
         return WD_OK;
     } catch(...) { return WD_ERROR; }
 }

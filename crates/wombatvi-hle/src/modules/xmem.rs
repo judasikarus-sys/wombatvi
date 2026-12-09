@@ -987,6 +987,34 @@ pub(crate) fn shown_at(pages: &[usize], offset: usize, len: usize) -> Vec<(usize
     runs
 }
 
+/// As [`shown_at`], piece by piece and unmerged: (title address, the
+/// piece's offset in the write, bytes). For the texture trace
+/// (`wombatvi_gpu::texture_trace`), which needs to know which written
+/// bytes landed where.
+pub(crate) fn shown_pieces(pages: &[usize], offset: usize, len: usize) -> Vec<(usize, usize, usize)> {
+    let Some(end) = offset.checked_add(len) else {
+        return Vec::new();
+    };
+    let first = offset / PAGE;
+    let Some(touched) = pages.get(first..end.div_ceil(PAGE)) else {
+        return Vec::new();
+    };
+    let slices: Vec<Option<Slice>> = {
+        let table = page_table();
+        touched.iter().map(|page| table.pages.get(page).cloned()).collect()
+    };
+    let mut pieces = Vec::new();
+    let shown = SHOWN.read().unwrap_or_else(|e| e.into_inner());
+    for (i, slice) in slices.iter().enumerate() {
+        let Some(slice) = slice else { continue };
+        let lo = if i == 0 { offset % PAGE } else { 0 };
+        let hi = (end - (first + i) * PAGE).min(PAGE);
+        let written = (first + i) * PAGE + lo - offset;
+        pieces.extend(shown.at(slice).into_iter().map(|(at, _)| (at + lo, written, hi - lo)));
+    }
+    pieces
+}
+
 /// DirectStorage has put bytes `[offset, offset + len)` of `pages` into
 /// memory, through a view of our own: the GPU side is told where the title
 /// sees them, so that what it copied there before they arrived (a texture

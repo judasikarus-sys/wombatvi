@@ -1459,6 +1459,9 @@ pub(crate) struct HostList {
     /// What the list does with depth textures that have a colour twin, by
     /// twin ([`TwinUse`]).
     twins: Mutex<std::collections::HashMap<usize, TwinUse, std::hash::BuildHasherDefault<AddressHash>>>,
+    /// The title render targets the list's draws wrote, with their host
+    /// copies ([`HostList::drew_to`]): settled for reading when it closes.
+    drawn: Mutex<Vec<(usize, std::sync::Arc<crate::resource::HostTexture>)>>,
     /// Set once `deferred.prelude_uploads` is non-empty so `prelude_uploads`
     /// skips locking `deferred` on lists with none.
     has_prelude_uploads: std::sync::atomic::AtomicBool,
@@ -1471,6 +1474,8 @@ pub(crate) struct HostList {
     /// What its indirect executions ran, for the report of a removed device.
     #[cfg(feature = "diagnostics")]
     indirects: indirects::Shared,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) hdr_readbacks: Mutex<Vec<crate::capture::HdrReadback>>,
     /// The work its indirect executions may still do (`indirect`): a
     /// shader-writable word, zeroed when the list is submitted, and after
     /// it what the clamp notes about mesh records. In memory the CPU maps.
@@ -2005,9 +2010,9 @@ fn record_twin_copy(
     colour: bool,
 ) {
     let (from, to) = if colour {
-        (depth, &twin.colour.texture)
+        (depth, twin.colour.texture.as_resource())
     } else {
-        (&twin.colour.texture, depth)
+        (twin.colour.texture.as_resource(), depth)
     };
     crate::resource::TWINS[2 + usize::from(colour)].fetch_add(1, Ordering::Relaxed);
     // shortcut: the depth plane's twin is not given the plane (that is a
@@ -2019,7 +2024,7 @@ fn record_twin_copy(
     if colour && twin.plane.is_some() {
         crate::resource::PLANES[1].fetch_add(1, Ordering::Relaxed);
     }
-    let Some(through) = &twin.through else {
+    let Some(through) = twin.through.as_ref().map(crate::resource::NativeTexture::as_resource) else {
         // SAFETY: an open list and two live textures.
         unsafe { list.CopyResource(to, from) };
         return;
@@ -4844,6 +4849,8 @@ pub(crate) fn walls_trace() -> bool {
 /// without it, so the title read a buffer nobody wrote, as before read-backs
 /// were made (the exposure metering's two small float targets, every frame).
 fn read_backs(list: &HostList) {
+    #[cfg(feature = "diagnostics")]
+    crate::capture::save_hdr(list);
     // Textures shaders wrote that the title reads on the CPU
     // ([`crate::texback`]).
     for back in &list.deferred().texture_backs {
@@ -5105,11 +5112,14 @@ impl Host {
                 scratch: Mutex::default(),
                 states: Mutex::default(),
                 twins: Mutex::default(),
+                drawn: Mutex::default(),
                 has_prelude_uploads: std::sync::atomic::AtomicBool::new(false),
                 prelude,
                 pipelines,
                 #[cfg(feature = "diagnostics")]
                 indirects,
+                #[cfg(feature = "diagnostics")]
+                hdr_readbacks: Mutex::default(),
                 budget: OnceLock::new(),
                 card_budget: OnceLock::new(),
                 indirect_args: Mutex::default(),
@@ -7828,6 +7838,7 @@ impl HostList {
         self.left_open[0].store(0, Ordering::Release);
         self.flush_indirect();
         self.twins_to_depth();
+        self.targets_to_read();
         self.textures_back();
         let scratch = self.indirect_args.lock().unwrap_or_else(|e| e.into_inner()).clone();
         if let Some((scratch, _)) = scratch {
@@ -7962,12 +7973,15 @@ impl HostList {
         *self.deferred() = Deferred::default();
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        self.drawn.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.has_prelude_uploads.store(false, Ordering::Relaxed);
         self.pipelines.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.indirects.lock().unwrap_or_else(|e| e.into_inner()).clear();
         #[cfg(feature = "diagnostics")]
         self.notes.lock().unwrap_or_else(|e| e.into_inner()).clear();
+        #[cfg(feature = "diagnostics")]
+        self.hdr_readbacks.lock().unwrap_or_else(|e| e.into_inner()).clear();
         {
             let mut scratch = self.scratch.lock().unwrap_or_else(|e| e.into_inner());
             (scratch.current, scratch.used) = (0, 0);
@@ -8288,6 +8302,84 @@ impl HostList {
             // leave its own pipeline and target set.
             self.pass_plane(depth, twin);
             self.settle(depth, SHADER_RESOURCE);
+        }
+    }
+
+    /// Whether render targets left by the list are settled for reading
+    /// (`VICTORY_TARGETS_READ=1`; default off): see
+    /// [`HostList::targets_to_read`]. Off by default: the phone capture of
+    /// 2026-12-08 showed bindless reads of a render target getting its
+    /// texels without it, and it costs up to two barriers per target and
+    /// list (110 list/target pairs in a captured frame; render-target to
+    /// shader-read transitions may decompress on NVIDIA).
+    pub(crate) fn targets_read_on() -> bool {
+        static ON: OnceLock<bool> = OnceLock::new();
+        *ON.get_or_init(|| wombatvi_formats::switch::on("VICTORY_TARGETS_READ"))
+    }
+
+    /// A draw of the list writes title render target `resource`
+    /// (moved to the render target state for it).
+    pub(crate) fn drew_to(&self, resource: crate::object::This) {
+        if !Self::targets_read_on() {
+            return;
+        }
+        let Some(copy) = crate::resource::host_copy(resource) else {
+            return;
+        };
+        let mut drawn = self.drawn.lock().unwrap_or_else(|e| e.into_inner());
+        if !drawn.iter().any(|(_, c)| std::sync::Arc::ptr_eq(c, &copy)) {
+            drawn.push((resource as usize, copy));
+        }
+    }
+
+    /// A render target of the list's draws is bound no more: if shaders can
+    /// read it through the heap, it leaves the render target state now, so
+    /// that later draws of the same list that pick it by index read it.
+    pub(crate) fn target_left(&self, resource: crate::object::This) {
+        if !Self::targets_read_on() || !crate::descriptor::has_shader_view(resource as usize) {
+            return;
+        }
+        let Some(copy) = crate::resource::host_copy(resource) else {
+            return;
+        };
+        self.target_to_read(&copy);
+    }
+
+    /// Before the list closes: the render targets its draws wrote that the
+    /// title also made shader views of are left readable by shaders.
+    /// Shaders that pick a view from the heap by a computed index (bindless
+    /// materials: a screen that shows what was rendered into another target)
+    /// are not seen by any list's bindings, so no prelude moves the target
+    /// out of the render target state it was left in, and the shader would
+    /// read it in a state it cannot be read in (undefined: black, or
+    /// compressed texels). A later list that draws to it again names it,
+    /// and its prelude moves it back. As `twins_to_depth` does for depth.
+    fn targets_to_read(&self) {
+        let drawn = std::mem::take(&mut *self.drawn.lock().unwrap_or_else(|e| e.into_inner()));
+        for (resource, copy) in &drawn {
+            if crate::descriptor::has_shader_view(*resource) {
+                self.target_to_read(copy);
+            }
+        }
+    }
+
+    /// `copy`, a render target in the list, to the shader read states, if
+    /// the list left it in the render target state and shaders may read it.
+    fn target_to_read(&self, copy: &std::sync::Arc<crate::resource::HostTexture>) {
+        const RENDER_TARGET: u32 = 0x4;
+        const SHADER_RESOURCE: u32 = 0x40 | 0x80;
+        // D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE.
+        if copy.flags() & 0x8 != 0 {
+            return;
+        }
+        let last = self
+            .states
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&(std::sync::Arc::as_ptr(copy) as usize))
+            .map(|&(_, last, _)| last);
+        if last == Some(RENDER_TARGET) {
+            self.settle(copy, SHADER_RESOURCE);
         }
     }
 
@@ -9548,6 +9640,10 @@ fn split_line(frames: f64) {
     }
     // PHONE.P0: null-slot substitutions and capture windows (native DLL).
     for line in crate::capture::native::report() {
+        tracing::info!("{line}");
+    }
+    #[cfg(feature = "diagnostics")]
+    if let Some(line) = crate::descriptor::host::unmade::report() {
         tracing::info!("{line}");
     }
     // (Every third line, a quarter of a minute: it reads all of the heap's records.)
@@ -12404,7 +12500,7 @@ fn require_direct_heaps(device: &ID3D12Device) -> bool {
     std::process::exit(3);
 }
 
-fn root_with_direct_heaps(device: &ID3D12Device) -> bool {
+pub(crate) fn root_with_direct_heaps(device: &ID3D12Device) -> bool {
     let desc = D3D12_VERSIONED_ROOT_SIGNATURE_DESC {
         Version: D3D_ROOT_SIGNATURE_VERSION_1_1,
         Anonymous: D3D12_VERSIONED_ROOT_SIGNATURE_DESC_0 {
@@ -12463,12 +12559,28 @@ fn make_window(width: u32, height: u32) -> windows::core::Result<HWND> {
     // SAFETY: registers our class once and creates a window of it.
     unsafe {
         let instance = GetModuleHandleW(None)?;
+        // wombatvi.exe's icon (resource 1, from apps/wombatvi/res/wombatvi.ico; see apps/wombatvi/build.rs);
+        // none in an executable built without it.
+        let icon = |w: SYSTEM_METRICS_INDEX, h: SYSTEM_METRICS_INDEX| {
+            LoadImageW(
+                Some(instance.into()),
+                PCWSTR(1 as *const u16),
+                IMAGE_ICON,
+                GetSystemMetrics(w),
+                GetSystemMetrics(h),
+                LR_SHARED,
+            )
+            .map(|h| HICON(h.0))
+            .unwrap_or_default()
+        };
         let class = WNDCLASSEXW {
             cbSize: size_of::<WNDCLASSEXW>() as u32,
             lpfnWndProc: Some(window_proc),
             hInstance: instance.into(),
             lpszClassName: CLASS,
             hCursor: LoadCursorW(None, IDC_ARROW)?,
+            hIcon: icon(SM_CXICON, SM_CYICON),
+            hIconSm: icon(SM_CXSMICON, SM_CYSMICON),
             ..Default::default()
         };
         RegisterClassExW(&class);

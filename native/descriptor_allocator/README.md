@@ -33,3 +33,14 @@ No renderer, shader, D3D12 heap, texture, DXR, fence, or production Rust changes
 The DLL is not imported by Victory. Next: review Windows results, select a backend,
 and validate a thin integration bridge against actual list ownership before enabling
 it. Virtual descriptor addressing is a separate milestone.
+
+## P1 descriptor batch API
+`wombatvi_desc_allocate_many_v1` is an additive ABI: ordered partial-success
+allocations under one mutex. The old ABI and backend selection remain unchanged.
+Callers must inspect every result and retain list/fence ownership. No rollback,
+no interleaving between the requests, no GPU calls. It is not wired to Rust yet.
+The standalone test compares per-request results and allocator stats against
+individual calls; `wombatvi_desc_batch_bench` compares 1/8/32/128-request groups
+including matching release batches, with alternating order and five measured runs.
+The benchmark reports CPU ns per requested allocation including release/checksum,
+not FPS. Backend IDs report requested and actual (including scalar fallback).

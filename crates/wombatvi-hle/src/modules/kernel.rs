@@ -157,13 +157,13 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     } else {
         module
     };
-    let Some(m) = registry().iter().find(|m| handle(m) == module) else {
+    let Some(module_name) = registry::module_name(module as usize) else {
         return host_override(module, name).unwrap_or_else(|| host::get_proc_address(module, name));
     };
     // Values below 0x10000 are ordinals; we export by name only.
     if (name as usize) < 0x1_0000 {
         tracing::warn!(
-            module = m.name,
+            module = module_name,
             ordinal = name as usize,
             "GetProcAddress by ordinal"
         );
@@ -171,12 +171,12 @@ pub extern "system" fn GetProcAddress(module: *mut c_void, name: *const u8) -> *
     }
     // SAFETY: not an ordinal, so the title passes a NUL-terminated name.
     let name = unsafe { CStr::from_ptr(name.cast()) }.to_string_lossy();
-    match m.exports.iter().find(|e| e.name == name) {
-        Some(e) => e.address as *mut c_void,
-        None => {
-            tracing::warn!(module = m.name, %name, "GetProcAddress: not implemented");
+    match registry::module_export(module as usize, &name) {
+        0 => {
+            tracing::warn!(module = module_name, %name, "GetProcAddress: not implemented");
             std::ptr::null_mut()
         }
+        address => address as *mut c_void,
     }
 }
 
@@ -202,7 +202,7 @@ fn host_override(module: *mut c_void, name: *const u8) -> Option<*mut c_void> {
 /// Our pseudo modules and the title's images stay loaded: `LoadLibrary`
 /// took no reference on them, so the host's count must not drop.
 pub extern "system" fn FreeLibrary(module: *mut c_void) -> i32 {
-    if registry().iter().any(|m| handle(m) == module)
+    if registry::module_name(module as usize).is_some()
         || runtime::image_path(module as usize).is_some()
     {
         return 1;
@@ -290,11 +290,6 @@ pub extern "system" fn TerminateProcess(process: *mut c_void, code: u32) -> i32 
     host::terminate_process(process, code)
 }
 
-/// The pseudo handle of one of our modules: its address, never a real image.
-fn handle(m: &HleModule) -> *mut c_void {
-    m as *const HleModule as *mut c_void
-}
-
 /// The title's images and our console modules by name; `None` leaves the
 /// name to the host, which only DLLs `HostPolicy` passes through get (as at
 /// import binding); others fail. With `load`, a title DLL not mapped yet is
@@ -326,11 +321,11 @@ fn find_module(path: &str, load: bool) -> Option<*mut c_void> {
     }
     // DLLs the host has too are real host modules, whatever `--strict` says.
     let host_dll = HostPolicy::default().allows(&file);
-    if !host_dll && let Some(m) = registry().iter().find(|m| m.serves(&file)) {
+    if !host_dll && let Some(handle) = registry::module(&file) {
         if load {
             tracing::info!(dll = file, "loaded as a pseudo module");
         }
-        return Some(handle(m));
+        return Some(handle as *mut c_void);
     }
     if host_dll {
         return None;

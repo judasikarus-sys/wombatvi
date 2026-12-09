@@ -1500,8 +1500,20 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
             return Err(fail(E_INVALIDARG, "source larger than destination"));
         }
         let size = request.source_size as usize;
-        return into_destination(request, size, |out| read_into(request, out).map(|()| size))
-            .map_err(|hr| fail(hr, "copying"));
+        let mut traced = None;
+        let tracing_textures = wombatvi_gpu::texture_trace::active();
+        let result = into_destination(request, size, |out| {
+            let done = read_into(request, out).map(|()| size);
+            if tracing_textures && done.is_ok() {
+                traced = Some(out.to_vec());
+            }
+            done
+        })
+        .map_err(|hr| fail(hr, "copying"));
+        if let Some(output) = traced {
+            trace_decoded(request, 0, &output, None, &output, "copy");
+        }
+        return result;
     }
     let tables = if bc != 0 { Some(bcpack_tables()?) } else { None };
     let mut source_buffer = Scratch::take(&READ_SCRATCH);
@@ -1522,22 +1534,48 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
     if bc != 0 {
         sample(bc, size, source);
     }
-    into_destination(request, size, |out| match tables {
-        Some(tables) => {
-            let decode = |out: &mut [u8]| bcpack::decode(bc, source, out, tables);
-            #[cfg(feature = "hybrid-preload")]
-            let result = if bc == 7 && !bcpack::bc7_compare_enabled() {
-                preload_cache::decode(source, out, options & MEMORY_SOURCE == 0,
-                    || RAM_IO_BYTES.load(Ordering::Relaxed), decode)
-            } else {
-                decode(out)
-            };
-            #[cfg(not(feature = "hybrid-preload"))]
-            let result = decode(out);
-            result.map(|()| out.len()).map_err(|e| fail(INVALID_DATA, &e.to_string()))
+    // RENDERING.CORRECTNESS: what went into a traced texture's memory
+    // (`wombatvi_gpu::texture_trace`; nothing is kept when none is traced).
+    let tracing_textures = wombatvi_gpu::texture_trace::active();
+    let mut traced = None;
+    into_destination(request, size, |out| {
+        let done = match tables {
+            Some(tables) => {
+                let decode = |out: &mut [u8]| bcpack::decode(bc, source, out, tables);
+                #[cfg(feature = "hybrid-preload")]
+                let result = if bc == 7 && !bcpack::bc7_compare_enabled() {
+                    preload_cache::decode(source, out, options & MEMORY_SOURCE == 0,
+                        || RAM_IO_BYTES.load(Ordering::Relaxed), decode)
+                } else {
+                    decode(out)
+                };
+                #[cfg(not(feature = "hybrid-preload"))]
+                let result = decode(out);
+                result.map(|()| out.len()).map_err(|e| fail(INVALID_DATA, &e.to_string()))
+            }
+            None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+        };
+        if tracing_textures && done.is_ok() {
+            traced = Some(out.to_vec());
         }
-        None => inflate(source, out).map_err(|hr| fail(hr, "zlib")),
+        done
     })?;
+    if let Some(output) = traced {
+        let how = if bc == 0 {
+            "zlib"
+        } else if bc == 7 && bcpack::bc7_compare_enabled() {
+            "Rust shown (BC7 compare)"
+        } else if bc == 7 && bcpack::bc7_native_enabled() {
+            "RAM cache or native"
+        } else if bc == 7 {
+            "RAM cache or Rust"
+        } else if bcpack::plain_native_enabled(bc) {
+            "Rust entropy and references, Fortran block serialization"
+        } else {
+            "Rust"
+        };
+        trace_decoded(request, bc, source, tables, &output, how);
+    }
     #[cfg(feature = "hybrid-preload")]
     if let Some(started) = ram_started {
         preload_cache::note_ready(started);
@@ -1552,6 +1590,43 @@ fn execute(request: &Request) -> Result<(), HRESULT> {
         "dstorage: request done"
     );
     Ok(())
+}
+
+/// A request's output, for the texture trace (`wombatvi_gpu::texture_trace`):
+/// at each title address its bytes landed at, with the packed source's
+/// hash, the path that made them and, when that path was not the Rust
+/// reference (the RAM cache or the native decoder), whether the reference
+/// decode of the same stream gives the same bytes.
+fn trace_decoded(request: &Request, bc: u8, source: &[u8], tables: Option<&Tables>, output: &[u8], how: &str) {
+    let pieces = if request.options & PAGE_DESTINATION == 0 {
+        vec![(request.destination as usize, 0, output.len())]
+    } else {
+        let offset = (request.page_offset & 0xffff) as usize;
+        let pages = page_list(request.destination.cast(), offset, output.len());
+        super::xmem::shown_pieces(&pages, offset, output.len())
+    };
+    if !pieces.iter().any(|&(at, _, n)| wombatvi_gpu::texture_trace::overlaps(at as u64, n as u64)) {
+        return;
+    }
+    let source_fnv = wombatvi_gpu::texture_trace::fnv(source);
+    let mut how = how.to_string();
+    if ((bc == 7 && !bcpack::bc7_compare_enabled()) || bcpack::plain_native_enabled(bc))
+        && let Some(tables) = tables
+    {
+        let mut reference = vec![0u8; output.len()];
+        match bcpack::decode_reference(bc, source, &mut reference, tables) {
+            Ok(()) => match reference.iter().zip(output).position(|(a, b)| a != b) {
+                None => how.push_str("; equals the Rust reference"),
+                Some(at) => how.push_str(&format!("; DIFFERS from the Rust reference at byte {at}")),
+            },
+            Err(e) => how.push_str(&format!("; the Rust reference failed: {e}")),
+        }
+    }
+    for (at, from, n) in pieces {
+        if let Some(part) = output.get(from..from + n) {
+            wombatvi_gpu::texture_trace::decoded(at as u64, part, source_fnv, bc, &how);
+        }
+    }
 }
 
 /// Inflates a zlib stream into `out`, returning the bytes written. A stream

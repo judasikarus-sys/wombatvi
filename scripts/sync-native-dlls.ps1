@@ -39,7 +39,7 @@ function Get-Exports([string]$Path) {
 # Imports per DLL, from the Rust sources.
 $imports = @{}
 foreach ($n in $names) { $imports[$n] = @{} }
-$files = @(git -C $root grep -l -e 'kind = "raw-dylib"' -- crates)
+    $files = @(git --no-pager -C $root grep -l -F raw-dylib -- crates)
 # Outside a Git checkout (a copied bundle) the grep fails and every DLL would
 # show 0 imports and pass: refuse instead of checking nothing.
 if ($LASTEXITCODE -or -not $files) { throw "Cannot read the raw-dylib imports from $root/crates (git grep exit $LASTEXITCODE): run this from a Git checkout" }

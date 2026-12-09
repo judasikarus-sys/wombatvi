@@ -5,20 +5,8 @@ use super::*;
 use std::ffi::c_void;
 use std::time::Instant;
 
-#[cfg(wombatvi_dxr_test_agility)]
-#[unsafe(no_mangle)]
-#[used]
-static D3D12SDKVersion: u32 = 620;
-#[cfg(wombatvi_dxr_test_agility)]
-#[repr(transparent)]
-struct SdkPath(*const std::ffi::c_char);
-// SAFETY: points to an immutable static C string.
-#[cfg(wombatvi_dxr_test_agility)]
-unsafe impl Sync for SdkPath {}
-#[cfg(wombatvi_dxr_test_agility)]
-#[unsafe(no_mangle)]
-#[used]
-static D3D12SDKPath: SdkPath = SdkPath(c".\\D3D12\\".as_ptr());
+// The Agility SDK exports of every test executable: crate::agility_test.
+
 
 #[repr(C)]
 #[derive(Default, Debug)]

@@ -20,6 +20,35 @@ extern "C" {
 
 typedef struct wombatvi_texreg wombatvi_texreg;
 
+/* A successful insert transfers one guest reference to the registry.
+   Lookup borrows it. Take transfers it back and requires quiescent borrowers. */
+WTR_API void* wombatvi_texreg_placed_find_v1(wombatvi_texreg*, uint64_t, const uint32_t*);
+WTR_API int32_t wombatvi_texreg_placed_insert_v1(wombatvi_texreg*, uint64_t, const uint32_t*,
+                                               void*, void (*)(void*));
+WTR_API uint64_t wombatvi_texreg_placed_count_v1(wombatvi_texreg*);
+WTR_API int32_t wombatvi_texreg_placed_take_v1(wombatvi_texreg*, void*);
+
+/* Per-resource backing, embedded in the guest object. Init takes one owner
+   reference. An address resource has no owner and no release callback. */
+typedef void (*wtr_backing_release)(void*);
+typedef struct wtr_backing {
+    void* data;
+    void* owner;
+    wtr_backing_release release;
+    uint64_t generation;
+} wtr_backing;
+
+WTR_API void wtr_backing_init(wtr_backing*, void* base, uint64_t offset,
+                              void* owner, wtr_backing_release);
+WTR_API void wtr_backing_drop(wtr_backing*);
+
+/* Owns one reference to an IUnknown-compatible D3D12 interface. */
+typedef struct wtr_com_owner {
+    void* object;
+} wtr_com_owner;
+WTR_API void wtr_com_init(wtr_com_owner*, void* object);
+WTR_API void wtr_com_drop(wtr_com_owner*);
+
 enum {
     WTR_TARGET = 1u,       /* rendered to, depth or unordered access: host-only contents */
     WTR_HOST_WRITTEN = 2u, /* a host copy or resolve wrote it */

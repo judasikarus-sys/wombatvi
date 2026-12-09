@@ -23,7 +23,8 @@ $ErrorActionPreference = 'Stop'
 if ($FortranRam -and $NoFortranRam) { throw '-FortranRam and -NoFortranRam conflict.' }
 $fortranRamOn = -not $NoFortranRam
 $schedulerOn = -not $NoTextureScheduler
-$fortranLayoutOn = -not $NoFortranLayout
+if ($NoFortranLayout) { throw 'The native Fortran texture layout engine is required. Omit -NoFortranLayout.' }
+$fortranLayoutOn = $true
 $root = Split-Path -Parent $PSScriptRoot
 $build = if ($BuildDir) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BuildDir) } elseif ($Diagnostics) { Join-Path $root 'target/phone-diag-build' } else { Join-Path $root 'target/experimental-build' }
 $bundle = if ($BundleDir) { $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($BundleDir) } elseif ($Diagnostics) { Join-Path $root 'target/phone-diag' } else { Join-Path $root 'target/foxhound-experimental' }
@@ -41,6 +42,7 @@ $obj = Join-Path $build 'native'
 $experimental = Join-Path $root 'crates/experimental-memory'
 $gcc = Join-Path $GccBin 'gcc.exe'
 $gxx = Join-Path $GccBin 'g++.exe'
+$gfortran = Join-Path $GccBin 'gfortran.exe'
 $objdump = Join-Path $GccBin 'objdump.exe'
 $core = Join-Path $AgilityDir 'D3D12Core.dll'
 $license = Join-Path $AgilityDir 'LICENSE.txt'
@@ -48,7 +50,7 @@ $signature = Get-AuthenticodeSignature -LiteralPath $core
 if ($signature.Status -ne 'Valid' -or $signature.SignerCertificate.Subject -notmatch 'Microsoft Corporation') {
     throw 'A Microsoft-signed D3D12Core.dll is required.'
 }
-Get-Item -LiteralPath $license, $gcc, $gxx, $objdump | Out-Null
+Get-Item -LiteralPath $license, $gcc, $gxx, $gfortran, $objdump | Out-Null
 $target = & $gcc -dumpmachine
 if ($LASTEXITCODE -or $target -ne 'x86_64-w64-mingw32') { throw 'Expected an x64 Windows GCC toolchain.' }
 $originalPath = $env:Path
@@ -59,19 +61,16 @@ try {
         '-S', $root, '-B', $obj, '-G', 'Ninja',
         "-DCMAKE_C_COMPILER=$($gcc.Replace('\', '/'))",
         "-DCMAKE_CXX_COMPILER=$($gxx.Replace('\', '/'))",
+        "-DCMAKE_Fortran_COMPILER=$($gfortran.Replace('\', '/'))",
         "-DCMAKE_ASM_COMPILER=$($gcc.Replace('\', '/'))",
         "-DWOMBATVI_FORTRAN_RAM=$(if ($fortranRamOn) { 'ON' } else { 'OFF' })",
         "-DWOMBATVI_TEXTURE_SCHEDULER=$(if ($schedulerOn) { 'ON' } else { 'OFF' })",
         "-DWOMBATVI_NUMERICAL_CHECK=$(if ($CheckNumerics) { 'ON' } else { 'OFF' })",
         '-DWOMBATVI_DXR_PROBE=OFF',
-        "-DWOMBATVI_FORTRAN_LAYOUT=$(if ($NoFortranLayout) { 'OFF' } else { 'ON' })",
+        '-DWOMBATVI_FORTRAN_LAYOUT=ON',
         "-DWOMBATVI_DIAGNOSTICS=$(if ($Diagnostics) { 'ON' } else { 'OFF' })"
     )
     if ($Ninja) { $configure += "-DCMAKE_MAKE_PROGRAM=$($Ninja.Replace('\', '/'))" }
-    if ($fortranRamOn -or $CheckNumerics -or $fortranLayoutOn) {
-        $gfortran = Join-Path $GccBin 'gfortran.exe'
-        $configure += "-DCMAKE_Fortran_COMPILER=$($gfortran.Replace('\', '/'))"
-    }
     & $CMake @configure
     if ($LASTEXITCODE) { throw 'Native CMake configuration failed.' }
     & $CMake --build $obj
@@ -94,8 +93,12 @@ try {
     if ($Diagnostics) {
         & (Join-Path $obj 'native/diag_trigger/wombatvi_diag_check.exe')
         if ($LASTEXITCODE) { throw 'The diagnostics DLL regression test failed.' }
+        & (Join-Path $obj 'native/diag_trigger/wombatvi_texture_trace_check.exe') (Join-Path $obj 'native/diag_trigger/texture-trace-fixture')
+        if ($LASTEXITCODE) { throw 'The texture trace recorder regression test failed.' }
         $nativeNames += 'wombatvi_diag'
         $shipped += Join-Path $obj 'native/diag_trigger/wombatvi_diag.dll'
+        # TEXTURE.NUKE P0.4: the texture trace analyzer (the Python script it replaced is deleted).
+        $shipped += Join-Path $obj 'native/diag_trigger/wombatvi_texture_trace_report.exe'
     }
     & (Join-Path $PSScriptRoot 'sync-native-dlls.ps1') -NativeDir $obj -Destinations @() -Names $nativeNames -GccBin $GccBin
     if ($LASTEXITCODE) { throw 'A native DLL lacks a function the Rust code imports (see above).' }
@@ -149,6 +152,9 @@ Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'WombatSwitch.ps1') -Destination
 Copy-Item -LiteralPath (Join-Path $PSScriptRoot 'Launch-WOMBATVI-Experimental.ps1') -Destination (Join-Path $bundle 'Launch-WOMBATVI-Experimental.ps1')
 Copy-Item -LiteralPath (Join-Path $root 'LICENSE'), (Join-Path $root 'THIRD_PARTY_NOTICES.md') -Destination $bundle
 Copy-Item -LiteralPath (Join-Path $experimental 'license') -Destination (Join-Path $bundle 'LICENSE-EXPERIMENTAL.txt')
+# The Swedish notice belongs beside the English licence; GPL-3.0-or-later upstream-derived code is compiled in.
+Copy-Item -LiteralPath (Join-Path $experimental 'license_SV.md') -Destination (Join-Path $bundle 'LICENSE-EXPERIMENTAL_SV.md')
+Copy-Item -LiteralPath (Join-Path $root 'LICENSE-GPL-3.0') -Destination $bundle
 Copy-Item -LiteralPath (Join-Path $root 'docs/experimental-bc7.md') -Destination (Join-Path $bundle 'README.md')
 Copy-Item -LiteralPath (Join-Path $root 'docs/experimental-preload.md') -Destination (Join-Path $bundle 'PRELOAD.md')
 Copy-Item -LiteralPath (Join-Path $root 'docs/texture-ram-offloading.md') -Destination (Join-Path $bundle 'TEXTURE-RAM.md')

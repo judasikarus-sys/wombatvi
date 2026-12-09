@@ -1596,7 +1596,9 @@ impl State {
         self.targets_set = true;
         self.targets_synced = false;
         self.last_depth_state = 0;
-        self.targets.clear();
+        // The targets bound until now: those no longer bound that shaders
+        // can read through the heap are settled for reading below.
+        let before = std::mem::take(&mut self.targets);
         let mut views = Vec::with_capacity(handles.len());
         let mut keys = Vec::with_capacity(handles.len());
         for &h in handles {
@@ -1628,6 +1630,9 @@ impl State {
             crate::capture::note_target(record.resource);
             views.push((Some(texture), record.desc()));
             keys.push((texture.as_raw() as usize, record.key()));
+        }
+        for &t in before.iter().filter(|t| !self.targets.contains(t)) {
+            list.target_left(t as This);
         }
         self.depth = 0;
         self.depth_state = DEPTH_WRITE;
@@ -1991,6 +1996,7 @@ impl State {
         if !self.targets_synced {
             for &t in &self.targets {
                 crate::list::ensure_state(list, t as This, RENDER_TARGET);
+                list.drew_to(t as This);
             }
             self.targets_synced = true;
         }
@@ -2793,6 +2799,13 @@ impl State {
     /// at that texture's memory (and its upload if the card's copy is not
     /// what that memory holds).
     fn bake_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap) -> Vec<u32> {
+        self.index_sources(p, heap, false)
+    }
+
+    /// As [`State::bake_sources`], with the compute roots for a dispatch
+    /// (`compute`): the slots a draw or dispatch can pick textures from by
+    /// an index its constants or buffers hold.
+    fn index_sources(&self, p: &HostPipeline, heap: &crate::descriptor::Heap, compute: bool) -> Vec<u32> {
         const MOST_BYTES: u64 = 64 << 10;
         let read = |address: u64, len: u64, words: &mut Vec<u32>| {
             let mut bytes = vec![0u8; (len.min(MOST_BYTES) as usize) & !3];
@@ -2800,7 +2813,7 @@ impl State {
                 words.extend(bytes.chunks_exact(4).map(|w| u32::from_le_bytes([w[0], w[1], w[2], w[3]])));
             }
         };
-        let roots = self.roots_ref(false);
+        let roots = self.roots_ref(compute);
         let entry = |slot: u8, dwords: u32| -> Option<View> {
             let Some(Root::Table(table)) = roots.get(usize::from(slot)) else {
                 return None;
@@ -3504,9 +3517,28 @@ impl State {
                         View::Placed(false, _, desc) => crate::resource::first_mip(&desc),
                         _ => 0,
                     });
+                    // RENDERING.CORRECTNESS: who changed it unnoticed. Shader
+                    // writes landed in its pages (here or at another address
+                    // they are shown at) since the upload: the GPU journal's
+                    // to tell; none, and the block guarded or published: a
+                    // write the watch did not see (kernel, copy or DMA);
+                    // neither: the range is not watched at all.
+                    let since = frame.saturating_sub(uploaded).saturating_add(1);
+                    let landed_here = crate::watch::landed_lately(at as usize, len as usize, since);
+                    let landed_elsewhere = elsewhere.iter().any(|(block, others)| {
+                        let lo = (at as usize).max(*block);
+                        let hi = ((at + len) as usize).min(block + 0x10000);
+                        lo < hi && others.iter().any(|other| crate::watch::landed_lately(other + (lo - block), hi - lo, since))
+                    });
+                    let guarded = crate::watch::guarded(at as usize, (at + len) as usize);
+                    let published = (at as usize / 0x10000..((at + len) as usize).div_ceil(0x10000)).all(crate::watch::block_published);
                     tracing::warn!(
                         first_level = first,
                         blocks_shown_elsewhere = elsewhere.len(),
+                        gpu_landed_here = landed_here,
+                        gpu_landed_elsewhere = landed_elsewhere,
+                        watch_guarded = guarded,
+                        watch_published = published,
                         mapping_epoch = crate::watch::changes(),
                         slot_write = write,
                         sample_mapped = crate::texture::mapped_bytes(at as *const u8, len as usize),
@@ -4325,6 +4357,23 @@ impl State {
     /// (with the view at that heap index, if one is), the host addresses
     /// of its root views and the views its tables name.
     #[cfg(feature = "diagnostics")]
+    fn hdr_draw(
+        &self, list: &HostList, pipeline: Option<&HostPipeline>, label: &str, draw: impl FnOnce(),
+    ) {
+        let Some(shader) = pipeline.and_then(|p| crate::capture::hdr_shader(p)) else {
+            draw();
+            return;
+        };
+        let Some(readback) = crate::capture::hdr_before(list, shader, &self.targets) else {
+            draw();
+            return;
+        };
+        let metadata = self.op_text(label.to_owned(), false);
+        draw();
+        crate::capture::hdr_after(list, readback, metadata);
+    }
+
+    #[cfg(feature = "diagnostics")]
     fn op_text(&self, kind: String, compute: bool) -> String {
         use std::fmt::Write;
         let Some(p) = crate::pipeline::host_pipeline(self.pipeline as This) else {
@@ -4383,8 +4432,66 @@ impl State {
             }
         }
         let _ = write!(text, " tables {:?}", self.reads(compute));
+        text.push_str(&self.picked_targets_text(p, compute));
         if !compute && !list_slots().is_empty() {
             text.push_str(&self.slots_text());
+        }
+        text
+    }
+
+    /// For the frame listing (PHONE.CONSUMER): the heap slots this draw or
+    /// dispatch can pick by an index held in its constants or buffers
+    /// ([`State::index_sources`]) that show a texture the host renders to,
+    /// or a placed texture aliasing one. Each as ` picks[slot N: …]`: the
+    /// title's view (resource, size, format, view description), its alias
+    /// source, the host copy's state, and what the host slot was made from,
+    /// so a stale or null host slot shows. A word that names such a slot by
+    /// chance is listed too: the shader is what decides.
+    #[cfg(feature = "diagnostics")]
+    fn picked_targets_text(&self, p: &HostPipeline, compute: bool) -> String {
+        use std::fmt::Write;
+        let Some(heap) = self
+            .heaps
+            .iter()
+            .filter(|&&h| h != 0)
+            .map(|&h| crate::descriptor::heap(h as This))
+            .find(|h| !h.samplers())
+        else {
+            return String::new();
+        };
+        let mut text = String::new();
+        for index in self.index_sources(p, heap, compute) {
+            let Some(view) = heap.handle(index).and_then(crate::descriptor::view) else {
+                continue;
+            };
+            let placed = crate::descriptor::host::placed_texture(&view);
+            let Some(&View::Shader(resource, desc)) = placed.as_ref().or(Some(&view)) else {
+                continue;
+            };
+            let this = resource as This;
+            let copy = crate::resource::host_copy(this);
+            let alias = crate::resource::alias_of(this);
+            let target = copy.as_ref().is_some_and(|c| c.flags() & 0x1 != 0);
+            if !target && alias.is_none() {
+                continue;
+            }
+            let size = crate::resource::host_made(this).map(|r| {
+                // SAFETY: a live resource.
+                let d = unsafe { r.GetDesc() };
+                format!("{}x{} f{}", d.Width, d.Height, d.Format.0)
+            });
+            let state = copy.as_ref().map(|c| c.state.load(Ordering::Relaxed));
+            let _ = write!(
+                text,
+                " picks[slot {index}: {} {resource:#x} {} view {desc:?}",
+                if placed.is_some() { "placed" } else { "view of" },
+                size.as_deref().unwrap_or("no host texture"),
+            );
+            if let Some(a) = &alias {
+                let _ = write!(text, " alias of {:?} ({})", a.source, if a.complete { "complete" } else { "partial" });
+            }
+            let shown = heap.host().and_then(|h| h.describe_slot(index));
+            let _ = write!(text, " host state {state:#x?} host slot {}]", shown.as_deref().unwrap_or("none"));
         }
         text
     }
@@ -5148,10 +5255,11 @@ impl State {
                 viewports(list, &[viewport]);
             }
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawInstanced(count, instances, from, first_instance)
-            };
+            let draw = || unsafe { list.list.DrawInstanced(count, instances, from, first_instance) };
+            #[cfg(feature = "diagnostics")]
+            self.hdr_draw(list, pipeline, "draw", draw);
+            #[cfg(not(feature = "diagnostics"))]
+            draw();
             if frontend.is_some() {
                 viewports(list, &self.viewports);
             }
@@ -5360,10 +5468,11 @@ impl State {
             #[cfg(feature = "diagnostics")]
             list.note_op(|| self.op_text(format!("indexed {indices}x{instances}"), false));
             // SAFETY: an open list with everything set.
-            unsafe {
-                list.list
-                    .DrawIndexedInstanced(indices, instances, first, base, first_instance)
-            };
+            let draw = || unsafe { list.list.DrawIndexedInstanced(indices, instances, first, base, first_instance) };
+            #[cfg(feature = "diagnostics")]
+            self.hdr_draw(list, pipeline, "indexed", draw);
+            #[cfg(not(feature = "diagnostics"))]
+            draw();
             self.drew(pipeline);
             DRAWN.fetch_add(1, Ordering::Relaxed);
         }
@@ -5650,6 +5759,8 @@ impl State {
             step,
         };
         let joining = merge::on();
+        #[cfg(feature = "diagnostics")]
+        let joining = joining && crate::capture::hdr_shader(p).is_none();
         let verdict;
         let joined = {
             let mut run = list.indirect_run();
@@ -5698,6 +5809,8 @@ impl State {
             list.note_op(|| {
                 self.op_text(format!("indirect kind {kind} max {max} at {arguments:#x}"), kind == DISPATCH)
             });
+            #[cfg(feature = "diagnostics")]
+            crate::capture::note_indirect(arguments, 32 * u64::from(max.clamp(1, 2)));
             let epoch = list.epoch();
             if joining && call.single && !call.alone {
                 // Held back for the next ones to join.
@@ -5715,7 +5828,7 @@ impl State {
                 }
                 // SAFETY: an open list with everything set; the scratch buffer and
                 // host copies are kept alive by the list, and the signature is cached.
-                unsafe {
+                let draw = || unsafe {
                     list.list.ExecuteIndirect(
                         signature,
                         max,
@@ -5725,6 +5838,10 @@ impl State {
                         counter.as_ref().map_or(0, |(s, at)| s.offset(*at)),
                     )
                 };
+                #[cfg(feature = "diagnostics")]
+                self.hdr_draw(list, Some(p), &format!("indirect kind {kind} max {max} arguments {arguments:#x}"), draw);
+                #[cfg(not(feature = "diagnostics"))]
+                draw();
                 if kind == MESH {
                     self.mesh_scissor(list, false);
                 }

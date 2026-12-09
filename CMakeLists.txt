@@ -1,23 +1,17 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 cmake_minimum_required(VERSION 3.20)
-project(WOMBATVI LANGUAGES C CXX ASM)
+project(WOMBATVI LANGUAGES C CXX ASM Fortran)
 
 if(NOT WIN32 OR NOT CMAKE_SIZEOF_VOID_P EQUAL 8
     OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
-    OR NOT CMAKE_C_COMPILER_ID STREQUAL "GNU")
+    OR NOT CMAKE_C_COMPILER_ID STREQUAL "GNU"
+    OR NOT CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
     message(FATAL_ERROR "Use the Windows x64 GNU UCRT toolchain for the native DLL.")
 endif()
 
 option(WOMBATVI_FORTRAN_RAM "Include the Fortran RAM-cache backend" OFF)
 option(WOMBATVI_NUMERICAL_CHECK "Build the C++/Fortran numerical comparator" OFF)
 option(WOMBATVI_DXR_PROBE "Build the standalone DXR validation scene" OFF)
-
-if(WOMBATVI_FORTRAN_RAM OR WOMBATVI_NUMERICAL_CHECK)
-    enable_language(Fortran)
-    if(NOT CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
-        message(FATAL_ERROR "The optional Fortran targets require GNU Fortran.")
-    endif()
-endif()
 
 add_compile_options(
     "$<$<COMPILE_LANGUAGE:C>:-std=c17>"
@@ -121,7 +115,6 @@ endif()
 # K.5: optional numerical texture scheduler; existing execution remains authoritative.
 option(WOMBATVI_TEXTURE_SCHEDULER "Build the experimental texture scheduler" OFF)
 if(WOMBATVI_TEXTURE_SCHEDULER)
-    enable_language(Fortran)
     if(NOT CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
         message(FATAL_ERROR "The texture scheduler requires GNU Fortran.")
     endif()
@@ -152,6 +145,7 @@ add_subdirectory(native/descriptor_integration)
 
 # Asset-policy checker (formerly the Rust xtask).
 add_subdirectory(native/tools)
+add_subdirectory(native/hle)
 
 # PHONE.P0: rendering diagnostics DLL, for victory builds with `diagnostics` only.
 option(WOMBATVI_DIAGNOSTICS "Build the rendering diagnostics DLL (wombatvi_diag)" OFF)

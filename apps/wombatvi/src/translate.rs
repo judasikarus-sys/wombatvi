@@ -177,7 +177,7 @@ pub fn warm(paths: Vec<PathBuf>, file: &Path, jobs: Option<usize>) -> Result<()>
     // (what is done stays in the cache; the next warm-up goes on from there).
     let limit = std::env::var("VICTORY_WARM_SECONDS").ok().and_then(|v| v.trim().parse::<u64>().ok());
     let cfg = wombatvi_core::Config::load()?;
-    wombatvi_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir("shaders")?);
+    wombatvi_hle::modules::d3d12x::use_shader_cache(cfg.cache_subdir(crate::SHADER_CACHE_PATH)?);
     let paths = crate::default_paths(paths)?;
     let threads = jobs.unwrap_or(4).max(1);
     let began = std::time::Instant::now();
@@ -438,7 +438,7 @@ fn shader_file_batches(paths: &[PathBuf], filter: bool, mut work: impl FnMut(&[(
 pub fn precompile(paths: Vec<PathBuf>, jobs: Option<usize>) -> Result<()> {
     use wombatvi_hle::modules::d3d12x::{offline_shaders as offline, use_shader_cache};
     let cfg = wombatvi_core::Config::load()?;
-    use_shader_cache(cfg.cache_subdir("shaders")?);
+    use_shader_cache(cfg.cache_subdir(crate::SHADER_CACHE_PATH)?);
     let paths = crate::default_paths(paths)?;
     let threads = jobs.unwrap_or_else(|| std::thread::available_parallelism().map_or(4, |n| n.get()));
     anyhow::ensure!(threads != 0, "shader worker count must be positive");

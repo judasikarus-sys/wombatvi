@@ -32,3 +32,27 @@ OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 SOFTWARE
 ```
 
+## AMD addrlib
+
+The texture placement rules and micro tile patterns in
+`native/texture_layout/texture_layout.f90` (compiled into
+`wombatvi_descriptor_live.dll`) and `crates/wombatvi-formats/src/texture.rs`
+are ported from AMD's addrlib (via the upstream GPL-3.0-or-later
+`crates/victory-formats/src/texture.rs`), used under its licence, as the
+source carries it:
+
+```
+Copyright (C) 2007-2026 Advanced Micro Devices, Inc. All rights reserved.
+SPDX-License-Identifier: MIT
+
+Permission is hereby granted, free of charge, to any person obtaining a
+copy of this software and associated documentation files (the
+"Software"), to deal in the Software without restriction, including
+without limitation the rights to use, copy, modify, merge, publish,
+distribute, sublicense, and/or sell copies of the Software, and to permit
+persons to whom the Software is furnished to do so, subject to the
+following conditions: the above copyright notice and this permission
+notice shall be included in all copies or substantial portions of the
+Software. THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND,
+EXPRESS OR IMPLIED.
+```

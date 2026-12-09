@@ -818,6 +818,7 @@ name = "wombatvi-core"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "cc",
  "serde",
  "tempfile",
  "thiserror",
@@ -863,6 +864,7 @@ name = "wombatvi-hle"
 version = "0.1.0"
 dependencies = [
  "blake3",
+ "cc",
  "opus-pure",
  "tempfile",
  "tracing",

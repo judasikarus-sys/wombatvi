@@ -16,21 +16,12 @@ fn files(dir: &Path, out: &mut Vec<PathBuf>) {
 }
 
 fn main() {
-    // Only the isolated RTX.2 lib-test build opts into the fixed 620 SDK.
-    // Normal application builds keep their own existing Agility exports.
-    println!("cargo:rerun-if-env-changed=WOMBATVI_DXR_TEST_AGILITY");
-    println!("cargo:rustc-check-cfg=cfg(wombatvi_dxr_test_agility)");
-    if std::env::var_os("CARGO_FEATURE_NATIVE_DXR_TEST").is_some()
-        && std::env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("msvc")
-        && std::env::var("WOMBATVI_DXR_TEST_AGILITY").as_deref() == Ok("620")
-    {
-        println!("cargo:rustc-cfg=wombatvi_dxr_test_agility");
-        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKVersion,DATA");
-        println!("cargo:rustc-link-arg=/EXPORT:D3D12SDKPath,DATA");
-    }
+    // The test executables export the Agility SDK request themselves
+    // (src/agility_test.rs, any features); the runtime goes beside them.
     let here = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
     let crates = here.join("..");
     let root = crates.join("..");
+    deploy_agility(&root);
     // The translator, what it is built from, and the form entries are kept in.
     let mut all = vec![
         crates.join("wombatvi-shader/Cargo.toml"),
@@ -97,6 +88,84 @@ fn main() {
     println!("cargo:rustc-env=VICTORY_WAVE64_NATIVE={}", wave64.finalize().to_hex());
 }
 
+/// AGILITY.TEST: puts the Agility SDK runtime the test executables ask for
+/// (`src/agility_test.rs`, 1.620) in `deps\D3D12` beside them. Taken from
+/// `WOMBATVI_AGILITY_DIR` (a folder holding `D3D12Core.dll`, or a `D3D12`
+/// folder holding it), else the repository's `agility\D3D12`
+/// (scripts/get-d3d12.ps1), else `target\release\D3D12`; only a file whose
+/// version is 1.620. Copied only when the copy there differs (through a
+/// temporary name: two crates' build scripts may run at once). Without one,
+/// a warning: the GPU tests then fail on Windows 10 (`agility_test`).
+fn deploy_agility(root: &Path) {
+    const SDK: u32 = 620;
+    println!("cargo:rerun-if-env-changed=WOMBATVI_AGILITY_DIR");
+    if std::env::var("CARGO_CFG_TARGET_ENV").as_deref() != Ok("msvc")
+        || std::env::var("CARGO_CFG_TARGET_ARCH").as_deref() != Ok("x86_64")
+    {
+        return;
+    }
+    let mut folders = Vec::new();
+    if let Some(dir) = std::env::var_os("WOMBATVI_AGILITY_DIR").map(PathBuf::from) {
+        folders.push(dir.join("D3D12"));
+        folders.push(dir);
+    }
+    folders.push(root.join("agility").join("D3D12"));
+    folders.push(root.join("target").join("release").join("D3D12"));
+    let version = |dll: &[u8]| -> Option<u32> {
+        // VS_FIXEDFILEINFO: file version 1.<sdk>.<patch>.0.
+        let at = dll.windows(4).position(|w| w == 0xFEEF_04BD_u32.to_le_bytes())?;
+        let most = u32::from_le_bytes(dll.get(at + 8..at + 12)?.try_into().ok()?);
+        (most >> 16 == 1).then_some(most & 0xffff)
+    };
+    let mut chosen = None;
+    for folder in &folders {
+        let dll = folder.join("D3D12Core.dll");
+        println!("cargo:rerun-if-changed={}", dll.display());
+        if let Ok(bytes) = std::fs::read(&dll) {
+            match version(&bytes) {
+                Some(SDK) => {
+                    chosen = Some((folder.clone(), bytes));
+                    break;
+                }
+                v => println!("cargo:warning={} is Agility SDK {v:?}, not {SDK}: not used", dll.display()),
+            }
+        }
+    }
+    let Some(out) = std::env::var_os("OUT_DIR").map(PathBuf::from) else { return };
+    // OUT_DIR is <target>/<profile>/build/<package>-<hash>/out.
+    let Some(profile) = out.ancestors().nth(3) else { return };
+    let to = profile.join("deps").join("D3D12");
+    let Some((from, bytes)) = chosen else {
+        println!(
+            "cargo:warning=no D3D12Core.dll 1.{SDK} for the GPU tests (WOMBATVI_AGILITY_DIR, agility\\D3D12 or target\\release\\D3D12): \
+             run scripts\\get-d3d12.ps1; {} keeps what it holds",
+            to.display()
+        );
+        return;
+    };
+    let _ = std::fs::create_dir_all(&to);
+    let mut files = vec![("D3D12Core.dll", bytes)];
+    for extra in ["d3d12SDKLayers.dll", "LICENSE.txt"] {
+        if let Ok(b) = std::fs::read(from.join(extra)) {
+            files.push((extra, b));
+        }
+    }
+    for (name, bytes) in files {
+        let target = to.join(name);
+        if std::fs::read(&target).is_ok_and(|have| have == bytes) {
+            continue;
+        }
+        let temporary = to.join(format!("{name}.{}.tmp", std::process::id()));
+        let copied = std::fs::write(&temporary, &bytes).and_then(|()| std::fs::rename(&temporary, &target));
+        if let Err(e) = copied {
+            let _ = std::fs::remove_file(&temporary);
+            // Another build script may have put the same file there.
+            if !std::fs::read(&target).is_ok_and(|have| have == bytes) {
+                println!("cargo:warning=could not put {name} in {}: {e}", to.display());
+            }
+        }
+    }
+}
 /// WOMBATVI.REBRAND: the crates were renamed from `victory-*` to
 /// `wombatvi-*` (and the application from `victory` to `wombatvi`). A name
 /// is not part of a translation, so the fingerprint is taken over the bytes

@@ -22,7 +22,7 @@ mod registry;
 pub mod runtime;
 
 pub use host::HostPolicy;
-pub use registry::{HleExport, HleModule, registry};
+pub use registry::{HleExport, HleModule, serves};
 pub use wombatvi_gpu::console;
 /// DLSS and frame generation (`VICTORY_DLSS`, `VICTORY_FRAMEGEN`).
 #[cfg(windows)]
@@ -58,19 +58,19 @@ impl HleResolver {
 
 impl ImportResolver for HleResolver {
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
-        // Ordinal imports look up `#n`.
-        if let Some(address) = registry::lookup(dll, &symbol.to_string()) {
-            return Resolution::Found {
+        match registry::route(dll, &symbol.to_string(), &self.host.allow) {
+            registry::Route::Guest(address) => Resolution::Found {
                 address,
                 provenance: Provenance::Hle,
-            };
-        }
-        match self.host.resolve(dll, symbol) {
-            Some(address) => Resolution::Found {
-                address,
-                provenance: Provenance::Host,
             },
-            None => Resolution::Missing,
+            registry::Route::Host => match self.host.resolve_allowed(dll, symbol) {
+                Some(address) => Resolution::Found {
+                    address,
+                    provenance: Provenance::Host,
+                },
+                None => Resolution::Missing,
+            },
+            registry::Route::Missing => Resolution::Missing,
         }
     }
 }

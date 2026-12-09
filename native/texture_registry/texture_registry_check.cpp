@@ -612,7 +612,51 @@ static void journal_concurrent() {
     std::puts("texture registry: GPU landing journal from 8 threads with a taker: PASS");
 }
 
+static void release_backing_probe(void* owner) {
+    ++*static_cast<unsigned*>(owner);
+}
+
+static void backing_ownership() {
+    unsigned releases = 0;
+    unsigned char bytes[64]{};
+    wtr_backing backing{};
+    wtr_backing_init(&backing, bytes, 16, &releases, release_backing_probe);
+    CHECK(backing.data == bytes + 16);
+    const auto placed_generation = backing.generation;
+    CHECK(placed_generation != 0 && releases == 0);
+    wtr_backing_drop(&backing);
+    CHECK(releases == 1 && backing.generation == 0);
+    wtr_backing_drop(&backing);
+    CHECK(releases == 1);
+
+    wtr_backing_init(&backing, bytes, 0, nullptr, nullptr);
+    CHECK(backing.data == bytes && backing.generation > placed_generation);
+    wtr_backing_drop(&backing);
+    CHECK(releases == 1);
+}
+
+static void placed_references() {
+    auto* registry = wombatvi_texreg_create_v1();
+    CHECK(registry);
+    uint32_t words[14]{};
+    unsigned first = 0, second = 0;
+    CHECK(wombatvi_texreg_placed_insert_v1(registry, 0x1000, words, &first, release_backing_probe) == 1);
+    CHECK(wombatvi_texreg_placed_insert_v1(registry, 0x1000, words, &second, release_backing_probe) == 0);
+    CHECK(wombatvi_texreg_placed_find_v1(registry, 0x1000, words) == &first);
+    words[12] = 1;
+    CHECK(!wombatvi_texreg_placed_find_v1(registry, 0x1000, words));
+    CHECK(wombatvi_texreg_placed_insert_v1(registry, 0x1000, words, &second, release_backing_probe) == 1);
+    CHECK(wombatvi_texreg_placed_count_v1(registry) == 2);
+    CHECK(wombatvi_texreg_placed_take_v1(registry, &first) == 1);
+    CHECK(wombatvi_texreg_placed_take_v1(registry, &first) == 0);
+    CHECK(first == 0 && second == 0);
+    wombatvi_texreg_destroy_v1(registry);
+    CHECK(first == 0 && second == 1);
+}
+
 int main() {
+    placed_references();
+    backing_ownership();
     named_cases();
     differential();
     concurrent();

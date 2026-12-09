@@ -33,6 +33,10 @@ static const struct {
     {"crates/wombatvi-formats/src/bcpack-tables.bin",
      "the BCPack format's constant tables: nothing decodes without them and they cannot be "
      "derived (owner's decision, 2026-11-23; docs/asset-policy.md)"},
+    {"apps/wombatvi/res/wombatvi.ico",
+     "the program's own icon, public-domain wombat line art, not from any title; embedded "
+     "into wombatvi.exe by apps/wombatvi/build.rs (owner's decision, 2026-12-09; "
+     "docs/asset-policy.md)"},
 };
 
 /* Signatures of formats that must never be committed. */

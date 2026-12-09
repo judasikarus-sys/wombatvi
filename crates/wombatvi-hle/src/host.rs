@@ -65,19 +65,15 @@ impl HostPolicy {
     }
 
     pub fn allows(&self, dll: &str) -> bool {
-        let dll = dll.to_ascii_lowercase();
-        self.allow
-            .iter()
-            .any(|pattern| match pattern.strip_suffix('*') {
-                Some(prefix) => dll.starts_with(prefix),
-                None => dll == *pattern,
-            })
+        crate::registry::allows(dll, &self.allow)
     }
 
+    #[cfg(all(test, windows))]
     pub(crate) fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Option<usize> {
-        if !self.allows(dll) {
-            return None;
-        }
+        self.allows(dll).then(|| self.resolve_allowed(dll, symbol)).flatten()
+    }
+
+    pub(crate) fn resolve_allowed(&self, dll: &str, symbol: &ImportSymbol) -> Option<usize> {
         let address = imp::resolve(dll, symbol)?;
         // The title's copies of memory look where they write.
         #[cfg(windows)]

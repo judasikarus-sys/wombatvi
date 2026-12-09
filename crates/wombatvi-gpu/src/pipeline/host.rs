@@ -825,9 +825,11 @@ impl HostPipeline {
                         f.StencilFailOp.0, f.StencilDepthFailOp.0, f.StencilPassOp.0, f.StencilFunc.0
                     )
                 };
+                let host = host_blend(&g.blend, &g.targets);
+                let host_rt = &host.RenderTarget[0];
                 let bounds = if depth_bounds { " bounds true" } else { "" };
                 format!(
-                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}",
+                    "depth {} write {} func {}{bounds}; stencil {} read {:#x} write {:#x} front [{}] back [{}]; cull {} front-ccw {}; blend {} src {} dst {} op {} mask {:#x}; host RT0 blend {} src {} dst {} op {} mask {:#x}",
                     d.DepthEnable.as_bool(),
                     d.DepthWriteMask.0,
                     d.DepthFunc.0,
@@ -842,7 +844,12 @@ impl HostPipeline {
                     b.SrcBlend.0,
                     b.DestBlend.0,
                     b.BlendOp.0,
-                    b.RenderTargetWriteMask
+                    b.RenderTargetWriteMask,
+                    host_rt.BlendEnable.as_bool(),
+                    host_rt.SrcBlend.0,
+                    host_rt.DestBlend.0,
+                    host_rt.BlendOp.0,
+                    host_rt.RenderTargetWriteMask
                 )
             },
         })
@@ -1183,6 +1190,17 @@ mod tests {
             assert_eq!(host.RenderTarget[2].SrcBlend, D3D12_BLEND_SRC_ALPHA);
             assert_eq!(host.RenderTarget[0].DestBlend, D3D12_BLEND_INV_SRC_ALPHA);
         }
+    }
+
+    #[test]
+    fn dual_source_hdr_preserves_one_src1_color_and_write_mask() {
+        let mut guest = blending(false);
+        let rt = &mut guest.RenderTarget[0];
+        rt.SrcBlend = D3D12_BLEND_ONE;
+        rt.DestBlend = D3D12_BLEND_SRC1_COLOR;
+        rt.RenderTargetWriteMask = 0b0111;
+        let formats = targets(&[DXGI_FORMAT_R16G16B16A16_FLOAT]);
+        assert_eq!(host_blend(&guest, &formats), guest);
     }
 
     #[test]

@@ -17,6 +17,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         println!("cargo:rustc-link-arg-bins=/DELAYLOAD:d3d12.dll");
         println!("cargo:rustc-link-arg-bins=delayimp.lib");
+        icon();
     }
     let git = |args: &[&str]| {
         std::process::Command::new("git")
@@ -43,4 +44,61 @@ fn main() {
         }
     }
     println!("cargo:rerun-if-changed=build.rs");
+}
+
+/// res/wombatvi.ico as resource 1 (a resource script written to OUT_DIR) compiled with the Windows SDK's
+/// rc.exe and linked into the executable. rc.exe is `RC` if set, else the
+/// one on PATH, else the newest in the Windows 10/11 SDK's bin folder. None
+/// found: a warning, and an executable without an icon (the windows then
+/// keep the default one).
+fn icon() {
+    use std::path::PathBuf;
+    println!("cargo:rerun-if-changed=res/wombatvi.ico");
+    println!("cargo:rerun-if-env-changed=RC");
+    let found = |name: &str| {
+        std::env::var_os("PATH").and_then(|paths| {
+            std::env::split_paths(&paths)
+                .map(|p| p.join(name))
+                .find(|p| p.is_file())
+        })
+    };
+    let sdk = || {
+        let kits = PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin");
+        let mut versions: Vec<PathBuf> = std::fs::read_dir(&kits)
+            .ok()?
+            .filter_map(|e| e.ok().map(|e| e.path()))
+            .filter(|p| p.join(r"x64\rc.exe").is_file())
+            .collect();
+        versions.sort();
+        versions.pop().map(|p| p.join(r"x64\rc.exe"))
+    };
+    let Some(rc) = std::env::var_os("RC").map(PathBuf::from).or_else(|| found("rc.exe")).or_else(sdk) else {
+        println!("cargo:warning=rc.exe not found (set RC): wombatvi.exe is built without its icon");
+        return;
+    };
+    let manifest = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").expect("cargo sets CARGO_MANIFEST_DIR"));
+    let dir = PathBuf::from(std::env::var_os("OUT_DIR").expect("cargo sets OUT_DIR"));
+    let ico = manifest.join(r"res\wombatvi.ico");
+    if !ico.is_file() {
+        println!("cargo:warning={} not found: wombatvi.exe is built without its icon", ico.display());
+        return;
+    }
+    // The resource script is written here, not kept in the repository
+    // (`.rc` is not a type the asset policy allows).
+    let script = dir.join("wombatvi.rc");
+    let text = format!("1 ICON \"{}\"\n", ico.display().to_string().replace('\\', "\\\\"));
+    if let Err(e) = std::fs::write(&script, text) {
+        println!("cargo:warning={} not written ({e}): wombatvi.exe is built without its icon", script.display());
+        return;
+    }
+    let out = dir.join("wombatvi.res");
+    let status = std::process::Command::new(&rc)
+        .args(["/nologo", "/fo"])
+        .arg(&out)
+        .arg(&script)
+        .status();
+    match status {
+        Ok(s) if s.success() => println!("cargo:rustc-link-arg-bins={}", out.display()),
+        other => println!("cargo:warning={} failed ({other:?}): wombatvi.exe is built without its icon", rc.display()),
+    }
 }

@@ -31,6 +31,14 @@ WD_API int32_t wombatvi_desc_create_v1(uint64_t id, uint32_t base, uint32_t capa
 WD_API int32_t wombatvi_desc_matches_v1(const wd_allocator* a,uint64_t id,uint32_t base,uint32_t capacity);
 WD_API void wombatvi_desc_destroy_v1(wd_allocator *a);
 WD_API int32_t wombatvi_desc_allocate_v1(wd_allocator *a, uint32_t n, uint32_t *first);
+/* Batch requests in input order under one lock. Each result has the same
+   status/index as an individual allocation, without interleaved callers.
+   Failed requests do not roll back successful ones. Buffers must not overlap.
+   count==0 is a no-op. Return WD_OK means results were written, not that all
+   requests succeeded. Destroy and GPU completion rules are unchanged. */
+typedef struct { int32_t status; uint32_t first; } wd_alloc_result;
+WD_API int32_t wombatvi_desc_allocate_many_v1(wd_allocator *a, const uint32_t *sizes,
+    uint32_t count, wd_alloc_result *results);
 /* Matches inherited clipping and idempotent release semantics. Overflow is
    avoided. This is NOT a generation token for individual allocations. */
 WD_API int32_t wombatvi_desc_release_many_v1(wd_allocator *a, uint64_t id,

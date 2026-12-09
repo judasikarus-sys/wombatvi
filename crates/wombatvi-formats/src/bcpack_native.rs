@@ -67,7 +67,7 @@ pub(super) fn compare_counts() -> [u64; 3] {
 }
 
 pub(super) fn compare(src: &[u8], dst: &mut [u8], tables: &super::Tables) -> Result<(), Error> {
-    decode_counted(7, src, dst, tables)?;
+    decode_counted(7, src, dst, tables, false)?;
     // Limit the work and extra memory of this diagnostic during streamed play.
     if dst.len() <= 8 << 20
         && SAMPLED
@@ -123,7 +123,7 @@ pub(super) fn decode(src: &[u8], dst: &mut [u8], tables: &super::Tables) -> Resu
         return Ok(());
     }
     FALLBACKS.fetch_add(1, Relaxed);
-    decode_counted(7, src, dst, tables)
+    decode_counted(7, src, dst, tables, false)
 }
 
 pub(super) fn try_decode(src: &[u8], dst: &mut [u8], tables: &super::Tables) -> Result<(), Error> {

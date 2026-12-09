@@ -962,8 +962,13 @@ extern "system" fn present(
     let frame = FRAMES.fetch_add(1, Ordering::Relaxed) + 1;
     // PHONE.P0: the native frame clock and capture key.
     #[cfg(all(windows, feature = "diagnostics"))]
-    if let Some(first) = crate::capture::native::presented(frame) {
-        tracing::info!(frame, first, "diagnostic capture window armed by the key (VICTORY_DIAG_KEY)");
+    {
+        // CAPTURE.PREFLIGHT: the effective capture controls, once; the key,
+        // logged under the capture module (wombatvi_gpu::capture).
+        crate::capture::preflight();
+        if let Some(first) = crate::capture::native::presented(frame) {
+            crate::capture::armed(frame, first);
+        }
     }
     #[cfg(windows)]
     crate::streamline::title_presents(frame);
@@ -1012,6 +1017,7 @@ extern "system" fn present(
         if crate::capture::listed(frame) {
             before_sync();
             crate::capture::dump_targets(frame);
+            crate::capture::finished(frame);
         }
     }
     #[cfg(windows)]

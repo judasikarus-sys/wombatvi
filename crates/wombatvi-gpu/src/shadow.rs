@@ -2913,6 +2913,18 @@ fn word_runs(at: usize, title: &[u8], held: &[u8]) -> Vec<(usize, usize)> {
 /// Like [`word_runs`], reusing `runs` across pages.
 fn word_runs_into(at: usize, title: &[u8], held: &[u8], runs: &mut Vec<(usize, usize)>) {
     runs.clear();
+    #[cfg(feature = "native-p1p2")]
+    if at.is_multiple_of(4) && crate::native_p1p2::copy_on()
+        && crate::native_p1p2::copy_runs(title, held, runs) {
+        if crate::native_p1p2::verify() {
+            let reference = dword_runs(at, title, held, 0);
+            if *runs != reference {
+                tracing::error!("COPY.NATIVE mismatch; using reference");
+                *runs = reference;
+            }
+        }
+        return;
+    }
     #[cfg(target_arch = "x86_64")]
     if at.is_multiple_of(4) && title.len().is_multiple_of(4) && title.len() == held.len() && std::arch::is_x86_feature_detected!("avx2") {
         // SAFETY: the processor has AVX2, and the lengths are the same.

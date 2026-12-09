@@ -73,6 +73,7 @@ pub const TABLES_SIZE: usize = MODELS * BUCKETS * 2
 
 /// Endpoints and indices of BC1, BC3, BC4 and BC5: small unsigned values,
 /// summed per element modulo the element's width.
+#[repr(C)]
 #[derive(Clone, Copy, Default)]
 struct Plain {
     ep: [u8; 8],
@@ -293,10 +294,10 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
     } else if bc == 7 && native::requested() {
         native::decode(src, dst, tables)
     } else {
-        decode_counted(bc, src, dst, tables)
+        decode_counted(bc, src, dst, tables, plain_native_enabled(bc))
     };
     #[cfg(not(all(windows, feature = "native-bc7")))]
-    let result = decode_counted(bc, src, dst, tables);
+    let result = decode_counted(bc, src, dst, tables, false);
     let counted = COUNTED.with(|c| c.replace([0; 3]));
     for (total, n) in REFERENCES.iter().zip(counted) {
         if n != 0 {
@@ -309,6 +310,21 @@ pub fn decode(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(),
 #[cfg(all(windows, feature = "native-bc7"))]
 #[path = "bcpack_native.rs"]
 mod native;
+
+/// The Rust reference decode alone, whatever the switches say (no native
+/// decoder, no RAM cache; the reference counters are left as they were):
+/// for checking what another path produced from the same stream
+/// (RENDERING.CORRECTNESS texture trace).
+pub fn decode_reference(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+    let result = decode_counted(bc, src, dst, tables, false);
+    COUNTED.with(|c| c.replace([0; 3]));
+    result
+}
+
+/// Whether production BCPack decodes for BC1/3/4/5 serialize blocks in Fortran.
+pub const fn plain_native_enabled(bc: u8) -> bool {
+    cfg!(all(windows, feature = "native-bc7")) && matches!(bc, 1 | 3 | 4 | 5)
+}
 
 /// Returns whether this process requests native BC7 decoding.
 pub fn bc7_native_enabled() -> bool {
@@ -342,7 +358,7 @@ pub fn bc7_compare_counts() -> [u64; 3] {
     [0; 3]
 }
 
-fn decode_counted(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result<(), Error> {
+fn decode_counted(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables, native_bits: bool) -> Result<(), Error> {
     let block = match bc {
         1 | 4 => 8,
         3 | 5 | 6 | 7 => 16,
@@ -361,19 +377,23 @@ fn decode_counted(bc: u8, src: &[u8], dst: &mut [u8], tables: &Tables) -> Result
         _ => (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
     };
     let stride = widths.len() * per;
+    // BC1/3/4/5 natively: entropy lanes and reconstruction in one Fortran call.
+    #[cfg(all(windows, feature = "native-bc7"))]
+    if native_bits && matches!(bc, 1 | 3 | 4 | 5) {
+        return native_stream(bc, src, dst, tables);
+    }
     let mut records = vec![0u8; blocks * stride];
     let mut next = src.iter().copied();
     lanes(tables, widths, per, blocks, |_| next.next(), &mut records)?;
     let records = records.chunks_exact(stride);
-    let out = dst.chunks_exact_mut(block);
     let t = tables;
     match bc {
-        1 => plain(records, out, &t.bc1, &BC1, |s| bc1_residual(t, s), bc1_pack),
-        3 => plain(records, out, &t.bc3, &BC3, |s| bc3_residual(t, s), bc3_pack),
-        4 => plain(records, out, &t.bc4, &BC4, |s| bc4_residual(t, s), bc4_pack),
-        5 => plain(records, out, &t.bc5, &BC5, |s| bc5_residual(t, s), bc5_pack),
-        6 => bc6(records, out, &t.bc6),
-        _ => bc7(records, out, t),
+        1 => plain(records, dst, block, &t.bc1, &BC1, |s| bc1_residual(t, s), |fields, out| serialize_plain(1, fields, out, block, bc1_pack, native_bits)),
+        3 => plain(records, dst, block, &t.bc3, &BC3, |s| bc3_residual(t, s), |fields, out| serialize_plain(3, fields, out, block, bc3_pack, native_bits)),
+        4 => plain(records, dst, block, &t.bc4, &BC4, |s| bc4_residual(t, s), |fields, out| serialize_plain(4, fields, out, block, bc4_pack, native_bits)),
+        5 => plain(records, dst, block, &t.bc5, &BC5, |s| bc5_residual(t, s), |fields, out| serialize_plain(5, fields, out, block, bc5_pack, native_bits)),
+        6 => bc6(records, dst.chunks_exact_mut(block), &t.bc6),
+        _ => bc7(records, dst.chunks_exact_mut(block), t),
     }
 }
 
@@ -624,29 +644,360 @@ const BC5: Widths = widths([8, 8, 8, 8, 0, 0, 0, 0], 32, 0, true);
 
 fn plain<'a>(
     records: impl Iterator<Item = &'a [u8]>,
-    out: impl Iterator<Item = &'a mut [u8]>,
+    out: &mut [u8],
+    block: usize,
     dictionary: &[Plain],
     w: &Widths,
     residual: impl Fn(&[u8]) -> Plain,
-    pack: fn(&Plain, &mut [u8]),
+    pack: impl Fn(&[Plain], &mut [u8]) -> Result<(), Error>,
 ) -> Result<(), Error> {
     let mut history = vec![Plain::default(); HISTORY];
     let zero = Plain::default();
-    for (i, (s, block)) in records.zip(out).enumerate() {
-        let (ep_ref, ix_ref) = references(s, w.paired);
-        let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
-        let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
-        let mut v = residual(s);
-        for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
-            *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
+    const BATCH: usize = 64;
+    let mut fields = [Plain::default(); BATCH];
+    let mut records = records.enumerate();
+    for chunk in out.chunks_mut(BATCH * block) {
+        let count = chunk.len() / block;
+        for (field, (i, s)) in fields[..count].iter_mut().zip(records.by_ref()) {
+            let (ep_ref, ix_ref) = references(s, w.paired);
+            let ep_ref = &pick(i, ep_ref, &history, dictionary, &zero).ep;
+            let ix_ref = &pick(i, ix_ref, &history, dictionary, &zero).ix;
+            let mut v = residual(s);
+            for ((v, r), bits) in v.ep.iter_mut().zip(ep_ref).zip(w.ep) {
+                *v = v.wrapping_add(*r) & ((1u16 << bits) - 1) as u8;
+            }
+            for ((v, r), bits) in v.ix.iter_mut().zip(ix_ref).zip(w.ix) {
+                *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
+            }
+            history[i % HISTORY] = v;
+            *field = v;
         }
-        for ((v, r), bits) in v.ix.iter_mut().zip(ix_ref).zip(w.ix) {
-            *v = v.wrapping_add(*r) & ((1u8 << bits) - 1);
-        }
-        history[i % HISTORY] = v;
-        pack(&v, block);
+        pack(&fields[..count], chunk)?;
     }
     Ok(())
+}
+
+#[cfg(all(windows, feature = "native-bc7"))]
+#[link(name = "wombatvi_descriptor_live", kind = "raw-dylib")]
+unsafe extern "C" {
+    fn wombatvi_bcpack_serialize_v1(
+        bc: i32, count: i32, fields: *const Plain, bytes: i64, dst: *mut u8,
+    ) -> i32;
+    #[cfg(test)]
+    fn wombatvi_bcpack_plain_v1(
+        bc: i32, blocks: i64, records: *const u8, record_bytes: i64, dictionary: *const Plain,
+        dictionary_count: i32, rank_pairs: *const u8, rank_quads: *const u8, references: *mut i64,
+        bytes: i64, dst: *mut u8,
+    ) -> i32;
+    #[cfg(test)]
+    fn wombatvi_bcpack_lanes_v1(
+        lanes: i32, widths: *const u8, per: i32, blocks: i64, input: *const u8, input_size: i64,
+        freq: *const [u32; BUCKETS], start: *const [u32; BUCKETS + 1], bucket: *const [u8; 256],
+        recip: *const [u64; BUCKETS], records: *mut u8, record_bytes: i64,
+    ) -> i32;
+    fn wombatvi_bcpack_decode_v1(
+        bc: i32, input: *const u8, input_size: i64, freq: *const [u32; BUCKETS],
+        start: *const [u32; BUCKETS + 1], bucket: *const [u8; 256], recip: *const [u64; BUCKETS],
+        dictionary: *const Plain, dictionary_count: i32, rank_pairs: *const u8, rank_quads: *const u8,
+        references: *mut i64, scratch: *mut u8, scratch_bytes: i64, bytes: i64, dst: *mut u8,
+    ) -> i32;
+}
+
+/// The dictionary and rank tables `wombatvi_bcpack_plain_v1` takes for BC1/3/4/5.
+#[cfg(all(windows, feature = "native-bc7"))]
+fn plain_tables(bc: u8, t: &Tables) -> (&[Plain], &[u8; 64], &[u8; 256]) {
+    static NO_RANK: [u8; 256] = [0; 256];
+    match bc {
+        1 => (&t.bc1, &t.rank4, &t.rank1),
+        3 => (&t.bc3, &t.rank3a, &t.rank3c),
+        4 => (&t.bc4, &t.rank4, &NO_RANK),
+        _ => (&t.bc5, &t.rank5, &NO_RANK),
+    }
+}
+
+/// Adds native reference-kind counts to the REFERENCES statistics.
+#[cfg(all(windows, feature = "native-bc7"))]
+fn add_counted(references: [i64; 3]) {
+    COUNTED.with(|c| {
+        let mut counted = c.get();
+        for (n, r) in counted.iter_mut().zip(references) {
+            *n += r as u64;
+        }
+        c.set(counted);
+    });
+}
+
+/// A whole BC1/3/4/5 stream in Fortran (`wombatvi_bcpack_decode_v1`):
+/// entropy lanes and reconstruction in one call. The records scratch is
+/// allocated here (Rust owns it) but never initialised or read on this
+/// side: the lanes write every record before reconstruction reads it.
+#[cfg(all(windows, feature = "native-bc7"))]
+fn native_stream(bc: u8, src: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    let (dictionary, pairs, quads) = plain_tables(bc, t);
+    let (block, per) = match bc {
+        1 | 4 => (8, 1),
+        _ => (16, 2),
+    };
+    let scratch_bytes = dst.len() / block * 12 * per;
+    let mut scratch: Vec<u8> = Vec::with_capacity(scratch_bytes);
+    let mut references = [0i64; 3];
+    // SAFETY: the tables are MODELS rows of the declared widths, the rank
+    // tables 64 and 256 bytes, Plain is repr(C) like the Fortran
+    // block_fields; `scratch` has capacity for `scratch_bytes` (written
+    // before read, all inside the call); `src` and `dst` cover their
+    // lengths. The call keeps no pointer.
+    let rc = unsafe {
+        wombatvi_bcpack_decode_v1(
+            i32::from(bc), src.as_ptr(), src.len() as i64, t.freq.as_ptr(), t.start.as_ptr(), t.bucket.as_ptr(),
+            t.recip.as_ptr(), dictionary.as_ptr(), dictionary.len() as i32, pairs.as_ptr(), quads.as_ptr(),
+            references.as_mut_ptr(), scratch.as_mut_ptr(), scratch_bytes as i64, dst.len() as i64, dst.as_mut_ptr(),
+        )
+    };
+    add_counted(references);
+    match rc {
+        0 => Ok(()),
+        -3 => Err(Error("a block refers past the dictionary")),
+        -4 => Err(Error("the stream ends early or is corrupt")),
+        _ => Err(Error("native BCPack decode rejected the stream")),
+    }
+}
+
+/// The entropy lanes in Fortran (`wombatvi_bcpack_lanes_v1`): the same
+/// records as [`lanes`] fed from `src` in order, and the same refusal of a
+/// stream that ends early or is corrupt. Production uses [`native_stream`];
+/// this stage alone is for the differential test and benchmark.
+#[cfg(all(test, windows, feature = "native-bc7"))]
+fn native_lanes(t: &Tables, widths: &[u8], per: usize, blocks: usize, src: &[u8], records: &mut [u8]) -> Result<(), Error> {
+    // SAFETY: the tables are MODELS rows of the declared widths; `widths`,
+    // `src` and `records` cover the lengths passed; the call keeps no pointer
+    // and writes `records` only.
+    let rc = unsafe {
+        wombatvi_bcpack_lanes_v1(
+            widths.len() as i32, widths.as_ptr(), per as i32, blocks as i64, src.as_ptr(), src.len() as i64,
+            t.freq.as_ptr(), t.start.as_ptr(), t.bucket.as_ptr(), t.recip.as_ptr(), records.as_mut_ptr(),
+            records.len() as i64,
+        )
+    };
+    match rc {
+        0 => Ok(()),
+        -4 => Err(Error("the stream ends early or is corrupt")),
+        _ => Err(Error("native BCPack lanes rejected the request")),
+    }
+}
+
+/// BC1/3/4/5 records to blocks in Fortran (`native/texture_layout/bcpack_bits.f90`):
+/// residuals, references and serialization in one call per stream. The Rust
+/// [`plain`] path is the reference for [`decode_reference`] and other builds.
+/// Production uses [`native_stream`]; this stage alone is for the
+/// differential test and benchmark.
+#[cfg(all(test, windows, feature = "native-bc7"))]
+fn native_plain(bc: u8, blocks: usize, records: &[u8], dst: &mut [u8], t: &Tables) -> Result<(), Error> {
+    let (dictionary, pairs, quads) = plain_tables(bc, t);
+    let mut references = [0i64; 3];
+    // SAFETY: Plain is repr(C) like the Fortran block_fields; every pointer
+    // covers the length passed with it (rank tables 64 and 256 bytes); the
+    // call keeps no pointer and writes `dst` and `references` only.
+    let rc = unsafe {
+        wombatvi_bcpack_plain_v1(
+            i32::from(bc), blocks as i64, records.as_ptr(), records.len() as i64, dictionary.as_ptr(),
+            dictionary.len() as i32, pairs.as_ptr(), quads.as_ptr(), references.as_mut_ptr(),
+            dst.len() as i64, dst.as_mut_ptr(),
+        )
+    };
+    add_counted(references);
+    match rc {
+        0 => Ok(()),
+        -3 => Err(Error("a block refers past the dictionary")),
+        _ => Err(Error("native BCPack plain decode rejected the stream")),
+    }
+}
+
+fn serialize_plain(
+    _bc: i32,
+    fields: &[Plain],
+    out: &mut [u8],
+    block: usize,
+    reference: fn(&Plain, &mut [u8]),
+    _native: bool,
+) -> Result<(), Error> {
+    #[cfg(all(windows, feature = "native-bc7"))]
+    if _native {
+        // SAFETY: Plain is C-compatible and both disjoint buffers cover the sizes passed.
+        let rc = unsafe {
+            wombatvi_bcpack_serialize_v1(
+                _bc, fields.len() as i32, fields.as_ptr(), out.len() as i64, out.as_mut_ptr(),
+            )
+        };
+        return if rc == 0 { Ok(()) } else { Err(Error("native BC serialization rejected the batch")) };
+    }
+    for (field, dst) in fields.iter().zip(out.chunks_exact_mut(block)) {
+        reference(field, dst);
+    }
+    Ok(())
+}
+
+/// TEXTURE.NUKE P0.1 fixture hook: BC1/3/4/5 blocks (`bc` 1, 3, 4 or 5)
+/// from plain endpoint and index fields, through the serializer the
+/// decoder uses (the native Fortran one with `native-bc7` on Windows).
+/// For end-to-end fixtures outside this crate; not called in production.
+#[doc(hidden)]
+pub fn serialize_fixture_blocks(bc: u8, fields: &[([u8; 8], [u8; 32])], out: &mut [u8]) -> Result<(), Error> {
+    let (block, reference): (usize, fn(&Plain, &mut [u8])) = match bc {
+        1 => (8, bc1_pack),
+        3 => (16, bc3_pack),
+        4 => (8, bc4_pack),
+        5 => (16, bc5_pack),
+        _ => return Err(Error("serialize_fixture_blocks: BC1, BC3, BC4 or BC5 only")),
+    };
+    if out.len() != fields.len() * block {
+        return Err(Error("serialize_fixture_blocks: output is not one block per field"));
+    }
+    let plain: Vec<Plain> = fields.iter().map(|&(ep, ix)| Plain { ep, ix }).collect();
+    for (fields, out) in plain.chunks(64).zip(out.chunks_mut(64 * block)) {
+        serialize_plain(i32::from(bc), fields, out, block, reference, cfg!(all(windows, feature = "native-bc7")))?;
+    }
+    Ok(())
+}
+
+/// The Fortran record-to-block stage against the Rust [`plain`] path over
+/// random lane records (every byte value; block counts past the 256-block
+/// history), byte for byte and reference kind for reference kind.
+#[cfg(all(test, windows, feature = "native-bc7"))]
+#[test]
+fn native_plain_records_match_reference() {
+    let t = Tables::builtin().unwrap();
+    let mut seed = 0x9e37_79b9u32;
+    for bc in [1u8, 3, 4, 5] {
+        let (block, stride) = if matches!(bc, 1 | 4) { (8, 12) } else { (16, 24) };
+        for blocks in [1usize, 2, 63, 64, 65, 257, 700] {
+            let records: Vec<u8> = (0..blocks * stride)
+                .map(|_| {
+                    seed ^= seed << 13;
+                    seed ^= seed >> 17;
+                    seed ^= seed << 5;
+                    seed as u8
+                })
+                .collect();
+            let mut expected = vec![0xcd; blocks * block];
+            let chunks = records.chunks_exact(stride);
+            COUNTED.with(|c| c.set([0; 3]));
+            match bc {
+                1 => plain(chunks, &mut expected, block, &t.bc1, &BC1, |s| bc1_residual(&t, s), |f, o| serialize_plain(1, f, o, block, bc1_pack, false)),
+                3 => plain(chunks, &mut expected, block, &t.bc3, &BC3, |s| bc3_residual(&t, s), |f, o| serialize_plain(3, f, o, block, bc3_pack, false)),
+                4 => plain(chunks, &mut expected, block, &t.bc4, &BC4, |s| bc4_residual(&t, s), |f, o| serialize_plain(4, f, o, block, bc4_pack, false)),
+                _ => plain(chunks, &mut expected, block, &t.bc5, &BC5, |s| bc5_residual(&t, s), |f, o| serialize_plain(5, f, o, block, bc5_pack, false)),
+            }
+            .unwrap();
+            let expected_counts = COUNTED.with(|c| c.replace([0; 3]));
+            let mut actual = vec![0x5a; blocks * block];
+            native_plain(bc, blocks, &records, &mut actual, &t).unwrap();
+            let actual_counts = COUNTED.with(|c| c.replace([0; 3]));
+            if let Some(at) = actual.iter().zip(&expected).position(|(a, e)| a != e) {
+                panic!("BC{bc}, {blocks} blocks: first differing byte {at} (block {}): {:#04x} vs {:#04x}", at / block, actual[at], expected[at]);
+            }
+            assert_eq!(actual_counts, expected_counts, "BC{bc}, {blocks} blocks: reference kinds");
+        }
+        // Refused: a record buffer or output of the wrong size.
+        let mut out = vec![0; 2 * block];
+        assert!(native_plain(bc, 2, &vec![0; 2 * stride - 1], &mut out, &t).is_err());
+        assert!(native_plain(bc, 2, &vec![0; 2 * stride], &mut out[..block], &t).is_err());
+    }
+}
+
+/// The record-to-block stage alone (no entropy lanes), Rust [`plain`] vs
+/// Fortran, on random records; median of 31 passes per backend:
+/// `cargo test --release -p wombatvi-formats --features native-bc7 plain_stage_throughput -- --ignored --nocapture`.
+#[cfg(all(test, windows, feature = "native-bc7"))]
+#[test]
+#[ignore = "benchmark"]
+fn plain_stage_throughput() {
+    let t = Tables::builtin().unwrap();
+    let blocks = 1usize << 14;
+    let mut seed = 0x2545_f491u32;
+    for bc in [1u8, 3, 4, 5] {
+        let (block, stride) = if matches!(bc, 1 | 4) { (8, 12) } else { (16, 24) };
+        let records: Vec<u8> = (0..blocks * stride)
+            .map(|_| {
+                seed ^= seed << 13;
+                seed ^= seed >> 17;
+                seed ^= seed << 5;
+                seed as u8
+            })
+            .collect();
+        let mut expected = vec![0; blocks * block];
+        let mut actual = expected.clone();
+        let reference = |out: &mut [u8]| {
+            let chunks = std::hint::black_box(&records).chunks_exact(stride);
+            match bc {
+                1 => plain(chunks, out, block, &t.bc1, &BC1, |s| bc1_residual(&t, s), |f, o| serialize_plain(1, f, o, block, bc1_pack, false)),
+                3 => plain(chunks, out, block, &t.bc3, &BC3, |s| bc3_residual(&t, s), |f, o| serialize_plain(3, f, o, block, bc3_pack, false)),
+                4 => plain(chunks, out, block, &t.bc4, &BC4, |s| bc4_residual(&t, s), |f, o| serialize_plain(4, f, o, block, bc4_pack, false)),
+                _ => plain(chunks, out, block, &t.bc5, &BC5, |s| bc5_residual(&t, s), |f, o| serialize_plain(5, f, o, block, bc5_pack, false)),
+            }
+            .unwrap();
+        };
+        reference(&mut expected);
+        native_plain(bc, blocks, &records, &mut actual, &t).unwrap();
+        assert_eq!(actual, expected, "BC{bc}");
+        for backend in ["rust", "fortran"] {
+            let mut samples: Vec<f64> = (0..31)
+                .map(|_| {
+                    let started = std::time::Instant::now();
+                    if backend == "rust" {
+                        reference(&mut actual);
+                    } else {
+                        native_plain(bc, blocks, std::hint::black_box(&records), &mut actual, &t).unwrap();
+                    }
+                    started.elapsed().as_secs_f64() * 1e9 / blocks as f64
+                })
+                .collect();
+            samples.sort_by(f64::total_cmp);
+            println!("BC{bc} {backend}: {blocks} blocks, median {:.2} ns/block (min {:.2})", samples[15], samples[0]);
+        }
+    }
+}
+
+#[cfg(all(test, windows, feature = "native-bc7"))]
+#[test]
+fn native_plain_serialization_matches_reference() {
+    let mut fields = [Plain::default(); 64];
+    let mut seed = 0x5192_ace3u32;
+    for field in &mut fields[1..] {
+        for byte in field.ep.iter_mut().chain(&mut field.ix) {
+            seed ^= seed << 13;
+            seed ^= seed >> 17;
+            seed ^= seed << 5;
+            *byte = seed as u8;
+        }
+        for (byte, mask) in field.ep[..6].iter_mut().zip([31, 63, 31, 31, 63, 31]) {
+            *byte &= mask;
+        }
+    }
+    let cases: [(i32, usize, fn(&Plain, &mut [u8])); 4] =
+        [(1, 8, bc1_pack), (3, 16, bc3_pack), (4, 8, bc4_pack), (5, 16, bc5_pack)];
+    for (bc, stride, reference) in cases {
+        for count in [1, 63, 64] {
+            let end = count * stride + 1;
+            let mut actual = vec![0xcd; end + 1];
+            let mut expected = actual.clone();
+            serialize_plain(bc, &fields[..count], &mut expected[1..end], stride, reference, false).unwrap();
+            serialize_plain(bc, &fields[..count], &mut actual[1..end], stride, reference, true).unwrap();
+            assert_eq!(actual, expected, "BC{bc}, {count} blocks");
+        }
+    }
+
+    let mut fields = Plain { ep: [255, 128, 0, 127, 0, 0, 0, 0], ..Plain::default() };
+    fields.ix[15] = 6;
+    fields.ix[31] = 7;
+    let mut expected = [0; 16];
+    expected[0] = 127;
+    expected[7] = 0xe0;
+    expected[8] = 128;
+    expected[9] = 255;
+    expected[15] = 0x20;
+    let mut actual = [0; 16];
+    serialize_plain(5, &[fields], &mut actual, 16, bc5_pack, true).unwrap();
+    assert_eq!(actual, expected);
 }
 
 /// 2-bit index residuals: one symbol per 2x2 quad.
@@ -1736,6 +2087,205 @@ mod tests {
         }
     }
 
+    /// The Fortran lanes against the Rust lanes on every format's layout
+    /// (BC6/BC7 included: the lanes are shared even though only BC1/3/4/5
+    /// use the native ones): valid streams, every truncation point of short
+    /// streams, flipped bytes and noise. Same success or refusal, and on
+    /// success the same records.
+    #[cfg(all(windows, feature = "native-bc7"))]
+    #[test]
+    fn native_lanes_match_reference() {
+        let layouts: [(&[u8], usize); 6] = [
+            (&[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+            (&[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+            (&BC4_LANES, 1),
+            (&[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+            (&[3, 3, 7, 7, 7, 4, 4, 4, 5, 5, 5, 7, 7, 7, 7, 4], 2),
+            (&[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+        ];
+        let mut seed = 0x51f1_5eed_d00d_f00du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut accepted, mut refused) = (0, 0);
+        for t in [Tables::parse(&tables()).unwrap(), Tables::builtin().unwrap()] {
+            let mut check = |widths: &[u8], per: usize, blocks: usize, src: &[u8], what: &str| {
+                let size = blocks * widths.len() * per;
+                let mut expected = vec![0u8; size];
+                let mut bytes = src.iter().copied();
+                let reference = lanes(&t, widths, per, blocks, |_| bytes.next(), &mut expected);
+                let mut actual = vec![0xa5u8; size];
+                let native = native_lanes(&t, widths, per, blocks, src, &mut actual);
+                assert_eq!(native.is_ok(), reference.is_ok(), "{widths:?} x{per}, {blocks} blocks, {what}");
+                if reference.is_ok() {
+                    accepted += 1;
+                    assert_eq!(actual, expected, "{widths:?} x{per}, {blocks} blocks, {what}");
+                } else {
+                    refused += 1;
+                }
+            };
+            for (widths, per) in layouts {
+                for blocks in [1, 2, 17, 300, 1000] {
+                    let records = random_records(widths, per, blocks, false);
+                    let src = stream(&t, widths, per, &records);
+                    check(widths, per, blocks, &src, "valid");
+                    let cuts: Vec<usize> = if src.len() <= 400 {
+                        (0..src.len()).collect()
+                    } else {
+                        (0..64).map(|k| src.len() * k / 64).collect()
+                    };
+                    for cut in cuts {
+                        check(widths, per, blocks, &src[..cut], "truncated");
+                    }
+                    for _ in 0..16 {
+                        let mut bad = src.clone();
+                        let at = next() as usize % bad.len();
+                        bad[at] ^= 1 << (next() % 8);
+                        check(widths, per, blocks, &bad, "flipped");
+                    }
+                }
+                for len in [0, 1, 7, 64, 900] {
+                    let noise: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                    check(widths, per, 1 + len % 40, &noise, "noise");
+                }
+            }
+        }
+        assert!(accepted > 0 && refused > 0, "accepted {accepted}, refused {refused}");
+        // Refused arguments: a record buffer of the wrong size, a width out of range.
+        let t = Tables::parse(&tables()).unwrap();
+        assert!(native_lanes(&t, &BC4_LANES, 1, 2, &[], &mut [0; 23]).is_err());
+        assert!(native_lanes(&t, &[8], 1, 1, &[], &mut [0; 1]).is_err());
+    }
+
+    /// The one-call native stream decode (`native_stream`) against the Rust
+    /// reference through `decode_counted`, for BC1/3/4/5: valid streams,
+    /// truncations, flipped bytes and noise; the same success or refusal, and
+    /// on success the same blocks and reference counts.
+    #[cfg(all(windows, feature = "native-bc7"))]
+    #[test]
+    fn native_stream_matches_reference() {
+        let cases: [(u8, &[u8], usize, usize); 4] = [
+            (1, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, 8),
+            (3, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2, 16),
+            (4, &BC4_LANES, 1, 8),
+            (5, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2, 16),
+        ];
+        let mut seed = 0x0bad_5eed_cafe_f00du64;
+        let mut next = || {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+        let (mut accepted, mut refused) = (0, 0);
+        for t in [Tables::parse(&tables()).unwrap(), Tables::builtin().unwrap()] {
+            let mut check = |bc: u8, block: usize, blocks: usize, src: &[u8], what: &str| {
+                let mut expected = vec![0x11u8; blocks * block];
+                COUNTED.with(|c| c.set([0; 3]));
+                let reference = decode_counted(bc, src, &mut expected, &t, false);
+                let expected_counts = COUNTED.with(|c| c.replace([0; 3]));
+                let mut actual = vec![0x77u8; blocks * block];
+                let native = decode_counted(bc, src, &mut actual, &t, true);
+                let actual_counts = COUNTED.with(|c| c.replace([0; 3]));
+                assert_eq!(native.is_ok(), reference.is_ok(), "BC{bc}, {blocks} blocks, {what}");
+                if reference.is_ok() {
+                    accepted += 1;
+                    assert_eq!(actual, expected, "BC{bc}, {blocks} blocks, {what}");
+                    assert_eq!(actual_counts, expected_counts, "BC{bc}, {blocks} blocks, {what}: reference kinds");
+                } else {
+                    refused += 1;
+                }
+            };
+            for (bc, widths, per, block) in cases {
+                for blocks in [1, 2, 63, 300, 1000] {
+                    let records = random_records(widths, per, blocks, false);
+                    let src = stream(&t, widths, per, &records);
+                    check(bc, block, blocks, &src, "valid");
+                    for k in 0..32 {
+                        check(bc, block, blocks, &src[..src.len() * k / 32], "truncated");
+                    }
+                    for _ in 0..16 {
+                        let mut bad = src.clone();
+                        let at = next() as usize % bad.len();
+                        bad[at] ^= 1 << (next() % 8);
+                        check(bc, block, blocks, &bad, "flipped");
+                    }
+                }
+                for len in [0, 1, 7, 64, 900] {
+                    let noise: Vec<u8> = (0..len).map(|_| next() as u8).collect();
+                    check(bc, block, 1 + len % 40, &noise, "noise");
+                }
+            }
+        }
+        assert!(accepted > 0 && refused > 0, "accepted {accepted}, refused {refused}");
+    }
+
+    /// The entropy lanes alone, Rust vs Fortran, on synthetic 16,384-block
+    /// streams; median of 31 passes per backend:
+    /// `cargo test --release -p wombatvi-formats --features native-bc7 lanes_throughput -- --ignored --nocapture`.
+    #[cfg(all(windows, feature = "native-bc7"))]
+    #[test]
+    #[ignore = "benchmark"]
+    fn lanes_throughput() {
+        let t = Tables::parse(&tables()).unwrap();
+        let cases: [(u8, &[u8], usize); 5] = [
+            (1, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1),
+            (3, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2),
+            (4, &BC4_LANES, 1),
+            (5, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2),
+            (7, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2),
+        ];
+        for (bc, widths, per) in cases {
+            let blocks = 1 << 14;
+            let records = random_records(widths, per, blocks, bc == 7);
+            let src = stream(&t, widths, per, &records);
+            let mut out = vec![0u8; records.concat().len()];
+            for backend in ["rust", "fortran"] {
+                let mut samples: Vec<f64> = (0..31)
+                    .map(|_| {
+                        let src = std::hint::black_box(&src);
+                        let started = std::time::Instant::now();
+                        if backend == "rust" {
+                            let mut next = src.iter().copied();
+                            lanes(&t, widths, per, blocks, |_| next.next(), &mut out).unwrap();
+                        } else {
+                            native_lanes(&t, widths, per, blocks, src, &mut out).unwrap();
+                        }
+                        started.elapsed().as_secs_f64() * 1e9 / blocks as f64
+                    })
+                    .collect();
+                assert_eq!(out, records.concat(), "BC{bc} {backend}");
+                samples.sort_by(f64::total_cmp);
+                println!("BC{bc} lanes {backend}: median {:.2} ns/block (min {:.2})", samples[15], samples[0]);
+            }
+        }
+    }
+
+    #[cfg(all(windows, feature = "native-bc7"))]
+    #[test]
+    fn native_plain_streams_match_reference_across_batches() {
+        let t = Tables::parse(&tables()).unwrap();
+        let cases: [(u8, &[u8], usize, usize); 4] = [
+            (1, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, 8),
+            (3, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2, 16),
+            (4, &BC4_LANES, 1, 8),
+            (5, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2, 16),
+        ];
+        for (bc, widths, per, stride) in cases {
+            for blocks in [1, 63, 64, 65, 300, 1000] {
+                let src = stream(&t, widths, per, &random_records(widths, per, blocks, false));
+                let mut expected = vec![0; blocks * stride];
+                let mut actual = expected.clone();
+                decode_reference(bc, &src, &mut expected, &t).unwrap();
+                decode(bc, &src, &mut actual, &t).unwrap();
+                assert_eq!(actual, expected, "BC{bc}, {blocks} blocks");
+            }
+        }
+    }
+
     #[cfg(all(windows, feature = "native-bc7"))]
     #[test]
     fn native_bc7_workspace_matches_reference() {
@@ -1749,7 +2299,7 @@ mod tests {
                         let src = stream(t, &WIDTHS, 2, &random_records(&WIDTHS, 2, blocks, true));
                         let mut expected = vec![0; blocks * 16];
                         let mut actual = vec![0; expected.len()];
-                        decode_counted(7, &src, &mut expected, t).unwrap();
+                        decode_counted(7, &src, &mut expected, t, false).unwrap();
                         native::try_decode(&src, &mut actual, t).unwrap();
                         assert_eq!(actual, expected);
                         assert!(native::try_decode(&[], &mut actual, t).is_err());
@@ -1767,9 +2317,11 @@ mod tests {
     #[ignore = "benchmark"]
     fn bcpack_throughput() {
         let t = Tables::parse(&tables()).unwrap();
-        let cases: [(u8, &[u8], usize, usize); 3] = [
+        let cases: [(u8, &[u8], usize, usize); 5] = [
             (1, &[7, 7, 4, 5, 4, 4, 5, 4, 7, 7, 7, 7], 1, 8),
+            (3, &[3, 3, 7, 5, 5, 5, 5, 4, 5, 4, 7, 7], 2, 16),
             (4, &BC4_LANES, 1, 8),
+            (5, &[3, 3, 7, 7, 5, 5, 5, 5, 5, 5, 5, 5], 2, 16),
             (7, &[3, 3, 7, 7, 7, 7, 7, 6, 6, 4, 5, 7, 7, 7, 7, 4], 2, 16),
         ];
         for (bc, widths, per, block) in cases {
@@ -1778,18 +2330,27 @@ mod tests {
             let records = random_records(widths, per, blocks, bc == 7);
             let src = stream(&t, widths, per, &records);
             let mut dst = vec![0u8; blocks * block];
+            let mut reference = dst.clone();
+            decode_counted(bc, &src, &mut reference, &t, false).unwrap();
             decode(bc, &src, &mut dst, &t).unwrap();
+            assert_eq!(dst, reference);
             let runs = 40;
-            let started = std::time::Instant::now();
-            for _ in 0..runs {
-                decode(bc, std::hint::black_box(&src), &mut dst, &t).unwrap();
+            for (backend, native) in [("reference", false), ("production", true)] {
+                let started = std::time::Instant::now();
+                for _ in 0..runs {
+                    if native {
+                        decode(bc, std::hint::black_box(&src), &mut dst, &t).unwrap();
+                    } else {
+                        decode_reference(bc, std::hint::black_box(&src), &mut dst, &t).unwrap();
+                    }
+                }
+                let secs = started.elapsed().as_secs_f64() / f64::from(runs);
+                println!(
+                    "BC{bc} {backend}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block",
+                    (blocks * block) as f64 / secs / 1e6,
+                    secs * 1e9 / blocks as f64
+                );
             }
-            let secs = started.elapsed().as_secs_f64() / f64::from(runs);
-            println!(
-                "BC{bc}: {blocks} blocks, {:.1} MB out/s, {:.1} ns/block",
-                (blocks * block) as f64 / secs / 1e6,
-                secs * 1e9 / blocks as f64
-            );
         }
     }
 

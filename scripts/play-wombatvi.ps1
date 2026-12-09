@@ -19,7 +19,9 @@
 # %LOCALAPPDATA%\WOMBATVI\logs (or the legacy %LOCALAPPDATA%\victory\logs while only that folder exists). Every VICTORY_...
 # switch is described in a comment where the code reads it; WOMBATVI_<NAME> may be given for any VICTORY_<NAME> and wins.
 param(
-    [Parameter(Mandatory)][string]$Exe,
+    [string]$Exe,
+    [switch]$Check,
+    [string]$RuntimeLog,
     [ValidateSet('diag', 'release')][string]$Build = 'release',
     [switch]$SeriesS,
     # 1440: output and scene 2560x1440 (Series X, the image is patched); 3440: output and scene 3440x1440
@@ -94,13 +96,13 @@ foreach ($k in $More.Keys) { $settings[$k] = $More[$k] }
 $console = if ($SeriesS) { 'series-s' } else { 'series-x' }
 
 $victory = Join-Path $repo "target\$Build\wombatvi.exe"
-if (-not (Test-Path $victory)) { Write-Host "No $victory. Build it first (README)."; return }
-if (-not (Test-Path -LiteralPath $Exe)) { Write-Host "No $Exe."; return }
+if (-not (Test-Path -LiteralPath $victory -PathType Leaf)) { throw "Missing executable $victory" }
+if (-not $Check -and (-not $Exe -or -not (Test-Path -LiteralPath $Exe))) { throw "Pass a valid title executable or directory." }
 # A folder in place of the executable: the one .exe in it (of several, the one whose name begins with 'game').
-if (Test-Path -LiteralPath $Exe -PathType Container) {
+if ($Exe -and (Test-Path -LiteralPath $Exe -PathType Container)) {
     $found = @(Get-ChildItem -LiteralPath $Exe -Filter *.exe -File)
     if ($found.Count -gt 1) { $found = @($found | Where-Object Name -like 'game*') }
-    if ($found.Count -ne 1) { Write-Host "$Exe is a folder without one clear executable: give the title's .exe."; return }
+    if ($found.Count -ne 1) { throw "$Exe is a folder without one clear executable. Pass the title executable." }
     $Exe = $found[0].FullName
 }
 # Switches left over in this window are cleared, under either name (WOMBATVI_* is canonical and wins over
@@ -108,6 +110,16 @@ if (Test-Path -LiteralPath $Exe -PathType Container) {
 $paths = foreach ($p in 'CONFIG', 'GAME_DIR', 'CACHE_DIR', 'DATA_DIR', 'STREAMLINE_DIR') { "VICTORY_$p"; "WOMBATVI_$p" }
 Get-ChildItem Env:VICTORY_*, Env:WOMBATVI_* -ErrorAction SilentlyContinue | Where-Object { $_.Name -notin $paths } | ForEach-Object { Remove-Item "Env:$($_.Name)" }
 foreach ($k in $settings.Keys) { Set-Item "Env:$k" $settings[$k] }
+if ($Check) {
+    foreach ($k in ($settings.Keys | Sort-Object)) {
+        $actual = [Environment]::GetEnvironmentVariable($k)
+        if ($actual -cne [string]$settings[$k]) { throw "Environment mismatch for $k" }
+        Write-Host "$k=$actual"
+    }
+    & $victory --help
+    if ($LASTEXITCODE -ne 0) { throw "Executable --help exited $LASTEXITCODE" }
+    return
+}
 
 # The program's folder: WOMBATVI, or the legacy victory while only that one exists (as the executable chooses).
 $appDir = Join-Path $env:LOCALAPPDATA 'WOMBATVI'
@@ -136,10 +148,12 @@ if (-not $NoPrepare) {
     } finally { Pop-Location; Remove-Item Env:VICTORY_HOST_WAVE -ErrorAction SilentlyContinue }
 }
 if ($PrepareOnly) { return }
-$log = Join-Path $logs ('wombatvi-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date))
-$writer = [IO.StreamWriter]::new($log, $false, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
+$log = if ($RuntimeLog) { $RuntimeLog } else { Join-Path $logs ('wombatvi-{0:yyyyMMdd-HHmmss-fff}-{1}.log' -f (Get-Date), $PID) }
+$stream = [IO.File]::Open($log, [IO.FileMode]::CreateNew, [IO.FileAccess]::Write, [IO.FileShare]::Read)
+$writer = [IO.StreamWriter]::new($stream, [Text.UTF8Encoding]::new($false)); $writer.AutoFlush = $true
 $writer.WriteLine("# console=$console build=$Build switches: " + (($settings.GetEnumerator() | Sort-Object Name | ForEach-Object { "$($_.Name)=$($_.Value)" }) -join ' '))
 Write-Host "Log: $log"
 Push-Location $repo   # wombatvi.toml (or victory.toml) is read from here
 try { & $victory run $Exe --console $console --execute 2>&1 | ForEach-Object { $line = "$_"; $writer.WriteLine($line); $line } }
 finally { Pop-Location; $writer.Dispose() }
+if ($LASTEXITCODE -ne 0) { throw "WOMBATVI exited $LASTEXITCODE, see $log" }

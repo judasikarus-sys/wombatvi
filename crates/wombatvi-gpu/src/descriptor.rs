@@ -240,6 +240,79 @@ pub(crate) fn slots_in_use() -> Vec<String> {
     lines
 }
 
+/// PHONE.TRACE (diagnostics): every view slot of the title's shader-visible
+/// view heaps that reads one of `spans` (title texture, start, bytes): a
+/// shader view of that texture object itself, or a view the title placed in
+/// its memory. One line per slot: heap, slot, which texture it reads and
+/// where, the view's shape, and what the host made of a placed one
+/// (`crate::resource::placed_fate`). Shaders take such slots by index, so the
+/// frame listing never names them; this ties the slots to the textures.
+/// At most `most` lines; reads every slot once (for captured frames only).
+#[cfg(all(windows, feature = "diagnostics"))]
+pub(crate) fn slots_reading(spans: &[(usize, u64, u64)], most: usize) -> Vec<String> {
+    const BUCKET: usize = 1 << 16;
+    let heaps: Vec<(u64, u64)> = SHADER_HEAPS
+        .read()
+        .unwrap_or_else(|e| e.into_inner())
+        .iter()
+        .filter(|&&(_, _, at)| {
+            // SAFETY: the registry read lock keeps the registered Heap alive.
+            !unsafe { &*(at as *const Heap) }.samplers()
+        })
+        .map(|&(start, end, _)| (start, end))
+        .collect();
+    let step = increment(0).unwrap_or(32) as usize;
+    let mut lines = Vec::new();
+    let mut piece = vec![0u8; BUCKET * step];
+    for (start, end) in heaps {
+        let slots = (end - start) as usize / step;
+        for first in (0..slots).step_by(BUCKET) {
+            let n = BUCKET.min(slots - first);
+            let bytes = &mut piece[..n * step];
+            if !crate::host::read_into((start as usize + first * step) as *const u8, bytes) {
+                continue;
+            }
+            for k in 0..n {
+                let at = k * step;
+                let word = |w: usize| u32::from_le_bytes(bytes[at + 4 * w..at + 4 * w + 4].try_into().unwrap_or([0; 4]));
+                if word(0) != VIEW_TAG {
+                    continue;
+                }
+                let Some(view) = view_at(word(1), word(2)) else { continue };
+                let slot = first + k;
+                let line = match &view {
+                    View::Shader(r, desc) => spans.iter().find(|s| s.0 == *r).map(|s| {
+                        format!("heap {start:#x} slot {slot}: shader view of target {:#x} itself (view description {desc:?})", s.0)
+                    }),
+                    View::Placed(unordered, resource, desc) => {
+                        let (_, address) = shape_of(*unordered, resource, desc);
+                        spans.iter().find(|s| (s.1..s.1 + s.2).contains(&address)).map(|s| {
+                            let made = crate::resource::texture_at_made(address, resource);
+                            let fate = made.map_or_else(|| "no texture made for it yet".to_owned(), crate::resource::placed_fate);
+                            format!(
+                                "heap {start:#x} slot {slot}: placed {} view at {address:#x} (+{:#x} into target {:#x}): {}; view words {:?}; {fate}",
+                                if *unordered { "unordered" } else { "shader" },
+                                address - s.1,
+                                s.0,
+                                crate::resource::describe_words(resource),
+                                &desc[..10],
+                            )
+                        })
+                    }
+                    _ => None,
+                };
+                if let Some(line) = line {
+                    lines.push(line);
+                    if lines.len() >= most {
+                        return lines;
+                    }
+                }
+            }
+        }
+    }
+    lines
+}
+
 /// Makes the host descriptor for what the title wrote at `handle`, if it
 /// is in a shader-visible heap. Keeps `SHADER_HEAPS` locked for the duration
 /// so `Heap::drop` cannot free the heap concurrently.
@@ -1531,6 +1604,18 @@ fn words_for(view: View) -> [u32; 2] {
     views_write().entry(view)
 }
 
+/// Whether the title made a shader view of `resource` itself (a
+/// [`View::Shader`] naming it): a render target that can be read through
+/// the heap, by slots that shaders may pick by a computed index.
+pub(crate) fn has_shader_view(resource: usize) -> bool {
+    let views = views_read();
+    views.by_resource.get(&resource).is_some_and(|entries| {
+        entries
+            .iter()
+            .any(|&i| matches!(views.list.get(i as usize), Some((View::Shader(r, _), _)) if *r == resource))
+    })
+}
+
 fn views_read() -> std::sync::RwLockReadGuard<'static, Views> {
     match VIEWS.try_read() {
         Ok(views) => views,
@@ -2437,6 +2522,22 @@ mod tests {
         // SAFETY: both slots are in `slots`.
         let (old, new) = unsafe { (*(a as *const [u32; 3]), *(b as *const [u32; 3])) };
         assert_ne!(old, new, "a new generation");
+    }
+
+    /// PHONE.SCREEN.NATIVE: a render target the title made a shader view of
+    /// is found (and settled for reading when its list closes); one with
+    /// none, or whose views died with it, is not.
+    #[test]
+    fn shader_views_of_a_target_are_found() {
+        let null = std::ptr::null();
+        let slots = [0u64; 4];
+        let resource = 0x7778_0000usize as This;
+        assert!(!has_shader_view(0x7778_0000), "no view yet");
+        create_srv(null, resource, std::ptr::null(), slots.as_ptr() as u64);
+        assert!(has_shader_view(0x7778_0000));
+        assert!(!has_shader_view(0x7778_1000), "another resource");
+        forget(0x7778_0000);
+        assert!(!has_shader_view(0x7778_0000), "released");
     }
 
     /// The title places its shader-visible heap in its own memory

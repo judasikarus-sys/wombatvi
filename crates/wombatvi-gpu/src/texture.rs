@@ -1796,6 +1796,15 @@ impl Staging {
                 "a sampled texture's memory is all zero (not streamed yet, or a failed BCPack read)"
             );
         }
+        // RENDERING.CORRECTNESS: a traced texture's bytes before and after
+        // detiling (`crate::texture_trace`).
+        #[cfg(feature = "diagnostics")]
+        let traced = crate::texture_trace::is_traced(self.memory as u64);
+        #[cfg(feature = "diagnostics")]
+        if traced {
+            let format = self.footprints.first().map_or(0, |f| f.Footprint.Format.0);
+            crate::texture_trace::staged(self.memory as u64, tiled, format);
+        }
         #[cfg(feature = "hybrid-preload")]
         let plans = (!self.on_demand && wombatvi_formats::texture::DetilePlan::requested()).then(|| {
             self.detile_plans.get_or_init(|| {
@@ -1818,13 +1827,30 @@ impl Staging {
             let linear = unsafe {
                 std::slice::from_raw_parts_mut(self.data.add(footprint.Offset as usize), len)
             };
+            #[cfg(feature = "diagnostics")]
+            let trace = |linear: &[u8], reference: Option<&[u8]>, path: &str| {
+                if traced {
+                    crate::texture_trace::detiled(
+                        self.memory as u64, mip, slice, linear, reference, pitch, f.Width, f.Height, f.Format.0, path,
+                    );
+                }
+            };
             if mip < 32 && held & (1 << mip) == 0 {
                 // Not the title's: zeros, not what lies in that memory.
                 linear.fill(0);
+                #[cfg(feature = "diagnostics")]
+                trace(linear, None, "level not held: zeros");
                 continue;
             }
             #[cfg(feature = "hybrid-preload")]
             if plans.and_then(|plans| plans[i].as_ref()).is_some_and(|plan| plan.execute(tiled, linear)) {
+                // The reference walk over the same bytes, for a traced texture.
+                #[cfg(feature = "diagnostics")]
+                if traced {
+                    let mut reference = vec![0u8; linear.len()];
+                    let walked = self.layout.detile(tiled, mip, slice, &mut reference, pitch, pitch * rows as usize).is_ok();
+                    trace(linear, walked.then_some(&reference[..]), "native plan");
+                }
                 continue;
             }
             if let Err(e) =
@@ -1834,6 +1860,8 @@ impl Staging {
                 tracing::warn!(?e, mip, slice, "texture not detiled");
                 return;
             }
+            #[cfg(feature = "diagnostics")]
+            trace(linear, None, "rust walk");
         }
     }
 }

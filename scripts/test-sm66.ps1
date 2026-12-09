@@ -1,6 +1,6 @@
 # Runs the wombatvi-gpu and wombatvi-shader tests on Shader Model 6.6 on Windows 10:
-# the test executables export D3D12SDKVersion/D3D12SDKPath (the existing
-# WOMBATVI_DXR_TEST_AGILITY / WOMBATVI_DESC_SHADER_TEST_AGILITY switches, 620 only)
+# the test executables export D3D12SDKVersion/D3D12SDKPath (wombatvi-gpu: always, src/agility_test.rs;
+# wombatvi-shader: the existing WOMBATVI_DESC_SHADER_TEST_AGILITY switch, 620 only)
 # and load D3D12Core.dll from target\debug\deps\D3D12. Only these two packages:
 # with the switches set, wombatvi.exe would define the same exports twice.
 # Also builds the native DLLs the tests load (raw-dylib) and puts them on PATH.
@@ -68,8 +68,9 @@ try {
         Write-Output "wombatvi-shader: $((Select-String -LiteralPath $log -Pattern '^test result').Line) ($log)"
         Remove-Item Env:WOMBATVI_DESC_SHADER_TEST_AGILITY
 
-        # The DXR scene tests need WOMBATVI_DXR=1 and run on their own.
-        $env:WOMBATVI_DXR_TEST_AGILITY = '620'
+        # The DXR scene tests need WOMBATVI_DXR=1 and run on their own. The gpu test
+        # executables export the Agility SDK request themselves (src/agility_test.rs) and
+        # build.rs puts D3D12Core.dll 1.620 beside them: no switch is needed.
         $log = Join-Path $LogDir "test-sm66-gpu-$stamp.log"
         Invoke-CargoLogged $log 'test -p wombatvi-gpu --lib --features native-dxr-test --locked --no-fail-fast -- --skip host::dxr_test'
         if ($LASTEXITCODE) { $failed += 'wombatvi-gpu' }
