@@ -38,7 +38,7 @@ pub(crate) fn texture_on()->bool {
 }
 thread_local! { static SCRATCH:std::cell::RefCell<Vec<Run>>=const{std::cell::RefCell::new(Vec::new())}; }
 pub(crate) fn copy_runs(a:&[u8],b:&[u8],out:&mut Vec<(usize,usize)>)->bool {
-    if a.len()!=b.len() || a.len()%4!=0 || a.len()<256 || a.len()>1024*1024 { return false; }
+    if a.len()!=b.len() || !a.len().is_multiple_of(4) || a.len()<256 || a.len()>1024*1024 { return false; }
     SCRATCH.with(|s| {
         let mut s=s.borrow_mut();
         s.resize(a.len()/4,Run::default());

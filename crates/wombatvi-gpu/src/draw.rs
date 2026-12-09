@@ -4360,7 +4360,7 @@ impl State {
     fn hdr_draw(
         &self, list: &HostList, pipeline: Option<&HostPipeline>, label: &str, draw: impl FnOnce(),
     ) {
-        let Some(shader) = pipeline.and_then(|p| crate::capture::hdr_shader(p)) else {
+        let Some(shader) = pipeline.and_then(crate::capture::hdr_shader) else {
             draw();
             return;
         };

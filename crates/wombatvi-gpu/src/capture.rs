@@ -231,7 +231,13 @@ pub(crate) fn op(list: usize, what: impl FnOnce() -> String) {
     if let Some((_, n, f)) = file.as_mut() {
         *n += 1;
         if !once_on() || *n <= 16_384 {
-            let what = if once_on() { what.get(..what.floor_char_boundary(4096)).unwrap_or(&what) } else { &what };
+            let what = if once_on() { {
+    let mut end = what.len().min(4096);
+    while !what.is_char_boundary(end) {
+        end -= 1;
+    }
+    &what[..end]
+} } else { &what };
             let _ = writeln!(f, "{n} list {list:#x} {what}");
         }
     }
