@@ -83,7 +83,7 @@
         let records = random_records(&widths, 2, 1024, true);
         let packed = stream(&t, &widths, 2, &records);
         let mut expected = vec![0; 16 * records.len()];
-        decode_counted(7, &packed, &mut expected, &t).unwrap();
+        decode_counted(7, &packed, &mut expected, &t, false).unwrap();
         let mut output = vec![0; expected.len()];
         let mut scratch = vec![0; output.len() * 2];
         decode_bc7(true, &packed, native_tables(), &mut scratch, &mut output,
@@ -91,13 +91,14 @@
         assert_eq!(output, expected);
 
         let requested = native_bc7_requested();
-        let expect_native = experimental_memory::switch::on("VICTORY_BC7_NATIVE");
+        // Native by default since 2026-12-11; FRAN selects the Rust reference.
+        let expect_native = experimental_memory::switch::default_on("VICTORY_BC7_NATIVE");
         let mut used_reference = false;
         output.fill(0);
         decode_bc7(requested, &packed, native_tables(), &mut scratch, &mut output,
             |src, dst| {
                 used_reference = true;
-                decode_counted(7, src, dst, &t)
+                decode_counted(7, src, dst, &t, false)
             }).unwrap();
         assert_eq!(used_reference, !expect_native);
         assert_eq!(output, expected);
@@ -110,7 +111,7 @@
                 for _ in 0..iterations {
                     decode_bc7(native, std::hint::black_box(&packed), native_tables(),
                         &mut scratch, &mut output,
-                        |src, dst| decode_counted(7, src, dst, &t)).unwrap();
+                        |src, dst| decode_counted(7, src, dst, &t, false)).unwrap();
                     std::hint::black_box(&output);
                 }
                 let mib = (output.len() * iterations) as f64 / (1024.0 * 1024.0);
@@ -121,7 +122,7 @@
         for native in [false, true] {
             output.fill(0);
             decode_bc7(native, &packed, native_tables(), &mut [], &mut output,
-                |src, dst| decode_counted(7, src, dst, &t)).unwrap();
+                |src, dst| decode_counted(7, src, dst, &t, false)).unwrap();
             assert_eq!(output, expected);
         }
     }

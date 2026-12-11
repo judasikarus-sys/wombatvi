@@ -12,6 +12,7 @@ wombatvi-core.workspace = true
 wombatvi-pe.workspace = true
 wombatvi-loader.workspace = true
 wombatvi-hle.workspace = true
+wombatvi-gpu.workspace = true
 wombatvi-shader = { workspace = true, features = ["host"] }
 wombatvi-game.workspace = true
 wombatvi-formats.workspace = true

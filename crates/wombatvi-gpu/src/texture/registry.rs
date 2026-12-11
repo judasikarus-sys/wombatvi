@@ -60,6 +60,9 @@ pub(crate) struct WtlDesc {
 }
 
 impl WtlDesc {
+    /// The engine description of a Rust plane description. Tests only:
+    /// production takes the engine's own (TEXTURE.NUKE P0.3).
+    #[cfg(test)]
     pub(crate) fn of(d: &wombatvi_formats::texture::Desc) -> Self {
         use wombatvi_formats::texture::Dimension;
         Self {
@@ -78,6 +81,31 @@ impl WtlDesc {
             swizzle: d.swizzle.0,
             reserved: 0,
         }
+    }
+
+    /// The Rust description of the same plane (the inverse of [`WtlDesc::of`];
+    /// `None` for a dimension other than 1–3). TEXTURE.NUKE P0.3: only for the
+    /// Rust reference layout of a traced texture (diagnostics) and tests; the
+    /// hybrid plan no longer needs it (P0.8, Fortran lists).
+    #[cfg(any(test, feature = "diagnostics"))]
+    pub(crate) fn to_rust(self) -> Option<wombatvi_formats::texture::Desc> {
+        use wombatvi_formats::texture::{Desc, Dimension, Swizzle};
+        Some(Desc {
+            dimension: match self.dimension {
+                1 => Dimension::Tex1d,
+                2 => Dimension::Tex2d,
+                3 => Dimension::Tex3d,
+                _ => return None,
+            },
+            width: self.width,
+            height: self.height,
+            depth: self.depth,
+            mips: self.mips,
+            element_bytes: self.element_bytes,
+            block: self.texel_block,
+            samples: self.samples,
+            swizzle: Swizzle(self.swizzle),
+        })
     }
 }
 

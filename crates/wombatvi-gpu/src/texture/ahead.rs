@@ -13,16 +13,26 @@
 //! it as any texture.
 
 #[cfg(feature = "native-texture-scheduler")]
-#[path = "scheduler_shadow.rs"]
-mod scheduler_shadow;
-use std::collections::VecDeque;
+#[path = "scheduler.rs"]
+mod scheduler;
+
+/// TEXTURE.NUKE P0.6: real demand for the native plan's prediction: a draw
+/// read the texture at title address `resource` (host copy `serial`) through
+/// a table. Nothing unless the native plan chooses the batches.
+#[inline]
+pub(crate) fn demanded(resource: usize, serial: u64) {
+    #[cfg(feature = "native-texture-scheduler")]
+    scheduler::demanded(resource, serial);
+    #[cfg(not(feature = "native-texture-scheduler"))]
+    let _ = (resource, serial);
+}
 use std::sync::atomic::{AtomicU8, AtomicU64, AtomicUsize, Ordering::Relaxed};
 use std::sync::{Arc, Condvar, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::core::Interface;
 
-use super::Staging;
+use super::owner::Staged;
 use crate::object::This;
 use crate::resource::HostTexture;
 
@@ -59,7 +69,7 @@ pub(crate) fn on() -> bool {
 
 /// An upload on its way.
 pub(crate) struct Job {
-    staging: Arc<Staging>,
+    staging: Staged,
     copy: Arc<HostTexture>,
     asked: std::time::Instant,
     prepared_at: OnceLock<std::time::Instant>,
@@ -103,30 +113,149 @@ pub(crate) enum Taken {
     Known(Arc<Job>),
 }
 
+/// TEXTURE.NUKE P0.6: the C17 queue of uploads ahead
+/// (`native/staging_pool/upload_queue.c`, in `wombatvi_descriptor_live.dll`):
+/// order (urgent first, FIFO in each class) and what choosing a batch reads.
+/// Rust keeps the jobs themselves, by handle.
+pub(super) mod native_queue {
+    #[repr(C)]
+    pub(crate) struct Wuq {
+        _private: [u8; 0],
+    }
+    #[repr(C)]
+    #[derive(Default, Clone, Copy)]
+    pub(crate) struct Entry {
+        pub(crate) handle: u64,
+        pub(crate) asked_us: u64,
+        pub(crate) cost: [u64; 2],
+        pub(crate) key_id: u64,
+        pub(crate) key_lifetime: u64,
+        pub(crate) urgent: u32,
+        pub(crate) reserved: u32,
+    }
+    pub(crate) const OK: i32 = 0;
+    #[link(name = "wombatvi_descriptor_live", kind = "raw-dylib")]
+    unsafe extern "C" {
+        pub(crate) fn wombatvi_wuq_create_v1() -> *mut Wuq;
+        pub(crate) fn wombatvi_wuq_destroy_v1(q: *mut Wuq);
+        pub(crate) fn wombatvi_wuq_push_v1(q: *mut Wuq, job: *const Entry) -> i32;
+        pub(crate) fn wombatvi_wuq_front_v1(q: *const Wuq, out: *mut Entry) -> i32;
+        pub(crate) fn wombatvi_wuq_pop_v1(q: *mut Wuq, out: *mut Entry) -> i32;
+        pub(crate) fn wombatvi_wuq_len_v1(q: *const Wuq, out: *mut u64);
+        #[allow(dead_code)] // the native plan's only (feature native-texture-scheduler)
+        pub(crate) fn wombatvi_wuq_window_v1(
+            q: *const Wuq,
+            most: u32,
+            now_us: u64,
+            which: u32,
+            flags: *mut i32,
+            age_ms: *mut i32,
+            bytes: *mut i64,
+            keys: *mut u64,
+            n: *mut u32,
+            split: *mut u32,
+        ) -> i32;
+        #[allow(dead_code)] // as above
+        pub(crate) fn wombatvi_wuq_take_v1(q: *mut Wuq, window: u32, split: u32, chosen: *const i32, count: u32, handles: *mut u64) -> i32;
+    }
+}
+
+/// The native queue's handle (owned alone; made on first use).
+struct NativeQueue(std::ptr::NonNull<native_queue::Wuq>);
+
+// SAFETY: owned alone and used under the queue's Mutex only; no thread affinity.
+unsafe impl Send for NativeQueue {}
+
+impl Drop for NativeQueue {
+    fn drop(&mut self) {
+        // SAFETY: made by create, dropped once.
+        unsafe { native_queue::wombatvi_wuq_destroy_v1(self.0.as_ptr()) };
+    }
+}
+
 #[derive(Default)]
 struct JobQueue {
-    urgent: VecDeque<Arc<Job>>,
-    ordinary: VecDeque<Arc<Job>>,
+    native: Option<NativeQueue>,
+    /// The queued jobs by handle (slot); `None`: free.
+    jobs: Vec<Option<Arc<Job>>>,
+    free: Vec<usize>,
     preparing: usize,
     batches: usize,
     starved_since: Option<std::time::Instant>,
 }
 
 impl JobQueue {
-    fn push(&mut self, job: Arc<Job>) {
-        if job.hybrid && job.urgent {
-            self.urgent.push_back(job);
-        } else {
-            self.ordinary.push_back(job);
+    fn handle(&mut self) -> *mut native_queue::Wuq {
+        if self.native.is_none() {
+            // SAFETY: no arguments; null only for no memory.
+            let q = unsafe { native_queue::wombatvi_wuq_create_v1() };
+            self.native = Some(NativeQueue(std::ptr::NonNull::new(q).expect("upload queue: no memory for the native queue")));
         }
+        self.native.as_ref().map_or(std::ptr::null_mut(), |n| n.0.as_ptr())
     }
 
-    fn front(&self) -> Option<&Arc<Job>> {
-        self.urgent.front().or_else(|| self.ordinary.front())
+    /// Queues `job`; gives it back if the native queue has no memory for it.
+    fn push(&mut self, job: Arc<Job>) -> Result<(), Arc<Job>> {
+        let q = self.handle();
+        let slot = self.free.pop().unwrap_or(self.jobs.len());
+        let asked_us = crate::host::now_us().saturating_sub(job.asked.elapsed().as_micros() as u64);
+        let entry = native_queue::Entry {
+            handle: slot as u64,
+            asked_us,
+            cost: [job.charge, job.staging.read as u64],
+            key_id: job.resource as u64,
+            key_lifetime: job.copy.serial,
+            urgent: u32::from(job.hybrid && job.urgent),
+            reserved: 0,
+        };
+        // SAFETY: a live handle; the entry outlives the call.
+        if unsafe { native_queue::wombatvi_wuq_push_v1(q, &entry) } != native_queue::OK {
+            if slot < self.jobs.len() {
+                self.free.push(slot);
+            }
+            return Err(job);
+        }
+        if slot == self.jobs.len() {
+            self.jobs.push(Some(job));
+        } else {
+            self.jobs[slot] = Some(job);
+        }
+        Ok(())
+    }
+
+    /// The job behind a handle the native queue gave out, freeing its slot.
+    fn claim(&mut self, handle: u64) -> Option<Arc<Job>> {
+        let slot = usize::try_from(handle).ok()?;
+        let job = self.jobs.get_mut(slot)?.take();
+        if job.is_some() {
+            self.free.push(slot);
+        }
+        job
+    }
+
+    /// The first job's cost (by charge with `hybrid`, else by the bytes read).
+    fn front_cost(&self, hybrid: bool) -> Option<u64> {
+        let n = self.native.as_ref()?;
+        let mut e = native_queue::Entry::default();
+        // SAFETY: a live handle.
+        (unsafe { native_queue::wombatvi_wuq_front_v1(n.0.as_ptr(), &mut e) } == native_queue::OK).then_some(e.cost[usize::from(!hybrid)])
+    }
+
+    fn len(&self) -> u64 {
+        let mut out = [0u64; 2];
+        if let Some(n) = &self.native {
+            // SAFETY: a live handle; two slots.
+            unsafe { native_queue::wombatvi_wuq_len_v1(n.0.as_ptr(), out.as_mut_ptr()) };
+        }
+        out[0] + out[1]
+    }
+
+    fn is_empty(&self) -> bool {
+        self.len() == 0
     }
 
     fn sample_starvation(&mut self) {
-        if self.preparing != 0 && self.batches == 0 && self.front().is_none() {
+        if self.preparing != 0 && self.batches == 0 && self.is_empty() {
             self.starved_since.get_or_insert_with(std::time::Instant::now);
         } else if let Some(since) = self.starved_since.take() {
             GPU_IDLE_US.fetch_add(since.elapsed().as_micros() as u64, Relaxed);
@@ -134,7 +263,13 @@ impl JobQueue {
     }
 
     fn pop(&mut self) -> Option<Arc<Job>> {
-        self.urgent.pop_front().or_else(|| self.ordinary.pop_front())
+        let n = self.native.as_ref()?;
+        let mut e = native_queue::Entry::default();
+        // SAFETY: a live handle.
+        if unsafe { native_queue::wombatvi_wuq_pop_v1(n.0.as_ptr(), &mut e) } != native_queue::OK {
+            return None;
+        }
+        self.claim(e.handle)
     }
 }
 
@@ -163,6 +298,10 @@ static GPU_REJECTED: AtomicU64 = AtomicU64::new(0);
 static K7_KNOWN_REQUESTS: AtomicU64 = AtomicU64::new(0);
 #[cfg(feature = "native-texture-scheduler")]
 static K7_LATE_CLAIM_LOSSES: AtomicU64 = AtomicU64::new(0);
+/// TEXTURE.NUKE P0.6: jobs ready to copy left after the latest batch was
+/// taken, the most ever left, jobs taken in batches, and batches.
+static BACKLOG: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
 /// Completed jobs, uploaded bytes, total and maximum job latency, refused
 /// requests, and list waits.
 static STATS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
@@ -229,7 +368,7 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     });
     super::PICKING.set(None);
     let Some(staging) = staging.filter(|s| {
-        !s.on_demand && s.first == s.level0 && !s.uploaded.load(Relaxed) && s.once.load(Relaxed)
+        !s.on_demand && s.first == s.level0 && !s.generation.uploaded() && s.once.load(Relaxed)
     }) else {
         BYTES.fetch_sub(reserved, Relaxed);
         return turned_down();
@@ -273,6 +412,19 @@ fn claim(resource: This, first: u32, there: u64) -> Option<Taken> {
     Some(Taken::New(job))
 }
 
+/// TEXTURE.NUKE P0.7 tests: [`take`] whatever `VICTORY_UPLOAD_AHEAD` says.
+#[cfg(test)]
+pub(crate) fn claim_for_test(resource: This) -> Option<Taken> {
+    claim(resource, 0, u64::MAX)
+}
+
+/// TEXTURE.NUKE P0.7 tests: a job fails as a refused queue fails it
+/// ([`enqueue`]): not copied, its texture left to the lists.
+#[cfg(test)]
+pub(crate) fn fail_for_test(job: Arc<Job>) {
+    finish(vec![job], false);
+}
+
 /// Sends a job of [`take`] on its way.
 pub(crate) fn send(job: &Arc<Job>) {
     if job.hybrid {
@@ -288,8 +440,14 @@ pub(crate) fn send(job: &Arc<Job>) {
 }
 
 fn enqueue(queue: &Queue, job: Arc<Job>) {
-    queue.0.lock().unwrap_or_else(|e| e.into_inner()).push(job);
-    queue.1.notify_one();
+    let refused = queue.0.lock().unwrap_or_else(|e| e.into_inner()).push(job);
+    match refused {
+        Ok(()) => queue.1.notify_one(),
+        Err(job) => {
+            tracing::error!("upload queue: no memory to queue an upload ahead; it fails (a list uploads the texture)");
+            finish(vec![job], false);
+        }
+    }
 }
 
 fn prepare(idle_read_limit: usize) {
@@ -329,9 +487,15 @@ fn prepare(idle_read_limit: usize) {
                 LANDED.notify_all();
             }
             let _ = job.prepared_at.set(std::time::Instant::now());
-            ready.push(job);
+            let refused = ready.push(job);
             ready.sample_starvation();
-            READY.1.notify_one();
+            if let Err(job) = refused {
+                drop(ready);
+                tracing::error!("upload queue: no memory to queue a prepared upload ahead; it fails (a list uploads the texture)");
+                finish(vec![job], false);
+            } else {
+                READY.1.notify_one();
+            }
         } else {
             ready.sample_starvation();
             drop(ready);
@@ -476,31 +640,40 @@ impl Worker {
         let mut value = 0;
         loop {
             let mut jobs = Vec::new();
-            #[cfg(feature = "native-texture-scheduler")]
-            let shadow;
             {
                 let mut queue = READY.0.lock().unwrap_or_else(|e| e.into_inner());
-                while queue.front().is_none() {
+                while queue.is_empty() {
                     queue = READY.1.wait(queue).unwrap_or_else(|e| e.into_inner());
                 }
+                // TEXTURE.NUKE P0.6: the native plan chooses the batch when
+                // asked (`VICTORY_TEXTURE_SCHEDULER`); else, or should it
+                // choose nothing, the queue's order below.
                 #[cfg(feature = "native-texture-scheduler")]
-                { shadow = scheduler_shadow::sample(&queue); }
-                let mut bytes = 0u64;
-                while jobs.len() < BATCH.1
-                    && let Some(job) = queue.front()
+                if scheduler::authoritative()
+                    && let Some(planned) = scheduler::select(&mut queue, hybrid)
                 {
-                    let cost = if hybrid { job.charge } else { job.staging.read as u64 };
+                    jobs = planned;
+                }
+                let planned = !jobs.is_empty();
+                let mut bytes = 0u64;
+                while !planned
+                    && jobs.len() < BATCH.1
+                    && let Some(cost) = queue.front_cost(hybrid)
+                {
                     if !jobs.is_empty() && bytes.saturating_add(cost) > BATCH.0 {
                         break;
                     }
                     bytes += cost;
-                    jobs.push(queue.pop().unwrap());
+                    let Some(job) = queue.pop() else { break };
+                    jobs.push(job);
                 }
                 queue.batches += 1;
-            }
-            #[cfg(feature = "native-texture-scheduler")]
-            if let Some(snapshot) = shadow {
-                scheduler_shadow::observe(snapshot, jobs.len());
+                // TEXTURE.NUKE P0.6: the backlog left once a batch is taken.
+                let left = queue.len();
+                BACKLOG[0].store(left, Relaxed);
+                BACKLOG[1].fetch_max(left, Relaxed);
+                BACKLOG[2].fetch_add(jobs.len() as u64, Relaxed);
+                BACKLOG[3].fetch_add(1, Relaxed);
             }
             // A host write recorded since a job was taken supersedes it; one
             // recorded later waits for its fence (`written`).
@@ -525,6 +698,17 @@ impl Worker {
                     }
                 });
             } else {
+                // TEXTURE.NUKE P0.5: a job whose texture the title released
+                // since it was taken (or whose staging was replaced) is not
+                // refreshed or copied, as in the hybrid path above: its title
+                // memory may be gone, and its host copy is no texture's.
+                jobs.retain(|job| {
+                    let current = job.current();
+                    if !current {
+                        finish(vec![job.clone()], false);
+                    }
+                    current
+                });
                 for job in &jobs {
                     job.staging.refresh();
                 }
@@ -600,9 +784,8 @@ impl Job {
 
     fn current(&self) -> bool {
         let (serial, same_staging) = {
-            let staging = super::STAGING.lock().unwrap_or_else(|e| e.into_inner());
-            staging.as_ref().and_then(|map| map.get(&self.resource))
-                .map_or((None, false), |current| (Some(current.serial), Arc::ptr_eq(current, &self.staging)))
+            super::owner::find(self.resource)
+                .map_or((None, false), |current| (Some(current.serial), Staged::ptr_eq(&current, &self.staging)))
         };
         let current = same_staging && serial == Some(self.copy.serial);
         if !current {
@@ -631,7 +814,7 @@ impl Job {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&s.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(&*s.buffer) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: s.base + footprint.Offset, ..*footprint },
@@ -648,8 +831,9 @@ fn finish(jobs: Vec<Arc<Job>>, copied: bool) {
     for job in &jobs {
         let success = copied && (!job.hybrid || job.current());
         if success {
-            job.staging.uploaded.store(true, Relaxed);
-            job.staging.dirty.store(false, Relaxed);
+            job.staging.generation.published();
+            // TEXTURE.NUKE P0.6: published here, not by a list's claim.
+            super::note_publication(job.staging.ready_us.swap(0, Relaxed));
             job.staging.note_held();
         } else {
             FAILED.fetch_add(1, Relaxed);
@@ -701,6 +885,30 @@ fn finish(jobs: Vec<Arc<Job>>, copied: bool) {
                 STATS[4].load(Relaxed),
                 STATS[5].load(Relaxed)
             );
+            // TEXTURE.NUKE P0.6: backlog, batches, bytes in flight, and jobs a
+            // host write superseded or that failed or went stale.
+            let batches = BACKLOG[3].load(Relaxed);
+            tracing::info!(
+                ready_backlog = BACKLOG[0].load(Relaxed),
+                ready_backlog_most = BACKLOG[1].load(Relaxed),
+                batches,
+                jobs_per_batch = BACKLOG[2].load(Relaxed) as f64 / batches.max(1) as f64,
+                in_flight_mb = BYTES.load(Relaxed) >> 20,
+                superseded = SUPERSEDED.load(Relaxed),
+                failed_or_stale = FAILED.load(Relaxed),
+                "texture upload-ahead queue since the start"
+            );
+            // TEXTURE.NUKE P0.6: how the batches were chosen.
+            #[cfg(feature = "native-texture-scheduler")]
+            if scheduler::authoritative() {
+                tracing::info!(
+                    planned = scheduler::PLANNED[0].load(Relaxed),
+                    queue_order = scheduler::PLANNED[1].load(Relaxed),
+                    demand_noted = scheduler::demand_noted(),
+                    superseded = SUPERSEDED.load(Relaxed),
+                    "texture upload-ahead batches chosen by the native plan, and left to the queue's order, since the start"
+                );
+            }
         }
         let then = job.then.lock().unwrap_or_else(|e| e.into_inner()).take();
         for f in then.into_iter().flatten() {
@@ -732,6 +940,75 @@ pub(crate) fn fresh() -> AtomicU8 {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// P0.6 item 1: per-operation cost of the C17 upload queue against a
+    /// replica of the two `VecDeque`s it replaced (urgent first, FIFO per
+    /// class), same entries, same steady-state depth. Synthetic; release only:
+    /// `cargo test --release -p wombatvi-gpu -- --ignored --nocapture upload_queue_cost`.
+    #[test]
+    #[ignore = "benchmark; run alone in release"]
+    fn upload_queue_cost() {
+        use std::collections::VecDeque;
+        use std::hint::black_box;
+        const DEPTH: u64 = 64;
+        const OPS: u64 = 2_000_000;
+        let entry = |i: u64| native_queue::Entry {
+            handle: i,
+            asked_us: i,
+            cost: [i * 4096, i * 2048],
+            key_id: i,
+            key_lifetime: 1,
+            urgent: u32::from(i.is_multiple_of(5)),
+            reserved: 0,
+        };
+        for run in 0..5 {
+            // SAFETY: test-owned queue, destroyed below.
+            let q = unsafe { native_queue::wombatvi_wuq_create_v1() };
+            assert!(!q.is_null());
+            for i in 0..DEPTH {
+                // SAFETY: live queue.
+                assert_eq!(unsafe { native_queue::wombatvi_wuq_push_v1(q, &entry(i)) }, native_queue::OK);
+            }
+            let t = std::time::Instant::now();
+            let mut sum = 0u64;
+            for i in DEPTH..DEPTH + OPS {
+                let mut e = native_queue::Entry::default();
+                let mut n = [0u64; 2];
+                // SAFETY: live queue; out-pointers valid.
+                unsafe {
+                    native_queue::wombatvi_wuq_push_v1(q, &entry(i));
+                    native_queue::wombatvi_wuq_front_v1(q, &mut e);
+                    sum = sum.wrapping_add(e.cost[0]);
+                    native_queue::wombatvi_wuq_len_v1(q, n.as_mut_ptr());
+                    native_queue::wombatvi_wuq_pop_v1(q, &mut e);
+                }
+                sum = sum.wrapping_add(e.handle + n[0] + n[1]);
+            }
+            let native_ns = t.elapsed().as_nanos() as f64 / OPS as f64;
+            // SAFETY: made above, destroyed once.
+            unsafe { native_queue::wombatvi_wuq_destroy_v1(q) };
+            black_box(sum);
+
+            let mut dq: [VecDeque<native_queue::Entry>; 2] = Default::default();
+            for i in 0..DEPTH {
+                let e = entry(i);
+                dq[usize::from(e.urgent == 0)].push_back(e);
+            }
+            let t = std::time::Instant::now();
+            let mut sum = 0u64;
+            for i in DEPTH..DEPTH + OPS {
+                let e = black_box(entry(i));
+                dq[usize::from(e.urgent == 0)].push_back(e);
+                let front = dq[0].front().or_else(|| dq[1].front()).map_or(0, |e| e.cost[0]);
+                let n = black_box(dq[0].len() + dq[1].len()) as u64;
+                let e = dq[0].pop_front().or_else(|| dq[1].pop_front()).unwrap();
+                sum = sum.wrapping_add(front + n + e.handle);
+            }
+            let rust_ns = t.elapsed().as_nanos() as f64 / OPS as f64;
+            black_box(sum);
+            eprintln!("run {run}: push+front+len+pop  C17 {native_ns:.1} ns  VecDeque replica {rust_ns:.1} ns");
+        }
+    }
 
     /// RT.A4: an upload ahead taken before the host wrote its texture is
     /// dropped, not copied: its title bytes are older than what the texture
@@ -816,6 +1093,13 @@ mod tests {
         let wait = std::time::Duration::from_secs(20);
         assert_eq!((heard.recv_timeout(wait), heard.recv_timeout(wait)), (Ok(1), Ok(2)));
         assert!(there(texture) && claim(texture, 0, u64::MAX).is_none());
+        // P0.6: with the native plan on, it (not the queue's order) chose a
+        // batch: C17 window -> Fortran plan -> C17 take.
+        #[cfg(feature = "native-texture-scheduler")]
+        if scheduler::authoritative() {
+            assert!(scheduler::PLANNED[0].load(Relaxed) > 0, "no batch chosen by the native plan: {:?}", scheduler::PLANNED);
+            println!("native plan chose {} batch(es); queue order {}", scheduler::PLANNED[0].load(Relaxed), scheduler::PLANNED[1].load(Relaxed));
+        }
         #[cfg(feature = "hybrid-preload")]
         if wombatvi_formats::texture::DetilePlan::requested() {
             assert!(job.staging.detile_plans.get().is_some_and(|plans| plans[0].is_some()));
@@ -871,6 +1155,93 @@ mod tests {
         }
     }
 
+    /// TEXTURE.NUKE P0.5, stale handles on the second queue: an upload
+    /// ahead taken for a texture the title then releases, sent while a new
+    /// texture has its address (before the new one's first upload, or
+    /// after), is not copied, does not count as the new texture's, and
+    /// leaves the new texture's contents alone; the copy queue's jobs and
+    /// the host lists race on the same textures; ownership counts come back.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter; run alone (process-wide counts)"]
+    fn an_upload_ahead_of_a_released_texture_never_lands_in_the_one_on_its_address() {
+        use super::super::production_upload_tests as t;
+        const WANTED: u32 = 6;
+        let host = crate::host::host().expect("hardware D3D12 host");
+        let before = t::baseline();
+        let wait = std::time::Duration::from_secs(20);
+        let mut seed = 0x3c6e_f372u32;
+        let (mut attempts, mut reused, mut raced) = (0u32, 0u32, 0u32);
+        let mut probes = Vec::new();
+        // The copy queue and a host list race on one texture first.
+        for _ in 0..8 {
+            let this = crate::resource::test_texture(t::SIDE, t::SIDE, t::MIPS, 28, 9);
+            let data = t::known(&mut seed);
+            t::write_levels(this, &data);
+            if let Some(Taken::New(job)) = claim(this, 0, u64::MAX) {
+                raced += 1;
+                let (told, heard) = std::sync::mpsc::channel();
+                job.then(move |ok| told.send(ok).unwrap());
+                let id = this as usize;
+                std::thread::scope(|s| {
+                    s.spawn(|| send(&job));
+                    s.spawn(|| t::same(&t::upload_and_read(host, id as This), &data, "a list racing the copy queue"));
+                });
+                assert!(heard.recv_timeout(wait).is_ok(), "the job finished");
+                t::same(&t::upload_and_read(host, this), &data, "after the race");
+            }
+            probes.push(t::probe(this));
+            assert_eq!(crate::resource::release_test_texture(this), 0);
+        }
+        while reused < WANTED && attempts < 4096 {
+            attempts += 1;
+            let old = crate::resource::test_texture(t::SIDE, t::SIDE, t::MIPS, 28, 9);
+            t::write_levels(old, &t::known(&mut seed));
+            let Some(Taken::New(job)) = claim(old, 0, u64::MAX) else {
+                assert_eq!(crate::resource::release_test_texture(old), 0);
+                continue;
+            };
+            let (told, heard) = std::sync::mpsc::channel();
+            job.then(move |ok| told.send(ok).unwrap());
+            probes.push(t::probe(old));
+            let at = old as usize;
+            assert_eq!(crate::resource::release_test_texture(old), 0, "the title's last reference");
+            let new = crate::resource::test_texture(t::SIDE, t::SIDE, t::MIPS, 28, 9);
+            if new as usize != at {
+                send(&job);
+                assert!(heard.recv_timeout(wait).is_ok(), "the job finished");
+                assert_eq!(crate::resource::release_test_texture(new), 0);
+                continue;
+            }
+            reused += 1;
+            let what = format!("address {at:#x}, reuse {reused}");
+            let data = t::known(&mut seed);
+            t::write_levels(new, &data);
+            // Odd reuses: the stale job lands before the new texture's first
+            // upload; even: after it.
+            if reused % 2 == 1 {
+                send(&job);
+                assert_eq!(heard.recv_timeout(wait), Ok(false), "{what}: a stale job is not copied");
+            }
+            t::same(&t::upload_and_read(host, new), &data, &format!("{what}: the new texture"));
+            if reused % 2 == 0 {
+                send(&job);
+                assert_eq!(heard.recv_timeout(wait), Ok(false), "{what}: a stale job is not copied");
+            }
+            assert!(!there(new), "{what}: the stale job counted as the new texture's");
+            t::same(&t::upload_and_read(host, new), &data, &format!("{what}: the new texture after the stale job"));
+            probes.push(t::probe(new));
+            assert_eq!(crate::resource::release_test_texture(new), 0, "{what}: the title's last reference");
+        }
+        drain();
+        assert!(raced > 0, "no upload ahead was taken: the copy-queue race NOT TESTED");
+        assert!(reused > 0, "no address was taken again in {attempts} attempts: stale jobs NOT TESTED");
+        let (blocks, own) = t::settle(&before, probes, "second queue");
+        eprintln!(
+            "P0.5 second queue: {raced} copy-queue jobs raced a host list on their texture, byte-exact; {reused} stale jobs ({attempts} textures made) sent before or after the new texture's upload: \
+             not copied, not counted, new contents intact; staging in {blocks} pool block(s), {own} of their own; ownership counts back"
+        );
+    }
+
     fn small_test_texture() -> This {
         use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc};
         let desc = [3u32, 0, 0, 0, 128, 0, 128, 0x8_0001, 98, 1, 0, 0x105, 0, 0];
@@ -924,7 +1295,7 @@ mod tests {
             send(&job);
             assert_eq!(heard.recv_timeout(std::time::Duration::from_secs(20)), Ok(false));
             assert!(!there(texture));
-            assert!(!job.staging.uploaded.load(Relaxed));
+            assert!(!job.staging.generation.uploaded());
         }
         drain();
         println!(

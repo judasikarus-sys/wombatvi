@@ -395,6 +395,77 @@ static void independent_standard_swizzle() {
     std::printf("standard swizzle (documented 32 bpp 64KB masks): %d element addresses equal\n", checked);
 }
 
+// TEXTURE.NUKE P0.2: independent truth for the other element sizes, at tile
+// granularity. The D3D11.3 functional spec (section 5.9.2.8.2, "Texture2D
+// Tiling") publishes the 64 KB tile shape in pixels per element size:
+// 8 bpp 256x256, 16 bpp 256x128, 32 bpp 128x128, 64 bpp 128x64,
+// 128 bpp 64x64, BC1/4 512x256, BC2/3/5/6/7 256x256. It leaves the layout
+// inside a tile to the implementation (5.9.2.8), so only this is checked:
+// every element of SW_64KB_S (mode 9) lies in the 64 KiB page of its tile
+// (tiles row-major, as the D3D12 reference says), and each page holds
+// exactly its tile's elements, each at its own element-aligned offset.
+// (The 3D shapes in 5.9.2.8.3 are "for consideration in a future
+// release" and are not used.)
+static int tile_shape_mismatches(uint32_t element_bytes, uint32_t block, uint32_t tile_w, uint32_t tile_h, uint32_t width, uint32_t height,
+                                 int *checked) {
+    wtl_desc d = desc(2, width, height, 1, 1, element_bytes, block, 9);
+    wtl_layout l;
+    if (wombatvi_wtl_layout_v1(&d, &l) != WTL_OK) return -1;
+    const uint32_t ew = (width + block - 1) / block, eh = (height + block - 1) / block;
+    const uint32_t tw = tile_w / block, th = tile_h / block;
+    const uint64_t tiles_per_row = (ew + tw - 1) / tw;
+    const uint64_t tiles = tiles_per_row * ((eh + th - 1) / th);
+    std::vector<uint8_t> seen(size_t(tiles) * 65536 / element_bytes, 0);
+    int bad = 0;
+    for (uint32_t y = 0; y < eh; ++y)
+        for (uint32_t x = 0; x < ew; ++x) {
+            int64_t at = -1;
+            if (wombatvi_wtl_offset_v1(&l, 0, int32_t(x), int32_t(y), 0, &at) != WTL_OK || at < 0) {
+                ++bad;
+                continue;
+            }
+            const uint64_t tile = (y / th) * tiles_per_row + x / tw;
+            const uint64_t slot = uint64_t(at) / element_bytes;
+            if (uint64_t(at) / 65536 != tile || uint64_t(at) % element_bytes != 0 || slot >= seen.size() || seen[slot]++) {
+                ++bad;
+                continue;
+            }
+            ++*checked;
+        }
+    // Each tile is whole: a full tile's page has every element slot used.
+    if (ew % tw == 0 && eh % th == 0)
+        for (uint8_t s : seen) bad += s != 1;
+    return bad;
+}
+
+static void independent_tile_shapes() {
+    struct Shape {
+        const char *name;
+        uint32_t element_bytes, block, w, h;
+    };
+    const Shape shapes[] = {
+        {"8 bpp", 1, 1, 256, 256},   {"16 bpp", 2, 1, 256, 128}, {"32 bpp", 4, 1, 128, 128}, {"64 bpp", 8, 1, 128, 64},
+        {"128 bpp", 16, 1, 64, 64}, {"BC1/4", 8, 4, 512, 256},  {"BC2/3/5/6/7", 16, 4, 256, 256},
+    };
+    for (const Shape &s : shapes) {
+        int checked = 0;
+        // Whole tiles (2x2 of them), then an odd size with partial tiles.
+        const int whole = tile_shape_mismatches(s.element_bytes, s.block, s.w, s.h, 2 * s.w, 2 * s.h, &checked);
+        const int odd = tile_shape_mismatches(s.element_bytes, s.block, s.w, s.h, s.w + 3 * s.block, s.h / 2 + s.block, &checked);
+        if (whole != 0 || odd != 0) {
+            std::fprintf(stderr, "tile shape %s (%ux%u px): %d / %d mismatches against D3D11.3 5.9.2.8.2\n", s.name, s.w, s.h, whole, odd);
+            ++failures;
+        }
+        std::printf("tile shape %s %ux%u px (D3D11.3 5.9.2.8.2): %d element addresses in their tile's page, pages whole\n", s.name, s.w, s.h,
+                    checked);
+    }
+    // Negative control: the 16 bpp tile turned (128x256) is not the engine's.
+    int checked = 0;
+    const int turned = tile_shape_mismatches(2, 1, 128, 256, 512, 512, &checked);
+    CHECK(turned > 0);
+    std::printf("tile shape negative control (16 bpp as 128x256): %d mismatches\n", turned);
+}
+
 int main() {
     if (!wombatvi_wtl_available_v1()) {
         std::puts("texture layout engine not built (WOMBATVI_FORTRAN_LAYOUT=OFF)");
@@ -406,6 +477,7 @@ int main() {
     randomized();
     detile();
     independent_standard_swizzle();
+    independent_tile_shapes();
     if (failures) std::fprintf(stderr, "%d failures\n", failures);
     else std::puts("texture layout: all checks passed");
     return failures ? 1 : 0;

@@ -1,5 +1,56 @@
 # WOMBATVI — Claude Code project instructions
 
+
+
+
+
+
+
+agents/claude md :hmmm:
+BROOOOO 💀🦘 YES. AGENTS.md AND CLAUDE.md.
+
+That's exactly where your hardware-testing policy belongs, rather than having to tell Claude and Codex every single session.
+
+I'd put a shared policy in docs/GPU-TESTING.md, then reference it from both agent files so they can't drift apart.
+
+Suggested agent instructions
+Then add to both AGENTS.md and CLAUDE.md:
+
+Hardware-backed GPU testing is governed by
+docs/GPU-TESTING.md. Follow it for all GPU work.
+One set of engineering rules. Two coding agents. One RTX 4070.
+
+No more "GPU validation pending" when a safe, runnable hardware fixture is sitting right there. 😭🏎️
+
+Hardware-backed GPU validation — WOMBATVI
+This development machine has an NVIDIA RTX 4070, Intel i7-14700KF, 128 GiB RAM and Windows 10 IoT LTSC.
+
+Real GPU test fixtures are authorized. Do not substitute CPU-only or mocked tests when actual hardware validation is feasible.
+
+Prefer the RTX 4070 for D3D12 integration, resource-lifetime, GPU upload, fence, readback, HLSL sampling and performance tests.
+
+Use Microsoft WARP where it provides an independent reference, particularly for supported standard-swizzle layouts.
+
+Explicitly distinguish hardware PASS, WARP PASS, SKIPPED, FAILED and NOT TESTED.
+
+Record adapter, shader model, Agility SDK version, exact commands, exit codes and reproducible evidence.
+
+Validate production callers and real submission paths, not just standalone native fixtures.
+
+Never interpret synthetic throughput improvements as gameplay FPS improvements.
+
+Preserve existing test fixtures, source files, uncommitted changes and licensing.
+
+Authorization boundaries:
+
+GPU test executables and isolated fixtures: authorized.
+
+Actual game launches, game saves, driver updates, system configuration changes, security exclusions and destructive repository operations: require explicit owner approval.
+
+Stop and report device removal, GPU hangs or unexpected hardware errors rather than repeatedly retrying.
+
+Update docs/MIGRATION-STATUS.md and TEXTURE-NUKE.md with test evidence, remaining limitations and the next engineering action.
+
 ## Licensing, original WOMBATVI development and upstream attribution — mandatory
 
 WOMBATVI's original development is licensed under the GNU Affero General Public License v3.0 (AGPL-3.0-only).

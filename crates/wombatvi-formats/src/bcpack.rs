@@ -2286,6 +2286,16 @@ mod tests {
         }
     }
 
+    /// Native BC7 is the default since 2026-12-11 (owner): unset means on.
+    #[cfg(all(windows, feature = "native-bc7"))]
+    #[test]
+    fn native_bc7_is_the_default() {
+        if std::env::var_os("VICTORY_BC7_NATIVE").is_some() || std::env::var_os("VICTORY_BC7_COMPARE").is_some() {
+            return;
+        }
+        assert!(bc7_native_enabled());
+    }
+
     #[cfg(all(windows, feature = "native-bc7"))]
     #[test]
     fn native_bc7_workspace_matches_reference() {

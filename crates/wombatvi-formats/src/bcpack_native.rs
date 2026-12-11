@@ -42,7 +42,8 @@ pub(super) fn counts() -> [u64; 2] {
 pub(super) fn requested() -> bool {
     static REQUESTED: OnceLock<bool> = OnceLock::new();
     *REQUESTED.get_or_init(|| {
-        crate::switch::on("VICTORY_BC7_NATIVE")
+        // Default on since 2026-12-11 (owner); FRAN keeps the Rust decoder.
+        crate::switch::default_on("VICTORY_BC7_NATIVE")
     })
 }
 

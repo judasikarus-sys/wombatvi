@@ -807,6 +807,7 @@ dependencies = [
  "wombatvi-core",
  "wombatvi-formats",
  "wombatvi-game",
+ "wombatvi-gpu",
  "wombatvi-hle",
  "wombatvi-loader",
  "wombatvi-pe",

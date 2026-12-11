@@ -186,7 +186,7 @@ NVMe texture offloading has no runtime backend; its former `VICTORY_NVME_OFFLOAD
 
 | Environment variable | Purpose |
 |---|---|
-| `VICTORY_BC7_NATIVE` | Native BC7 decoder |
+| `VICTORY_BC7_NATIVE` | Native BC7 decoder (on unless `FRAN`) |
 | `VICTORY_NATIVE_DETILE` | Native texture detiling |
 | `VICTORY_RAM_OFFLOAD` | Dynamic RAM texture cache |
 | `VICTORY_RAM_CACHE_GB` | Configured cache capacity |
@@ -201,7 +201,7 @@ NVMe texture offloading has no runtime backend; its former `VICTORY_NVME_OFFLOAD
 
 ### On/off switches (WOMBAT.BOOL)
 
-WOMBATVI's on/off switches use `TILL` (on) and `FRAN` (off; `FRÅN` is accepted too). Case and surrounding spaces are ignored. They are `VICTORY_BC7_NATIVE`, `VICTORY_BC7_COMPARE`, `VICTORY_HYBRID_PRELOAD`, `VICTORY_PRELOAD_CACHE`, `VICTORY_NATIVE_DETILE`/`WOMBATVI_NATIVE`, `VICTORY_RAM_OFFLOAD`/`WOMBATVI_RAM_OFFLOAD`, `VICTORY_RAM_STATS`, `VICTORY_NATIVE_RESIDENCY`, `VICTORY_TEXTURE_SCHEDULER_SHADOW`, `VICTORY_TEXTURE_DIRECT_WATCHED`, `VICTORY_TEXTURE_REFRESH_PROFILE`, `VICTORY_GUEST_MAP`, `VICTORY_ALIAS_PLAN` (on unless `FRAN`) and `WOMBATVI_DXR`.
+WOMBATVI's on/off switches use `TILL` (on) and `FRAN` (off; `FRÅN` is accepted too). Case and surrounding spaces are ignored. They are `VICTORY_BC7_NATIVE`, `VICTORY_BC7_COMPARE`, `VICTORY_HYBRID_PRELOAD`, `VICTORY_PRELOAD_CACHE`, `VICTORY_NATIVE_DETILE`/`WOMBATVI_NATIVE`, `VICTORY_RAM_OFFLOAD`/`WOMBATVI_RAM_OFFLOAD`, `VICTORY_RAM_STATS`, `VICTORY_NATIVE_RESIDENCY`, `VICTORY_TEXTURE_SCHEDULER`, `VICTORY_TEXTURE_DIRECT_WATCHED`, `VICTORY_TEXTURE_REFRESH_PROFILE`, `VICTORY_GUEST_MAP`, `VICTORY_ALIAS_PLAN` (on unless `FRAN`) and `WOMBATVI_DXR`.
 
 - On: `TILL`. Off: `FRAN` or `FRÅN`. Unset or empty: the switch's default.
 - Legacy values still work but are not for new configurations: `1`/`0`, `on`/`off`, `true`/`false`, `yes`/`no`.

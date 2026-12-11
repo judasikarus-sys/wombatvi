@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: AGPL-3.0-or-later
 cmake_minimum_required(VERSION 3.20)
-project(WOMBATVI_DESC5A LANGUAGES CXX ASM Fortran)
+project(WOMBATVI_DESC5A LANGUAGES C CXX ASM Fortran)
 if(NOT CMAKE_SIZEOF_VOID_P EQUAL 8 OR NOT CMAKE_CXX_COMPILER_ID STREQUAL "GNU"
     OR NOT CMAKE_Fortran_COMPILER_ID STREQUAL "GNU")
     message(FATAL_ERROR "GNU x64 required")
@@ -22,7 +22,8 @@ add_library(wombatvi_descriptor_live SHARED allocator_live.cpp
     ../texture_registry/texture_registry.cpp ../texture_layout/texture_layout.f90 ../texture_layout/texture_format.f90 ../texture_layout/bcpack_bits.f90
     ../shader/sampling.cpp
     ../texture_alias/texture_alias.cpp
-    ../lds_footprint/lds_footprint.cpp)
+    ../lds_footprint/lds_footprint.cpp
+    ../staging_pool/staging_ranges.c ../staging_pool/staging_pool.c ../staging_pool/staging_generation.c ../staging_pool/upload_queue.c ../staging_pool/staging_owner.c ../retire_queue/retire_queue.c ../retire_queue/pin_set.c)
 # The parent adds an explicit C++20 flag. Override it for shader code only.
 set_source_files_properties(../shader/sampling.cpp PROPERTIES COMPILE_OPTIONS "-std=c++23")
 set_target_properties(wombatvi_descriptor_live PROPERTIES PREFIX "" CXX_VISIBILITY_PRESET hidden)
@@ -30,7 +31,9 @@ target_compile_definitions(wombatvi_descriptor_live PRIVATE WOMBATVI_DESC_EXPORT
 target_compile_features(wombatvi_descriptor_live PRIVATE cxx_std_23)
 target_include_directories(wombatvi_descriptor_live PUBLIC "${DESC1_SOURCE}" "${CMAKE_CURRENT_SOURCE_DIR}/../descriptor_virtual"
     "${CMAKE_CURRENT_SOURCE_DIR}/../texture_registry" "${CMAKE_CURRENT_SOURCE_DIR}/../texture_layout"
-    "${CMAKE_CURRENT_SOURCE_DIR}/../texture_alias" "${CMAKE_CURRENT_SOURCE_DIR}/../lds_footprint")
+    "${CMAKE_CURRENT_SOURCE_DIR}/../texture_alias" "${CMAKE_CURRENT_SOURCE_DIR}/../lds_footprint"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../staging_pool"
+    "${CMAKE_CURRENT_SOURCE_DIR}/../retire_queue")
 target_link_libraries(wombatvi_descriptor_live PRIVATE Threads::Threads)
 add_executable(desc5a_query_check query_check.cpp)
 add_executable(desc5a_allocator_check "${DESC1_SOURCE}/descriptor_allocator_check.cpp")
@@ -42,11 +45,20 @@ add_executable(rta_texture_layout_check ../texture_layout/texture_layout_check.c
 add_executable(rta_texture_format_check ../texture_layout/texture_format_check.cpp)
 # SHADER.WAVE64.NATIVE: the LDS footprint prover, in the same DLL.
 add_executable(wave64_lds_footprint_check ../lds_footprint/lds_footprint_check.cpp)
-foreach(t desc5a_query_check desc5a_allocator_check desc5bcd_virtual_check desc5bcd_concurrent_check rta_texture_registry_check rta_texture_layout_check rta_texture_format_check wave64_lds_footprint_check)
+# TEXTURE.NUKE P0.5: the C17 staging-block free ranges (native staging owner).
+add_executable(staging_ranges_check ../staging_pool/staging_ranges_check.c)
+add_executable(staging_pool_check ../staging_pool/staging_pool_check.c)
+add_executable(staging_generation_check ../staging_pool/staging_generation_check.c)
+add_executable(retire_queue_check ../retire_queue/retire_queue_check.c)
+add_executable(pin_set_check ../retire_queue/pin_set_check.c)
+add_executable(upload_queue_check ../staging_pool/upload_queue_check.c)
+add_executable(staging_owner_check ../staging_pool/staging_owner_check.c)
+set_target_properties(wombatvi_descriptor_live staging_ranges_check staging_pool_check staging_generation_check retire_queue_check pin_set_check upload_queue_check staging_owner_check PROPERTIES C_STANDARD 17 C_STANDARD_REQUIRED ON C_EXTENSIONS OFF)
+foreach(t desc5a_query_check desc5a_allocator_check desc5bcd_virtual_check desc5bcd_concurrent_check rta_texture_registry_check rta_texture_layout_check rta_texture_format_check wave64_lds_footprint_check staging_ranges_check staging_pool_check staging_generation_check retire_queue_check pin_set_check upload_queue_check staging_owner_check)
     target_link_libraries(${t} PRIVATE wombatvi_descriptor_live Threads::Threads)
 endforeach()
-foreach(t wombatvi_descriptor_live desc5a_query_check desc5a_allocator_check desc5bcd_virtual_check desc5bcd_concurrent_check rta_texture_registry_check rta_texture_layout_check rta_texture_format_check wave64_lds_footprint_check)
-    target_compile_options(${t} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-O2;-fno-lto;-UNDEBUG;-Wall;-Wextra;-Werror>" "$<$<COMPILE_LANGUAGE:ASM>:-O2;-fno-lto>"
+foreach(t wombatvi_descriptor_live desc5a_query_check desc5a_allocator_check desc5bcd_virtual_check desc5bcd_concurrent_check rta_texture_registry_check rta_texture_layout_check rta_texture_format_check wave64_lds_footprint_check staging_ranges_check staging_pool_check staging_generation_check retire_queue_check pin_set_check upload_queue_check staging_owner_check)
+    target_compile_options(${t} PRIVATE "$<$<COMPILE_LANGUAGE:CXX>:-O2;-fno-lto;-UNDEBUG;-Wall;-Wextra;-Werror>" "$<$<COMPILE_LANGUAGE:C>:-O2;-fno-lto;-UNDEBUG;-Wall;-Wextra;-Wpedantic;-Werror>" "$<$<COMPILE_LANGUAGE:ASM>:-O2;-fno-lto>"
         "$<$<COMPILE_LANGUAGE:Fortran>:-std=f2018;-O2;-fno-lto;-Wall;-Wextra;-Werror>")
     target_link_options(${t} PRIVATE -fno-lto)
 endforeach()
@@ -62,6 +74,13 @@ add_test(NAME desc5bcd_concurrent COMMAND desc5bcd_concurrent_check)
 add_test(NAME rta_texture_registry COMMAND rta_texture_registry_check)
 add_test(NAME rta_texture_layout COMMAND rta_texture_layout_check)
 add_test(NAME rta_texture_format COMMAND rta_texture_format_check)
+add_test(NAME staging_ranges COMMAND staging_ranges_check)
+add_test(NAME staging_pool COMMAND staging_pool_check)
+add_test(NAME staging_generation COMMAND staging_generation_check)
+add_test(NAME retire_queue COMMAND retire_queue_check)
+add_test(NAME pin_set COMMAND pin_set_check)
+add_test(NAME upload_queue COMMAND upload_queue_check)
+add_test(NAME staging_owner COMMAND staging_owner_check)
 # TEXTURE.NUKE P0.3: guest -> D3D12 footprints -> GPU upload, copy readback and HLSL Load (FXC cs_5_0;
 # no device: SKIPPED, exit 77).
 if(WIN32)
@@ -72,6 +91,15 @@ if(WIN32)
     target_link_options(rta_upload_gpu_check PRIVATE -fno-lto)
     add_test(NAME rta_upload_gpu COMMAND rta_upload_gpu_check)
     set_tests_properties(rta_upload_gpu PROPERTIES TIMEOUT 120 SKIP_RETURN_CODE 77)
+    # TEXTURE.NUKE P0.2: SW_64KB_S addresses against Microsoft's 64 KB standard swizzle on WARP
+    # (independent implementation; no WARP or no support: SKIPPED, exit 77).
+    add_executable(rta_standard_swizzle_warp_check ../texture_layout/standard_swizzle_warp_check.cpp)
+    target_compile_definitions(rta_standard_swizzle_warp_check PRIVATE NOMINMAX WIN32_LEAN_AND_MEAN)
+    target_link_libraries(rta_standard_swizzle_warp_check PRIVATE wombatvi_descriptor_live d3d12 dxgi dxguid)
+    target_compile_options(rta_standard_swizzle_warp_check PRIVATE -O2 -fno-lto -UNDEBUG -Wall -Wextra -Werror)
+    target_link_options(rta_standard_swizzle_warp_check PRIVATE -fno-lto)
+    add_test(NAME rta_standard_swizzle_warp COMMAND rta_standard_swizzle_warp_check)
+    set_tests_properties(rta_standard_swizzle_warp PROPERTIES TIMEOUT 300 SKIP_RETURN_CODE 77)
 endif()
 add_test(NAME wave64_lds_footprint COMMAND wave64_lds_footprint_check)
 

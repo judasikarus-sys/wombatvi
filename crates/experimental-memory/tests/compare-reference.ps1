@@ -8,7 +8,10 @@ try {
     if ($LASTEXITCODE) { throw 'C bridge build failed' }
     g++ -std=c++20 -O2 -fno-lto -Wall -Wextra -Werror -shared -static-libgcc -static-libstdc++ native/bc7_entropy.cpp native/bc7_blocks.cpp "$out/decode.o" -o "$out/fox_bc7_entropy.dll"
     if ($LASTEXITCODE) { throw 'Native DLL build failed' }
-    rustc +1.98.1 --edition 2024 --crate-name experimental_memory --crate-type rlib --cfg 'feature=\"native-entropy\"' src/lib.rs -o "$out/libexperimental_memory.rlib"
+    # Windows PowerShell 5 needs the inner quotes escaped for a native
+    # command; PowerShell 7.3+ passes them as written.
+    $cfg = if ($PSVersionTable.PSVersion -ge [version]'7.3') { 'feature="native-entropy"' } else { 'feature=\"native-entropy\"' }
+    rustc +1.98.1 --edition 2024 --crate-name experimental_memory --crate-type rlib --cfg $cfg src/lib.rs -o "$out/libexperimental_memory.rlib"
     if ($LASTEXITCODE) { throw 'Native dispatch build failed' }
 
     $file = '../wombatvi-formats/src/bcpack.rs'

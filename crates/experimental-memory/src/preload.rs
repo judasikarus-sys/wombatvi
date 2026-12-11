@@ -77,6 +77,13 @@ impl DetilePlan {
         }).map(Self)
     }
 
+    /// Bytes every live plan is charged against the native 64 MiB plan
+    /// budget (lists and plan objects; process-wide).
+    pub fn live_bytes() -> u64 {
+        // SAFETY: reads one atomic counter.
+        unsafe { fox_detile_bytes_v1() }
+    }
+
     pub fn execute(&self, source: &[u8], destination: &mut [u8]) -> bool {
         // SAFETY: both buffers are disjoint and the plan lives through the call.
         unsafe {
@@ -102,6 +109,7 @@ unsafe extern "C" {
     fn fox_detile_execute_v1(plan: *const std::ffi::c_void, source: *const u8,
         source_len: u64, destination: *mut u8, destination_len: u64) -> i32;
     fn fox_detile_destroy_v1(plan: *mut std::ffi::c_void);
+    fn fox_detile_bytes_v1() -> u64;
 }
 
 pub fn requested() -> bool {

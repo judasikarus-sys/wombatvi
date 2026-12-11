@@ -2661,7 +2661,7 @@ mod tests {
         let hits = preload_cache::ram_hits() - hits_before;
         #[cfg(feature = "hybrid-preload")]
         if preload_cache::ram_enabled() && !bcpack::bc7_compare_enabled()
-            && wombatvi_gpu::texture_ram_budget(16 << 30, 0) >= 272
+            && wombatvi_gpu::texture_ram_budget(16 << 30, 0, 0) >= 272
         {
             assert_eq!(hits, 1, "raw and zlib decode to the same immutable BC7 payload");
         }

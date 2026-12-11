@@ -13,7 +13,7 @@
 //! against the stock bytes first: another build is refused, not patched.
 
 use anyhow::{Context, Result, ensure};
-use wombatvi_formats::texture::{Dimension, Swizzle, Texture, TextureDesc};
+use wombatvi_formats::texture::{Dimension, Swizzle, TextureDesc};
 use wombatvi_hle::streamline::Mode;
 use wombatvi_loader::PreparedImage;
 
@@ -66,10 +66,11 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, width: u32)
     // rounded to 2 MiB, matching the title's allocation check. `width` need
     // not be a multiple of 64: the tiled layout rounds the pitch up to the
     // 64 KiB block's 128-texel width (3440 lays out as 3456), so no guess is
-    // made here. If `Texture::new` still refuses the surface, the error is
-    // returned as-is rather than rounded to a width that might not match the
+    // made here. The size comes from the Fortran layout engine
+    // (`wombatvi_gpu::texture_extent`); if it refuses the surface, that is
+    // returned rather than rounded to a width that might not match the
     // title's own.
-    let texture = Texture::new(&TextureDesc {
+    let (size, _) = wombatvi_gpu::texture_extent(&TextureDesc {
         dimension: Dimension::Tex2d,
         width,
         height: HEIGHT,
@@ -79,9 +80,9 @@ pub(super) fn prepare(image: &mut PreparedImage, render_1080p: bool, width: u32)
         samples: 1,
         swizzle: Swizzle::SW_64KB_D_X,
     })
-    .map_err(|error| anyhow::anyhow!("scanout layout for a {width}x{HEIGHT} output: {error:?}"))?;
+    .ok_or_else(|| anyhow::anyhow!("scanout layout for a {width}x{HEIGHT} output: refused by the layout engine"))?;
     let pool_size =
-        u32::try_from((texture.size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20))?;
+        u32::try_from((size.next_multiple_of(64 * 1024) * 2).next_multiple_of(2 << 20))?;
     let reservation = field::<5>(image, SCANOUT_RESERVATION)?;
     ensure!(same(&reservation[..], STOCK_SCANOUT_RESERVATION), "unexpected Series X scanout reservation");
     reservation[1..].copy_from_slice(&pool_size.to_le_bytes());

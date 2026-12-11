@@ -27,7 +27,8 @@ module wombatvi_texture_layout
     implicit none
     private
     public :: wtl_available, wtl_layout_c, wtl_layout_batch, wtl_offset_c, wtl_bytes_from_c, wtl_footprint_c, wtl_plan_c
-    public :: wtl_detile_c, wtl_upload_check_c
+    public :: wtl_detile_c, wtl_detile_check_c, wtl_upload_check_c, wtl_planes_c
+    public :: wtl_tile_c, wtl_rx_offset_c, wtl_rx_detile_c, wtl_rx_tile_c, wtl_detile_plan_c
 
     integer, parameter :: i4 = c_int32_t, i8 = c_int64_t
     integer(i4), parameter :: MAX_MIPS = 16, MAX_EXTENT = 16384
@@ -60,6 +61,20 @@ module wombatvi_texture_layout
         integer(c_int32_t) :: format, width, height, depth, row_pitch, pad
     end type
 
+    ! A texture as the title describes it (TextureDesc): format is the DXGI
+    ! number, depth_or_array the depth of 3D or the slices of others.
+    type, bind(c), public :: wtl_texture_desc
+        integer(c_int32_t) :: dim, width, height, depth_or_array, mips, format, samples, swizzle
+    end type
+
+    ! One data plane of a texture: offset from its start; stencil 1 for the
+    ! console's separate stencil plane.
+    type, bind(c), public :: wtl_plane
+        integer(c_int64_t) :: offset
+        integer(c_int32_t) :: stencil, reserved
+        type(wtl_layout) :: layout
+    end type
+
     type, bind(c), public :: wtl_copy
         integer(c_int32_t) :: view_subresource, target_subresource, status, reserved
     end type
@@ -76,6 +91,14 @@ module wombatvi_texture_layout
         'x0x1x2y1y0y2x3y3', '--x0x1x2y0y1y2x3', '----x0x1y0y1x2y2', '------x0y0x1x2y1', '--------x0y0x1y1', &
         'x0x1z0y0z1y1x2z2', '--x0z0y0z1y1x1z2', '----x0y0z0y1x1z1', '------x0z0y0x1z1', '--------z0y0x0z1'], [5, 3])
 
+    ! Render XOR bit contributions (see the render XOR section below).
+    ! Order: (bit, axis x/y, config 8/32).
+    integer(i4), parameter :: RX_BITS(8, 2, 2) = reshape([ &
+        4, 8, 64, 2048, 512, 9216, 16640, 32768, &
+        16, 32, 128, 4096, 768, 1024, 33024, 16384, &
+        4, 8, 64, 8192, 512, 2048, 5120, 33024, &
+        16, 32, 128, 16384, 768, 1024, 34816, 256], [8, 2, 2])
+    integer(i4), parameter :: SW_64KB_R_X = 27
 contains
 
     ! ---- swizzle modes (addrlib ADDR_SW_* numbers) -------------------------
@@ -647,6 +670,45 @@ contains
     ! Every run is bounds-checked. INVALID: bad mip/slice; UNSUPPORTED: no
     ! addressing pattern (XOR, MSAA) or a block wider than MAX_BLOCK_X;
     ! CAPACITY: a buffer or pitch too small (Rust Error::TooSmall).
+    ! TEXTURE.NUKE P0.3: every refusal of `detile` made before it writes,
+    ! with no buffers: production checks each subresource with this before
+    ! writing any, so a refused generation leaves the staging buffer whole.
+    ! `detile` runs this first, so the two cannot drift.
+    integer(i4) function detile_check(l, mip, slice, src_len, dst_len, row_pitch, depth_pitch) result(rc)
+        type(wtl_layout), intent(in) :: l
+        integer(i4), intent(in) :: mip, slice
+        integer(i8), intent(in) :: src_len, dst_len, row_pitch, depth_pitch
+        integer(i4), parameter :: MAX_BLOCK_X = 1024
+        integer(i8), parameter :: LIMIT = ishft(1_i8, 40)
+        integer(i4) :: first, bw
+        integer(i8) :: bytes, slice_bytes, need
+        rc = INVALID
+        if (src_len < 0 .or. dst_len < 0) return
+        if (l%mips < 1 .or. mip < 0 .or. mip >= l%mips) return
+        first = slice
+        if (l%desc%dim == 3) then
+            if (slice /= 0) return
+            first = 0
+        end if
+        if (first < 0 .or. first >= l%slices) return
+        rc = UNSUPPORTED
+        if (l%pattern == PAT_NONE) return
+        if (l%pattern /= PAT_LINEAR) then
+            bw = l%block(1)
+            if (bw < 1 .or. bw > MAX_BLOCK_X .or. popcnt(bw) /= 1) return
+        end if
+        associate (m => l%mip(mip + 1))
+            bytes = int(m%width, i8) * l%desc%element_bytes
+            rc = CAPACITY
+            if (row_pitch < bytes .or. row_pitch > LIMIT .or. depth_pitch < 0 .or. depth_pitch > LIMIT) return
+            slice_bytes = int(m%height - 1, i8) * row_pitch + bytes
+            if (m%depth > 1 .and. depth_pitch < slice_bytes) return
+            need = int(m%depth - 1, i8) * depth_pitch + slice_bytes
+            if (src_len < bytes_from(l, mip) .or. dst_len < need) return
+        end associate
+        rc = OK
+    end function
+
     integer(i4) function detile(l, mip, slice, src, src_len, dst, dst_len, row_pitch, depth_pitch) result(rc)
         type(wtl_layout), intent(in) :: l
         integer(i4), intent(in) :: mip, slice
@@ -670,6 +732,9 @@ contains
         hi = 0
         uniform = 0
         body = 0
+        rc = detile_check(l, mip, slice, src_len, dst_len, row_pitch, depth_pitch)
+        if (rc /= OK) return
+        rc = INVALID
         if (l%mips < 1 .or. mip < 0 .or. mip >= l%mips) return
         first = slice
         if (l%desc%dim == 3) then
@@ -810,6 +875,289 @@ contains
         rc = OK
     end function
 
+    ! TEXTURE.NUKE P0.8: the inverse of `detile` (Rust `Layout::tile`):
+    ! linear `src` (rows `row_pitch`, depth slices `depth_pitch` apart) into
+    ! the tiled `dst`, element for element where `detile` reads. Same
+    ! refusals, checked by `detile_check` with the roles of the buffers
+    ! swapped, before anything is written; bytes of `dst` the subresource
+    ! does not cover are left as they were.
+    integer(i4) function tile(l, mip, slice, src, src_len, dst, dst_len, row_pitch, depth_pitch) result(rc)
+        type(wtl_layout), intent(in) :: l
+        integer(i4), intent(in) :: mip, slice
+        integer(i8), intent(in) :: src_len, dst_len, row_pitch, depth_pitch
+        integer(c_int8_t), intent(in) :: src(src_len)
+        integer(c_int8_t), intent(inout) :: dst(dst_len)
+        integer(i4), parameter :: MAX_RUNS = 2048
+        integer(i4) :: bits(0:15, 0:2), n(0:2), first, z, y, x, ne, bw, bwlog, lg, tx, xx, runs, r
+        integer(i8) :: bytes, row, lin, t, at, col0, prev, lo, hi, len
+        integer(i8) :: dep(0:1023), run_at(MAX_RUNS), run_from(MAX_RUNS), run_len(MAX_RUNS)
+        logical :: linear, cached
+        rc = detile_check(l, mip, slice, dst_len, src_len, row_pitch, depth_pitch)
+        if (rc /= OK) return
+        first = slice
+        if (l%desc%dim == 3) first = 0
+        linear = l%pattern == PAT_LINEAR
+        bits = 0
+        n = 0
+        bw = 1
+        bwlog = 0
+        lg = 0
+        tx = 0
+        col0 = 0
+        lo = 0
+        hi = 0
+        runs = 0
+        cached = .false.
+        associate (m => l%mip(mip + 1))
+            ne = l%desc%element_bytes
+            bytes = int(m%width, i8) * ne
+            if (.not. linear) then
+                call axis_bits(l%pattern, trailz(l%desc%element_bytes), trailz(l%alignment), bits, n)
+                bw = l%block(1)
+                bwlog = trailz(bw)
+                lg = trailz(l%alignment)
+                do x = 0, bw - 1
+                    dep(x) = deposit(bits(:, 0), n(0), x)
+                end do
+                tx = m%tail_x
+                col0 = ishft(int(ishft(tx, -bwlog), i8), lg) + dep(iand(tx, bw - 1))
+                cached = .true.
+                prev = -1
+                do x = 0, m%width - 1
+                    xx = x + tx
+                    at = ishft(int(ishft(xx, -bwlog), i8), lg) + dep(iand(xx, bw - 1)) - col0
+                    if (runs > 0 .and. at == prev) then
+                        run_len(runs) = run_len(runs) + ne
+                    else
+                        if (runs == MAX_RUNS) then
+                            cached = .false.
+                            exit
+                        end if
+                        runs = runs + 1
+                        run_at(runs) = at
+                        run_from(runs) = int(x, i8) * ne
+                        run_len(runs) = ne
+                    end if
+                    prev = at + ne
+                end do
+                if (cached) then
+                    lo = minval(run_at(1:runs))
+                    hi = maxval(run_at(1:runs) + run_len(1:runs))
+                end if
+            end if
+            rc = CAPACITY
+            do z = 0, m%depth - 1
+                do y = 0, m%height - 1
+                    lin = int(z, i8) * depth_pitch + int(y, i8) * row_pitch
+                    row = address(l, bits, n, mip, 0, y, first + z)
+                    if (linear) then
+                        if (row < 0 .or. row + bytes > dst_len) return
+                        dst(row + 1:row + bytes) = src(lin + 1:lin + bytes)
+                    else if (cached) then
+                        if (row + lo < 0 .or. row + hi > dst_len) return
+                        do r = 1, runs
+                            t = row + run_at(r)
+                            len = run_len(r)
+                            dst(t + 1:t + len) = src(lin + run_from(r) + 1:lin + run_from(r) + len)
+                        end do
+                    else
+                        do x = 0, m%width - 1
+                            xx = x + tx
+                            t = row + ishft(int(ishft(xx, -bwlog), i8), lg) + dep(iand(xx, bw - 1)) - col0
+                            if (t < 0 .or. t + ne > dst_len) return
+                            dst(t + 1:t + ne) = src(lin + int(x, i8) * ne + 1:lin + int(x + 1, i8) * ne)
+                        end do
+                    end if
+                end do
+            end do
+        end associate
+        rc = OK
+    end function
+
+    ! TEXTURE.NUKE P0.8: the row and run lists the hybrid detile executor
+    ! (crates/experimental-memory/native/preload.cpp, fox_detile_create_v1)
+    ! takes, as Rust `Layout::detile_plan` makes them: rows(y+1) the tiled
+    ! offset of row y's column 0 contribution excluded (base + row part),
+    ! runs(:, r) = [tiled offset from the row's base, bytes], merged while
+    ! the tiled bytes stay contiguous (linear: one run of the row). Refused
+    ! (UNSUPPORTED) where Rust `detile_geometry` refuses: no addressing
+    ! (XOR, MSAA), 3D, a mip deeper than 1, slice outside, extents above
+    ! 16384; INVALID for a mip outside; CAPACITY when the caller's arrays
+    ! are short (rows: height, runs: width suffice). Writes nothing else;
+    ! no allocation.
+    integer(i4) function detile_plan(l, mip, slice, rows, rows_cap, runs, runs_cap, n_rows, n_runs) result(rc)
+        type(wtl_layout), intent(in) :: l
+        integer(i4), intent(in) :: mip, slice, rows_cap, runs_cap
+        integer(i8), intent(inout) :: rows(*), runs(2, *)
+        integer(i4), intent(out) :: n_rows, n_runs
+        integer(i4) :: bits(0:15, 0:2), n(0:2), x, y, xx, yy, bw, bwlog, bh, bhlog, lg, tx, ne
+        integer(i8) :: col0, at, prev, base, per
+        integer(i8) :: dep(0:1023), depy(0:1023)
+        n_rows = 0
+        lg = 0
+        n_runs = 0
+        rc = INVALID
+        if (l%mips < 1 .or. mip < 0 .or. mip >= l%mips .or. slice < 0) return
+        rc = UNSUPPORTED
+        if (l%pattern == PAT_NONE .or. l%desc%dim == 3 .or. slice >= l%slices) return
+        associate (m => l%mip(mip + 1))
+            if (m%depth /= 1 .or. m%width > MAX_EXTENT .or. m%height > MAX_EXTENT) return
+            ! Offsets must stay far from the 64-bit limit: the row/run sums
+            ! below add at most extent * pitch * 2**16 to the slice base.
+            if (l%slice_size < 0 .or. m%offset < 0 .or. m%offset > ishft(1_i8, 62)) return
+            if (slice > 0) then
+                if (l%slice_size > (ishft(1_i8, 62) - m%offset) / slice) return
+            end if
+            ne = l%desc%element_bytes
+            ! A layout handed in over the ABI is not trusted to come from the
+            ! engine: element sizes and alignments index the bit tables.
+            if (ne < 1 .or. ne > 16 .or. popcnt(ne) /= 1) return
+            if (l%pattern /= PAT_LINEAR) then
+                if (l%pattern < PAT_S .or. l%pattern > PAT_THICK) return
+                if (popcnt(l%alignment) /= 1 .or. l%alignment < 256_i8 .or. l%alignment > 65536_i8) return
+            end if
+            if (m%width < 0 .or. m%height < 0 .or. m%pitch < 0 .or. m%tail_x < 0 .or. m%tail_y < 0) return
+            if (m%tail_x > MAX_EXTENT .or. m%tail_y > MAX_EXTENT .or. m%pitch > 4 * MAX_EXTENT) return
+            rc = CAPACITY
+            if (rows_cap < m%height .or. runs_cap < 1) return
+            bits = 0
+            n = 0
+            col0 = 0
+            if (l%pattern == PAT_LINEAR) then
+                runs(1, 1) = 0
+                runs(2, 1) = int(m%width, i8) * ne
+                n_runs = 1
+            else
+                call axis_bits(l%pattern, trailz(ne), trailz(l%alignment), bits, n)
+                bw = l%block(1)
+                rc = UNSUPPORTED
+                if (bw < 1 .or. bw > 1024 .or. popcnt(bw) /= 1) return
+                rc = CAPACITY
+                bwlog = trailz(bw)
+                lg = trailz(l%alignment)
+                do x = 0, bw - 1
+                    dep(x) = deposit(bits(:, 0), n(0), x)
+                end do
+                tx = m%tail_x
+                col0 = ishft(int(ishft(tx, -bwlog), i8), lg) + dep(iand(tx, bw - 1))
+                prev = -1
+                do x = 0, m%width - 1
+                    xx = x + tx
+                    at = ishft(int(ishft(xx, -bwlog), i8), lg) + dep(iand(xx, bw - 1))
+                    if (n_runs > 0 .and. at == prev) then
+                        runs(2, n_runs) = runs(2, n_runs) + ne
+                    else
+                        if (n_runs == runs_cap) then
+                            n_runs = 0
+                            return
+                        end if
+                        n_runs = n_runs + 1
+                        runs(1, n_runs) = at
+                        runs(2, n_runs) = ne
+                    end if
+                    prev = at + ne
+                end do
+            end if
+            ! Row bases without the column part: as `address(0, y) - col0`,
+            ! with the row pattern looked up per block row (2D: no depth bits).
+            base = int(slice, i8) * l%slice_size + m%offset
+            if (l%pattern == PAT_LINEAR) then
+                do y = 0, m%height - 1
+                    rows(y + 1) = base + int(y, i8) * m%pitch * ne
+                end do
+            else
+                bh = l%block(2)
+                rc = UNSUPPORTED
+                if (bh < 1 .or. bh > 1024 .or. popcnt(bh) /= 1) return
+                do y = 0, bh - 1
+                    depy(y) = deposit(bits(:, 1), n(1), y)
+                end do
+                bhlog = trailz(bh)
+                per = ishft(int(m%pitch / l%block(1), i8), lg)
+                do y = 0, m%height - 1
+                    yy = y + m%tail_y
+                    rows(y + 1) = base + int(ishft(yy, -bhlog), i8) * per + depy(iand(yy, bh - 1))
+                end do
+            end if
+            n_rows = m%height
+        end associate
+        rc = OK
+    end function
+
+    ! ---- render XOR (one layout) -------------------------------------------
+    ! TEXTURE.NUKE P0.8, from Rust `RenderPipeConfig` (crates/wombatvi-formats
+    ! texture.rs): AMD addrlib gfx10SwizzlePattern.h,
+    ! GFX10_SW_64K_R_X_1xaa_RBPLUS_PATINFO, 4 bytes/element; the contributions
+    ! of X0..X7 and Y0..Y7 to the low 16 address bits, for the console's two
+    ! pipe/packer rows (8 pipes 4 packers: Series S; 32 pipes 8 packers:
+    ! Series X). XCL matched every texel against the console's own library.
+    ! The pipe configuration index (1: 8 pipes, 2: 32 pipes) when `l` is the
+    ! one XOR layout addressed (Rust `configure_render_xor`): one 256x256 R32
+    ! plane, 2D, single-sampled, one mip, 128x128 blocks, 256 KiB; else 0.
+    pure integer(i4) function rx_config(l, pipes)
+        type(wtl_layout), intent(in) :: l
+        integer(i4), intent(in) :: pipes
+        rx_config = 0
+        if (pipes /= 8 .and. pipes /= 32) return
+        if (l%desc%dim /= 2 .or. l%desc%swizzle /= SW_64KB_R_X) return
+        if (l%desc%width /= 256 .or. l%desc%height /= 256 .or. l%desc%depth /= 1 .or. l%desc%mips /= 1) return
+        if (l%desc%element_bytes /= 4 .or. l%desc%texel_block /= 1 .or. l%desc%samples /= 1) return
+        if (any(l%block /= [128, 128, 1]) .or. l%size /= 262144_i8) return
+        rx_config = merge(1, 2, pipes == 8)
+    end function
+
+    pure integer(i8) function rx_offset(k, x, y)
+        integer(i4), intent(in) :: k, x, y
+        integer(i4) :: b, a
+        a = 0
+        do b = 0, 7
+            if (btest(x, b)) a = ieor(a, RX_BITS(b + 1, 1, k))
+            if (btest(y, b)) a = ieor(a, RX_BITS(b + 1, 2, k))
+        end do
+        rx_offset = int((y / 128) * 2 + x / 128, i8) * 65536_i8 + a
+    end function
+
+    ! The checks of `detile` for the render XOR layout (it is addressable):
+    ! as `detile_check`, its addressing pattern taken as present.
+    integer(i4) function rx_check(l, pipes, mip, slice, tiled_len, linear_len, row_pitch, k) result(rc)
+        type(wtl_layout), intent(in) :: l
+        integer(i4), intent(in) :: pipes, mip, slice
+        integer(i8), intent(in) :: tiled_len, linear_len, row_pitch
+        integer(i4), intent(out) :: k
+        type(wtl_layout) :: c
+        k = rx_config(l, pipes)
+        rc = UNSUPPORTED
+        if (k == 0) return
+        c = l
+        c%pattern = PAT_LINEAR
+        rc = detile_check(c, mip, slice, tiled_len, linear_len, row_pitch, 0_i8)
+    end function
+
+    ! Copies the render XOR layout in one direction (`to_tiled`), 16-byte
+    ! runs: X0 and X1 select adjacent dwords in both configurations.
+    integer(i4) function rx_copy(l, pipes, mip, slice, tiled, tiled_len, lin, lin_len, row_pitch, to_tiled) result(rc)
+        type(wtl_layout), intent(in) :: l
+        integer(i4), intent(in) :: pipes, mip, slice
+        integer(i8), intent(in) :: tiled_len, lin_len, row_pitch
+        integer(c_int8_t), intent(inout) :: tiled(tiled_len), lin(lin_len)
+        logical, intent(in) :: to_tiled
+        integer(i4) :: k, x, y
+        integer(i8) :: t, a
+        rc = rx_check(l, pipes, mip, slice, tiled_len, lin_len, row_pitch, k)
+        if (rc /= OK) return
+        do y = 0, 255
+            do x = 0, 255, 4
+                t = rx_offset(k, x, y)
+                a = int(y, i8) * row_pitch + 4_i8 * x
+                if (to_tiled) then
+                    tiled(t + 1:t + 16) = lin(a + 1:a + 16)
+                else
+                    lin(a + 1:a + 16) = tiled(t + 1:t + 16)
+                end if
+            end do
+        end do
+    end function
+
     ! TEXTURE.NUKE P0.3: whether the host upload footprints (D3D12
     ! GetCopyableFootprints: `fp`, `rows`, `total`) can hold the guest
     ! subresources they receive. Subresource i is guest mip first + mod(i,
@@ -889,6 +1237,87 @@ contains
         wtl_layout_c = build(d, l)
     end function
 
+    ! TEXTURE.NUKE P0.3: every data plane of a texture, as the console places
+    ! them: the first plane in the format's console element size, then, for
+    ! formats whose stencil the console keeps apart, a 1-byte stencil plane
+    ! of the same extent, mips and mode at the next multiple of its own
+    ! alignment. size = end of the last plane; alignment = the largest.
+    ! mips 0 = the full chain (of width, height and, for 3D, depth). The
+    ! format comes from the native table (texture_format.f90). Statuses: OK,
+    ! INVALID (unknown format, refused extent), CAPACITY (out too small; count
+    ! says how many are needed); on refusal nothing but count is set.
+    integer(c_int32_t) function wtl_planes_c(t, out, capacity, count, size, alignment) &
+        bind(c, name='wombatvi_wtl_planes_v1')
+        !GCC$ ATTRIBUTES DLLEXPORT :: wtl_planes_c
+        type(wtl_texture_desc), intent(in) :: t
+        type(wtl_plane), intent(inout) :: out(*)
+        integer(c_int32_t), value :: capacity
+        integer(c_int32_t), intent(out) :: count
+        integer(c_int64_t), intent(out) :: size, alignment
+        integer(c_int32_t) :: f(4), rc, extent
+        type(wtl_desc) :: d
+        type(wtl_plane) :: p(2)
+        integer(i4) :: n, i
+        count = 0
+        size = 0
+        alignment = 0
+        wtl_planes_c = INVALID
+        if (t%dim < 1 .or. t%dim > 3) return
+        if (t%width < 0 .or. t%height < 0 .or. t%depth_or_array < 0 .or. t%mips < 0) return
+        if (wtf_format_c(t%format, f) /= 0) return
+        if (f(3) == 0) return
+        d%dim = t%dim
+        d%width = t%width
+        d%height = t%height
+        d%depth = t%depth_or_array
+        d%element_bytes = f(3)
+        d%texel_block = f(2)
+        d%samples = max(t%samples, 1)
+        d%swizzle = t%swizzle
+        d%reserved = 0
+        d%mips = t%mips
+        if (d%mips == 0) then
+            extent = max(t%width, t%height, 1)
+            if (t%dim == 3) extent = max(extent, t%depth_or_array)
+            d%mips = bit_size(extent) - leadz(extent)
+        end if
+        n = 1
+        if (f(4) /= 0) n = 2
+        count = n
+        if (capacity < n) then
+            wtl_planes_c = CAPACITY
+            return
+        end if
+        rc = build(d, p(1)%layout)
+        if (rc /= OK) then
+            count = 0
+            wtl_planes_c = rc
+            return
+        end if
+        p(1)%offset = 0
+        p(1)%stencil = 0
+        p(1)%reserved = 0
+        if (n == 2) then
+            d%element_bytes = 1
+            rc = build(d, p(2)%layout)
+            if (rc /= OK) then
+                count = 0
+                wtl_planes_c = rc
+                return
+            end if
+            p(2)%offset = (p(1)%layout%size + p(2)%layout%alignment - 1) / p(2)%layout%alignment &
+                * p(2)%layout%alignment
+            p(2)%stencil = 1
+            p(2)%reserved = 0
+        end if
+        do i = 1, n
+            out(i) = p(i)
+            alignment = max(alignment, p(i)%layout%alignment)
+        end do
+        size = p(n)%offset + p(n)%layout%size
+        wtl_planes_c = OK
+    end function
+
     ! Batched layouts; status(i) per entry; returns how many are valid.
     integer(c_int32_t) function wtl_layout_batch(n, d, l, status) bind(c, name='wombatvi_wtl_layout_batch_v1')
         !GCC$ ATTRIBUTES DLLEXPORT :: wtl_layout_batch
@@ -952,6 +1381,15 @@ contains
         wtl_detile_c = detile(l, mip, slice, src, src_len, dst, dst_len, row_pitch, depth_pitch)
     end function
 
+    integer(c_int32_t) function wtl_detile_check_c(l, mip, slice, src_len, dst_len, row_pitch, depth_pitch) &
+        bind(c, name='wombatvi_wtl_detile_check_v1')
+        !GCC$ ATTRIBUTES DLLEXPORT :: wtl_detile_check_c
+        type(wtl_layout), intent(in) :: l
+        integer(c_int32_t), value :: mip, slice
+        integer(c_int64_t), value :: src_len, dst_len, row_pitch, depth_pitch
+        wtl_detile_check_c = detile_check(l, mip, slice, src_len, dst_len, row_pitch, depth_pitch)
+    end function
+
     integer(c_int32_t) function wtl_upload_check_c(l, first, mips, count, fp, rows, total, status) &
         bind(c, name='wombatvi_wtl_upload_check_v1')
         !GCC$ ATTRIBUTES DLLEXPORT :: wtl_upload_check_c
@@ -966,5 +1404,78 @@ contains
             return
         end if
         wtl_upload_check_c = upload_check(l, first, mips, count, fp(1:count), rows(1:count), total, status(1:count))
+    end function
+integer(c_int32_t) function wtl_tile_c(l, mip, slice, src, src_len, dst, dst_len, row_pitch, depth_pitch) &
+        bind(c, name='wombatvi_wtl_tile_v1')
+        !GCC$ ATTRIBUTES DLLEXPORT :: wtl_tile_c
+        type(wtl_layout), intent(in) :: l
+        integer(c_int32_t), value :: mip, slice
+        integer(c_int64_t), value :: src_len, dst_len, row_pitch, depth_pitch
+        integer(c_int8_t), intent(in) :: src(*)
+        integer(c_int8_t), intent(inout) :: dst(*)
+        if (src_len < 0 .or. dst_len < 0) then
+            wtl_tile_c = INVALID
+            return
+        end if
+        wtl_tile_c = tile(l, mip, slice, src, src_len, dst, dst_len, row_pitch, depth_pitch)
+    end function
+
+    integer(c_int32_t) function wtl_rx_offset_c(l, pipes, x, y, z, at) bind(c, name='wombatvi_wtl_render_xor_offset_v1')
+        !GCC$ ATTRIBUTES DLLEXPORT :: wtl_rx_offset_c
+        type(wtl_layout), intent(in) :: l
+        integer(c_int32_t), value :: pipes, x, y, z
+        integer(c_int64_t), intent(out) :: at
+        integer(i4) :: k
+        at = 0
+        wtl_rx_offset_c = INVALID
+        if (x < 0 .or. y < 0 .or. z < 0 .or. x >= l%desc%width .or. y >= l%desc%height .or. z >= l%slices) return
+        k = rx_config(l, pipes)
+        wtl_rx_offset_c = UNSUPPORTED
+        if (k == 0) return
+        at = rx_offset(k, x, y)
+        wtl_rx_offset_c = OK
+    end function
+
+    integer(c_int32_t) function wtl_rx_detile_c(l, pipes, mip, slice, src, src_len, dst, dst_len, row_pitch) &
+        bind(c, name='wombatvi_wtl_render_xor_detile_v1')
+        !GCC$ ATTRIBUTES DLLEXPORT :: wtl_rx_detile_c
+        type(wtl_layout), intent(in) :: l
+        integer(c_int32_t), value :: pipes, mip, slice
+        integer(c_int64_t), value :: src_len, dst_len, row_pitch
+        integer(c_int8_t), intent(inout) :: src(*), dst(*)
+        if (src_len < 0 .or. dst_len < 0) then
+            wtl_rx_detile_c = INVALID
+            return
+        end if
+        wtl_rx_detile_c = rx_copy(l, pipes, mip, slice, src, src_len, dst, dst_len, row_pitch, .false.)
+    end function
+
+    integer(c_int32_t) function wtl_rx_tile_c(l, pipes, mip, slice, src, src_len, dst, dst_len, row_pitch) &
+        bind(c, name='wombatvi_wtl_render_xor_tile_v1')
+        !GCC$ ATTRIBUTES DLLEXPORT :: wtl_rx_tile_c
+        type(wtl_layout), intent(in) :: l
+        integer(c_int32_t), value :: pipes, mip, slice
+        integer(c_int64_t), value :: src_len, dst_len, row_pitch
+        integer(c_int8_t), intent(inout) :: src(*), dst(*)
+        if (src_len < 0 .or. dst_len < 0) then
+            wtl_rx_tile_c = INVALID
+            return
+        end if
+        wtl_rx_tile_c = rx_copy(l, pipes, mip, slice, dst, dst_len, src, src_len, row_pitch, .true.)
+    end function
+integer(c_int32_t) function wtl_detile_plan_c(l, mip, slice, rows, rows_cap, runs, runs_cap, n_rows, n_runs) &
+        bind(c, name='wombatvi_wtl_detile_plan_v1')
+        !GCC$ ATTRIBUTES DLLEXPORT :: wtl_detile_plan_c
+        type(wtl_layout), intent(in) :: l
+        integer(c_int32_t), value :: mip, slice, rows_cap, runs_cap
+        integer(c_int64_t), intent(inout) :: rows(*), runs(2, *)
+        integer(c_int32_t), intent(out) :: n_rows, n_runs
+        if (rows_cap < 0 .or. runs_cap < 0) then
+            n_rows = 0
+            n_runs = 0
+            wtl_detile_plan_c = INVALID
+            return
+        end if
+        wtl_detile_plan_c = detile_plan(l, mip, slice, rows, rows_cap, runs, runs_cap, n_rows, n_runs)
     end function
 end module

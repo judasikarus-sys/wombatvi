@@ -22,6 +22,8 @@ fox_detile_plan *fox_detile_create_v1(const uint64_t *rows, uint32_t row_count,
 int32_t fox_detile_execute_v1(const fox_detile_plan *plan, const uint8_t *source,
     uint64_t source_len, uint8_t *destination, uint64_t destination_len);
 void fox_detile_destroy_v1(fox_detile_plan *plan);
+/* Bytes all live plans are charged against the 64 MiB plan budget. */
+uint64_t fox_detile_bytes_v1(void);
 
 typedef struct fox_texture_ram fox_texture_ram;
 /* Owns immutable decoded bytes. Keys are 32 bytes. Reads and writes copy

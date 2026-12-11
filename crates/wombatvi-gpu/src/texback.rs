@@ -106,7 +106,7 @@ pub(crate) fn remapped(at: usize, len: usize) {
 
 pub(crate) struct Target {
     pub(crate) copy: Arc<crate::resource::HostTexture>,
-    layout: wombatvi_formats::texture::Layout,
+    layout: crate::texture::wtl::TitleLayout,
     ticket: Arc<Ticket>,
 }
 
@@ -130,7 +130,7 @@ pub(crate) struct Back {
     footprints: Vec<D3D12_PLACED_SUBRESOURCE_FOOTPRINT>,
     rows: Vec<u32>,
     mips: u32,
-    layout: wombatvi_formats::texture::Layout,
+    layout: crate::texture::wtl::TitleLayout,
     ticket: Arc<Ticket>,
 }
 

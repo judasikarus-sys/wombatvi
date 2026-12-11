@@ -5641,6 +5641,44 @@ fn buffer_uav(
 /// family takes the texture's format.
 /// shortcut: such a view (sRGB of UNORM, say) reads without its
 /// conversion; cast with castable formats if colors come out wrong.
+/// TEXTURE.NUKE P0.6: shader views of a texture whose own format has no
+/// alpha (R9G9B9E5) stored in a stand-in with alpha read alpha as 1, as the
+/// console and D3D12 do for that format (`VICTORY_STAND_IN_ALPHA`, default
+/// on; 0: the stand-in's stored alpha, as before).
+fn alpha_absent_stand_ins() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = wombatvi_formats::switch::default_on("VICTORY_STAND_IN_ALPHA");
+        tracing::info!(
+            "stand-ins without alpha (R9G9B9E5 in 16-bit float RGBA): shader views read alpha as {} (VICTORY_STAND_IN_ALPHA={})",
+            if on { "1, as the format has none" } else { "what was stored" },
+            wombatvi_formats::switch::spelling(on)
+        );
+        on
+    })
+}
+
+/// Shader views of stand-ins without alpha given alpha 1, and default views
+/// that could not be (no mapping to change), since the start.
+pub(crate) static ALPHA_ABSENT: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
+
+/// A shader component mapping (D3D12_ENCODE_SHADER_4_COMPONENT_MAPPING) in
+/// which every channel that reads the texture's alpha (selector 3) reads 1
+/// (D3D12_SHADER_COMPONENT_MAPPING_FORCE_VALUE_1); others are unchanged.
+fn without_alpha(mapping: u32) -> u32 {
+    const SELECTOR_BITS: u32 = 3;
+    const ALPHA: u32 = 3;
+    const ONE: u32 = 5;
+    let mut out = mapping;
+    for channel in 0..4 {
+        let shift = channel * SELECTOR_BITS;
+        if (mapping >> shift) & 7 == ALPHA {
+            out = (out & !(7 << shift)) | (ONE << shift);
+        }
+    }
+    out
+}
+
 fn fits(texture: &ID3D12Resource, mut format: Option<&mut DXGI_FORMAT>, unordered: bool) -> bool {
     use crate::resource::{DEPTH_FORMATS, family};
     // SAFETY: a live resource.
@@ -5895,6 +5933,23 @@ fn make_twinned_owned(
                     && let Some(desc) = &mut desc
                 {
                     from_base(desc, copy.base);
+                }
+                // TEXTURE.NUKE P0.6: a texture without alpha stored in a
+                // stand-in with alpha reads alpha as 1, as its own format does.
+                if alpha_absent_stand_ins() && crate::resource::stands_in_without_alpha(resource) {
+                    use std::sync::atomic::Ordering::Relaxed;
+                    match &mut desc {
+                        Some(desc) => {
+                            desc.Shader4ComponentMapping = without_alpha(desc.Shader4ComponentMapping);
+                            ALPHA_ABSENT[0].fetch_add(1, Relaxed);
+                        }
+                        None => {
+                            // The host's default view: no mapping to change.
+                            if ALPHA_ABSENT[1].fetch_add(1, Relaxed) == 0 {
+                                tracing::warn!(?resource, "a default view of a stand-in without alpha: alpha not forced to 1");
+                            }
+                        }
+                    }
                 }
                 // SAFETY: a live texture and a slot of our heap.
                 unsafe {
@@ -6675,6 +6730,19 @@ fn null_view(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// TEXTURE.NUKE P0.6: only selectors that read alpha become "1".
+    #[test]
+    fn a_stand_in_without_alpha_reads_alpha_as_one() {
+        let encode = |s: [u32; 4]| s[0] | s[1] << 3 | s[2] << 6 | s[3] << 9 | 1 << 12;
+        assert_eq!(encode([0, 1, 2, 3]), D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING);
+        assert_eq!(without_alpha(encode([0, 1, 2, 3])), encode([0, 1, 2, 5]));
+        // Alpha read into red and green (a swizzle), forced values kept.
+        assert_eq!(without_alpha(encode([3, 3, 4, 5])), encode([5, 5, 4, 5]));
+        assert_eq!(without_alpha(encode([2, 1, 0, 4])), encode([2, 1, 0, 4]));
+        // The always-set bit 12 is kept.
+        assert_eq!(without_alpha(encode([3, 1, 2, 0])) & (1 << 12), 1 << 12);
+    }
 
     fn rr(size: u64, offset: u64, len: u64) -> (Option<(u64, u32)>, Option<Cut>) {
         let (range, cut) = raw_range(size, offset, len);

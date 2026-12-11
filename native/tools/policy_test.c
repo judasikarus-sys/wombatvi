@@ -45,6 +45,11 @@ int main(void) {
     EXPECT(check_text("crates/experimental-memory/native/a.pas", "begin end.\n") == 0,
            "experimental pascal");
     EXPECT(check_text("scripts/a.pas", "begin end.\n") != 0, "pascal outside the native tree");
+    EXPECT(check_text("scripts/a.ps1.asc",
+                      "-----BEGIN PGP SIGNATURE-----\n\niHUEABMIAB0WIQQ+tLmXBQwWjTm8n4HHLHQ7b9BWOgUCaxHhWAAKCRDHLHQ7b9BW\n"
+                      "=aq3I\n-----END PGP SIGNATURE-----\n") == 0,
+           "armored signature");
+    EXPECT(check("scripts/a.ps1.asc", "\x88\x75\x04\0\x13\x08\0\x1d", 8) != 0, "binary signature named .asc");
 
     /* rejects_game_like_files */
     EXPECT(check("assets/tex.dds", "DDS \x7c\0\0\0", 8) != 0, "dds");

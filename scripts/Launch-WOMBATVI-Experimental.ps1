@@ -2,7 +2,7 @@
 param(
     [string]$Game,
     [string]$CacheDir,
-    [ValidateSet('TILL', 'FRAN', 'FRÅN', 'On', 'Off')][string]$Backend = 'FRAN',
+    [ValidateSet('TILL', 'FRAN', 'FRÅN', 'On', 'Off')][string]$Backend = 'TILL',
     [ValidateSet('TILL', 'FRAN', 'FRÅN', 'On', 'Off')][string]$Preload = 'FRAN',
     [ValidateSet('TILL', 'FRAN', 'FRÅN', 'On', 'Off')][string]$PreloadCache = 'FRAN',
     [ValidateSet('1440', '3440', '1080to1440', '4k')][string]$Resolution = '1440',

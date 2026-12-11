@@ -31,11 +31,6 @@ pub(crate) fn watch_on()->bool {
     static ON:OnceLock<bool>=OnceLock::new();
     *ON.get_or_init(|| crate::switch::on("VICTORY_WATCH_NATIVE") && abi())
 }
-#[cfg(feature="native-texture-scheduler")]
-pub(crate) fn texture_on()->bool {
-    static ON:OnceLock<bool>=OnceLock::new();
-    *ON.get_or_init(|| crate::switch::on("VICTORY_TEXTURE_NATIVE") && abi())
-}
 thread_local! { static SCRATCH:std::cell::RefCell<Vec<Run>>=const{std::cell::RefCell::new(Vec::new())}; }
 pub(crate) fn copy_runs(a:&[u8],b:&[u8],out:&mut Vec<(usize,usize)>)->bool {
     if a.len()!=b.len() || !a.len().is_multiple_of(4) || a.len()<256 || a.len()>1024*1024 { return false; }

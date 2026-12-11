@@ -126,7 +126,9 @@ pub(super) fn decode<E>(
     decode: impl FnOnce(&mut [u8]) -> Result<(), E>,
 ) -> Result<(), E> {
     if file_source && let Some((cache, budget)) = ram() {
-        return decode_ram(cache, source, out, || wombatvi_gpu::texture_ram_budget(*budget, in_flight()), decode);
+        // P0.6: the cache's charged bytes go in, so the native budget does
+        // not count them against themselves (`native/ram_budget.h`).
+        return decode_ram(cache, source, out, || wombatvi_gpu::texture_ram_budget(*budget, cache.stats()[0], in_flight()), decode);
     }
     let Some(root) =
         root().filter(|_| (16..=256 * 1024).contains(&out.len()) && out.len().is_multiple_of(16))

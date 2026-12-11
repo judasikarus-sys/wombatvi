@@ -229,4 +229,59 @@ mod tests {
         s.add(265, 268);
         assert_eq!((s.count, s.busy, s.between), (4, 110, 60));
     }
+
+    /// P1 diagnostic preflight, on the card: real submissions through the
+    /// drawing queue, each wrapped in the span lists as `send` wraps them, are
+    /// stamped by the card and read back when their slot comes round again
+    /// (after [`super::SPANS`] submissions), and the frame line can be made.
+    /// Asserts only what holds for any card: every read pair counted, start
+    /// not after end, nothing absurd. Run alone:
+    /// `VICTORY_CARD_SPANS=1 cargo test --release -p wombatvi-gpu --lib --features diagnostics -- card_spans_are_read_back --ignored --nocapture --test-threads=1`.
+    #[test]
+    #[ignore = "wants VICTORY_CARD_SPANS=1, a card and a process of its own"]
+    fn card_spans_are_read_back_from_real_submissions() {
+        use windows::Win32::System::Threading::{INFINITE, WaitForSingleObject};
+        assert!(super::on(), "set VICTORY_CARD_SPANS=1 for this test");
+        let Some(host) = crate::host::host() else {
+            println!("card spans: no host device (SKIPPED, not passed)");
+            return;
+        };
+        let extra = 40usize;
+        for _ in 0..super::SPANS + extra {
+            let [front, behind] = host.span_lists().expect("span lists (see the 'no stamps around submissions' warning)");
+            let mut submitted = host.submitted.lock().unwrap_or_else(|e| e.into_inner());
+            super::super::wait_sent();
+            *submitted += 1;
+            // SAFETY: closed lists made by `make_spans`; the fence and event
+            // are the host's, under its lock, as in `stamps` tests.
+            unsafe {
+                host.queue.ExecuteCommandLists(&[Some(front), Some(behind)]);
+                host.queue.Signal(&host.fence, *submitted).unwrap();
+                host.fence.SetEventOnCompletion(*submitted, host.event).unwrap();
+                WaitForSingleObject(host.event, INFINITE);
+            }
+        }
+        let sums = {
+            let made = super::SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+            let spans = made.as_ref().and_then(|s| s.as_ref()).expect("spans made");
+            println!(
+                "card spans: {} read back, busy {} ticks, between {} ticks, longest {} ticks, {:.0} ticks/ms",
+                spans.sums.count, spans.sums.busy, spans.sums.between, spans.sums.longest, spans.ticks_per_ms
+            );
+            assert!(spans.ticks_per_ms > 0.0, "no timestamp frequency");
+            spans.sums
+        };
+        // The first `extra` slots came round again; each was a real pair.
+        assert!(sums.count >= extra as u64, "only {} of {extra} submissions read back", sums.count);
+        assert!(sums.last > 0, "no stamp written");
+        // Empty lists: each span far below a second on any card.
+        let made = super::SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        let per_ms = made.as_ref().and_then(|s| s.as_ref()).map_or(1.0, |s| s.ticks_per_ms);
+        drop(made);
+        assert!((sums.longest as f64) / per_ms < 1000.0, "a span of {} ticks", sums.longest);
+        // The frame line reads and resets the sums.
+        super::line(1.0);
+        let made = super::SPANS_MADE.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(made.as_ref().and_then(|s| s.as_ref()).map(|s| s.sums.count), Some(0), "line() did not reset");
+    }
 }

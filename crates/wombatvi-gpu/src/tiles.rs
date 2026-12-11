@@ -831,6 +831,22 @@ void look() {
                     options.TiledResourcesTier.0,
                     if messages.is_some() { "on" } else { "not installed" }
                 );
+                // TEXTURE.NUKE P0.7: which adapter and shader model ran it.
+                let mut model = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
+                let model = device
+                    .CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut model).cast(), size_of_val(&model) as u32)
+                    .ok()
+                    .map(|()| model.HighestShaderModel.0);
+                let name = windows::Win32::Graphics::Dxgi::CreateDXGIFactory1::<windows::Win32::Graphics::Dxgi::IDXGIFactory4>()
+                    .ok()
+                    .and_then(|f| f.EnumAdapterByLuid::<windows::Win32::Graphics::Dxgi::IDXGIAdapter1>(device.GetAdapterLuid()).ok())
+                    .and_then(|a| a.GetDesc1().ok())
+                    .map(|d| String::from_utf16_lossy(&d.Description).trim_end_matches('\0').to_string());
+                eprintln!(
+                    "adapter {}, highest shader model {} (asked up to 6.6)",
+                    name.as_deref().unwrap_or("unknown"),
+                    model.map_or_else(|| "unknown".to_string(), |m| format!("{}.{}", m >> 4, m & 15))
+                );
                 if options.TiledResourcesTier.0 < 2 {
                     return None;
                 }
@@ -1499,15 +1515,18 @@ void look() {
     }
 
     const BLOCK_LOOK: &str = r#"
-#define RS "DescriptorTable(SRV(t0)), UAV(u0), RootConstants(num32BitConstants = 3, b0)"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0), RootConstants(num32BitConstants = 4, b0)"
 Texture2D<float4> texels : register(t0);
 RWByteAddressBuffer words : register(u0);
-cbuffer Level : register(b0) { uint level; uint side; uint base; };
+cbuffer Level : register(b0) { uint level; uint side; uint base; uint signed_view; };
 [RootSignature(RS)]
 [numthreads(8, 8, 1)]
 void look(uint3 id : SV_DispatchThreadID) {
     if (id.x >= side || id.y >= side) return;
-    uint4 u = uint4(saturate(texels.Load(int3(id.xy, level))) * 255.0 + 0.5);
+    float4 t = texels.Load(int3(id.xy, level));
+    // UNORM: 0..1 as 0..255. SNORM: -1..1 as round(v * 127) + 128 (1..255),
+    // so the sign and the -128 -> -1.0 clamp are seen.
+    uint4 u = signed_view != 0 ? uint4(clamp(round(t * 127.0), -127.0, 127.0) + 128.0) : uint4(saturate(t) * 255.0 + 0.5);
     words.Store(base + (id.y * side + id.x) * 4, u.r | (u.g << 8) | (u.b << 16) | (u.a << 24));
 }
 "#;
@@ -1572,8 +1591,401 @@ void look(uint3 id : SV_DispatchThreadID) {
         ([end0(7), end0(21), end0(35), end0(49)], None)
     }
 
+    /// TEXTURE.NUKE P0.7: BC7 two-subset partitions (D3D11.3 19.5.10), as
+    /// 16-bit masks: bit i set puts texel i in subset 1.
+    const BC7_P2: [u16; 64] = [
+        0xCCCC, 0x8888, 0xEEEE, 0xECC8, 0xC880, 0xFEEC, 0xFEC8, 0xEC80, 0xC800, 0xFFEC, 0xFE80, 0xE800, 0xFFE8, 0xFF00, 0xFFF0, 0xF000,
+        0xF710, 0x008E, 0x7100, 0x08CE, 0x008C, 0x7310, 0x3100, 0x8CCE, 0x088C, 0x3110, 0x6666, 0x366C, 0x17E8, 0x0FF0, 0x718E, 0x399C,
+        0xAAAA, 0xF0F0, 0x5A5A, 0x33CC, 0x3C3C, 0x55AA, 0x9696, 0xA55A, 0x73CE, 0x13C8, 0x324C, 0x3BDC, 0x6996, 0xC33C, 0x9966, 0x0660,
+        0x0272, 0x04E4, 0x4E40, 0x2720, 0xC936, 0x936C, 0x39C6, 0x639C, 0x9336, 0x9CC6, 0x817E, 0xE718, 0xCCF0, 0x0FCC, 0x7744, 0xEE22,
+    ];
+    /// Three-subset partitions: texel i's subset is digit i.
+    const BC7_P3: [&str; 64] = [
+        "0011001102212222", "0001001122112221", "0000200122112211", "0222002200110111",
+        "0000000011221122", "0011001100220022", "0022002211111111", "0011001122112211",
+        "0000000011112222", "0000111111112222", "0000111122222222", "0012001200120012",
+        "0112011201120112", "0122012201220122", "0011011211221222", "0011200122002220",
+        "0001001101121122", "0111001120012200", "0000112211221122", "0022002200221111",
+        "0111011102220222", "0001000122212221", "0000001101220122", "0000110022102210",
+        "0122012200110000", "0012001211222222", "0110122112210110", "0000011012211221",
+        "0022110211020022", "0110011020022222", "0011012201220011", "0000200022112221",
+        "0000000211221222", "0222002200120011", "0011001200220222", "0120012001200120",
+        "0000111122220000", "0120120120120120", "0120201212010120", "0011220011220011",
+        "0011112222000011", "0101010122222222", "0000000021212121", "0022112200221122",
+        "0022001100220011", "0220122102201221", "0101222222220101", "0000212121212121",
+        "0101010101012222", "0222011102220111", "0002111200021112", "0000211221122112",
+        "0222011101110222", "0002111211120002", "0110011001102222", "0000000021122112",
+        "0110011022222222", "0022001100110022", "0022112211220022", "0000000000002112",
+        "0002000100020001", "0222122202221222", "0101222222222222", "0111201122012220",
+    ];
+    /// Anchor texels (`crates/experimental-memory/native/bc7_blocks.cpp`,
+    /// the public tables): subset 1 of two; subsets 1 and 2 of three.
+    const BC7_A2: [u8; 64] = [
+        15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 2, 8, 2, 2, 8, 8, 15, 2, 8, 2, 2, 8, 8, 2, 2,
+        15, 15, 6, 8, 2, 8, 15, 15, 2, 8, 2, 2, 2, 15, 15, 6, 6, 2, 6, 8, 15, 15, 2, 2, 15, 15, 15, 15, 15, 2, 2, 15,
+    ];
+    const BC7_A3A: [u8; 64] = [
+        3, 3, 15, 15, 8, 3, 15, 15, 8, 8, 6, 6, 6, 5, 3, 3, 3, 3, 8, 15, 3, 3, 6, 10, 5, 8, 8, 6, 8, 5, 15, 15,
+        8, 15, 3, 5, 6, 10, 8, 15, 15, 3, 15, 5, 15, 15, 15, 15, 3, 15, 5, 5, 5, 8, 5, 10, 5, 10, 8, 13, 15, 12, 3, 3,
+    ];
+    const BC7_A3B: [u8; 64] = [
+        15, 8, 8, 3, 15, 15, 3, 8, 15, 15, 15, 15, 15, 15, 15, 8, 15, 8, 15, 3, 15, 8, 15, 8, 3, 15, 6, 10, 15, 15, 10, 8,
+        15, 3, 15, 10, 10, 8, 9, 10, 6, 15, 8, 15, 3, 6, 6, 8, 15, 3, 15, 15, 15, 15, 15, 15, 15, 15, 15, 15, 3, 15, 15, 8,
+    ];
+
+    /// Which subset texel `i` of `partition` belongs to.
+    fn bc7_subset(subsets: usize, partition: usize, i: usize) -> usize {
+        match subsets {
+            1 => 0,
+            2 => usize::from(BC7_P2[partition] >> i & 1 == 1),
+            _ => usize::from(BC7_P3[partition].as_bytes()[i] - b'0'),
+        }
+    }
+
+    /// Whether texel `i` is an anchor (its index has one bit less).
+    fn bc7_anchor(subsets: usize, partition: usize, i: usize) -> bool {
+        i == 0
+            || match subsets {
+                2 => i == usize::from(BC7_A2[partition]),
+                3 => i == usize::from(BC7_A3A[partition]) || i == usize::from(BC7_A3B[partition]),
+                _ => false,
+            }
+    }
+
+    /// TEXTURE.NUKE P0.7: every BC7 mode by the format definition (D3D11.3
+    /// 19.5.10): mode from the lowest set bit (none: reserved, all 0);
+    /// partition, rotation, index selection; colour then alpha endpoints;
+    /// endpoint or shared p-bits; indices with anchors one bit shorter;
+    /// endpoints widened by bit replication; interpolation
+    /// ((64 - w) * e0 + w * e1 + 32) >> 6; channel rotation last. Exact:
+    /// the definition fixes the integer arithmetic.
+    fn bc7_texel(block: &[u8], x: usize, y: usize) -> ([u8; 4], Range) {
+        // (subsets, partition bits, rotation bits, index selection bits,
+        // colour bits, alpha bits, endpoint p-bits, shared p-bits, index
+        // bits, second index bits)
+        const MODES: [[u32; 10]; 8] = [
+            [3, 4, 0, 0, 4, 0, 1, 0, 3, 0],
+            [2, 6, 0, 0, 6, 0, 0, 1, 3, 0],
+            [3, 6, 0, 0, 5, 0, 0, 0, 2, 0],
+            [2, 6, 0, 0, 7, 0, 1, 0, 2, 0],
+            [1, 0, 2, 1, 5, 6, 0, 0, 2, 3],
+            [1, 0, 2, 0, 7, 8, 0, 0, 2, 2],
+            [1, 0, 0, 0, 7, 7, 1, 0, 4, 0],
+            [2, 6, 0, 0, 5, 5, 1, 0, 2, 0],
+        ];
+        const W2: [u32; 4] = [0, 21, 43, 64];
+        const W3: [u32; 8] = [0, 9, 18, 27, 37, 46, 55, 64];
+        const W4: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+        let v = u128::from_le_bytes(block.try_into().expect("16 bytes"));
+        let mode = v.trailing_zeros() as usize;
+        if mode >= 8 {
+            return ([0, 0, 0, 0], None);
+        }
+        let [ns, pb, rb, isb, cb, ab, epb, spb, ib, ib2] = MODES[mode];
+        let mut at = mode as u32 + 1;
+        let mut take = |n: u32| -> u32 {
+            let got = ((v >> at) & ((1u128 << n) - 1)) as u32;
+            at += n;
+            got
+        };
+        let partition = take(pb) as usize;
+        let rotation = take(rb);
+        let selection = take(isb);
+        let ns = ns as usize;
+        // endpoint[subset * 2 + k][channel]
+        let mut e = [[0u32; 4]; 6];
+        for c in 0..3 {
+            for end in e.iter_mut().take(ns * 2) {
+                end[c] = take(cb);
+            }
+        }
+        for end in e.iter_mut().take(ns * 2) {
+            end[3] = if ab > 0 { take(ab) } else { 255 };
+        }
+        let (mut cbits, mut abits) = (cb, ab);
+        if epb > 0 || spb > 0 {
+            let pbits: Vec<u32> = if epb > 0 { (0..ns * 2).map(|_| take(1)).collect() } else { (0..ns).flat_map(|_| { let p = take(1); [p, p] }).collect() };
+            for (end, p) in e.iter_mut().zip(&pbits) {
+                for c in 0..3 {
+                    end[c] = end[c] << 1 | p;
+                }
+                if ab > 0 {
+                    end[3] = end[3] << 1 | p;
+                }
+            }
+            cbits += 1;
+            if ab > 0 {
+                abits += 1;
+            }
+        }
+        let widen = |value: u32, bits: u32| (value << (8 - bits)) | (value >> (2 * bits - 8));
+        for end in e.iter_mut().take(ns * 2) {
+            for c in 0..3 {
+                end[c] = widen(end[c], cbits);
+            }
+            if ab > 0 {
+                end[3] = widen(end[3], abits);
+            }
+        }
+        let texel = y * 4 + x;
+        let mut index = [0u32; 2];
+        for i in 0..16 {
+            let n = ib - u32::from(bc7_anchor(ns, partition, i));
+            let got = take(n);
+            if i == texel {
+                index[0] = got;
+            }
+        }
+        if ib2 > 0 {
+            for i in 0..16 {
+                let n = ib2 - u32::from(i == 0);
+                let got = take(n);
+                if i == texel {
+                    index[1] = got;
+                }
+            }
+        }
+        assert_eq!(at, 128, "BC7 mode {mode} uses all 128 bits");
+        let weights = |bits: u32| -> &'static [u32] {
+            match bits {
+                2 => &W2,
+                3 => &W3,
+                _ => &W4,
+            }
+        };
+        let subset = bc7_subset(ns, partition, texel);
+        let (e0, e1) = (e[subset * 2], e[subset * 2 + 1]);
+        // Colour and alpha indices (mode 4's selection swaps them).
+        let ((ci, cbits_i), (ai, abits_i)) = match (ib2, selection) {
+            (0, _) => ((index[0], ib), (index[0], ib)),
+            (_, 0) => ((index[0], ib), (index[1], ib2)),
+            _ => ((index[1], ib2), (index[0], ib)),
+        };
+        let mix = |a: u32, b: u32, w: u32| ((64 - w) * a + w * b + 32) >> 6;
+        let cw = weights(cbits_i)[ci as usize];
+        let aw = weights(abits_i)[ai as usize];
+        let mut out = [mix(e0[0], e1[0], cw), mix(e0[1], e1[1], cw), mix(e0[2], e1[2], cw), mix(e0[3], e1[3], aw)];
+        match rotation {
+            1 => out.swap(0, 3),
+            2 => out.swap(1, 3),
+            3 => out.swap(2, 3),
+            _ => {}
+        }
+        (out.map(|c| c as u8), None)
+    }
+
+    /// The partition and anchor tables agree: every anchor lies in its own
+    /// subset (a check of the transcribed tables, before the card's).
+    #[test]
+    fn bc7_anchors_lie_in_their_subsets() {
+        for p in 0..64 {
+            assert_eq!(bc7_subset(2, p, usize::from(BC7_A2[p])), 1, "two subsets, partition {p}");
+            assert_eq!(bc7_subset(3, p, usize::from(BC7_A3A[p])), 1, "three subsets, partition {p}, subset 1");
+            assert_eq!(bc7_subset(3, p, usize::from(BC7_A3B[p])), 2, "three subsets, partition {p}, subset 2");
+            assert_eq!(bc7_subset(2, p, 0), 0, "texel 0 is in subset 0");
+            assert_eq!(bc7_subset(3, p, 0), 0, "texel 0 is in subset 0");
+            assert!(BC7_P3[p].len() == 16 && BC7_P3[p].bytes().all(|b| (b'0'..=b'2').contains(&b)), "partition {p}");
+        }
+    }
+
     fn rgba8_texel(texel: &[u8], _: usize, _: usize) -> ([u8; 4], Range) {
         ([texel[0], texel[1], texel[2], texel[3]], None)
+    }
+
+    /// TEXTURE.NUKE P0.7: B, G, R, A in memory; read as R, G, B, A.
+    fn bgra8_texel(texel: &[u8], _: usize, _: usize) -> ([u8; 4], Range) {
+        ([texel[2], texel[1], texel[0], texel[3]], None)
+    }
+
+    /// An n-bit UNORM field read by the shader (`saturate(v) * 255 + 0.5`):
+    /// exactly round(v * 255 / max) by the D3D conversion rule (never within
+    /// 0.01 of a half for 4, 5 or 6 bits), or the field widened to 8 bits by
+    /// repeating its bits, as the RTX 4070 does (seen: 5-bit 28 loads as 231,
+    /// not 230). Either is accepted, nothing between or beyond; the span is
+    /// `None` when both agree.
+    fn unorm(v: u16, bits: u32) -> (u8, Option<(u8, u8)>) {
+        let max = (1u32 << bits) - 1;
+        let exact = ((u32::from(v) * 255 * 2 + max) / (2 * max)) as u8;
+        let mut wide = 0u32;
+        let mut have = 0;
+        while have < 8 {
+            wide = wide << bits | u32::from(v);
+            have += bits;
+        }
+        let repeated = (wide >> (have - 8)) as u8;
+        (exact, (exact != repeated).then(|| (exact.min(repeated), exact.max(repeated))))
+    }
+
+    /// Fields (value, bits) in R, G, B, A order; `None` alpha: 1.
+    fn packed(fields: [(u16, u32); 3], alpha: Option<(u16, u32)>) -> ([u8; 4], Range) {
+        let [r, g, b] = fields.map(|(v, bits)| unorm(v, bits));
+        let a = alpha.map_or((255, None), |(v, bits)| unorm(v, bits));
+        let want = [r.0, g.0, b.0, a.0];
+        (want, ranges(want, [r.1, g.1, b.1, a.1]))
+    }
+
+    /// B5G6R5: blue bits 0-4, green 5-10, red 11-15; alpha 1.
+    fn b5g6r5_texel(texel: &[u8], _: usize, _: usize) -> ([u8; 4], Range) {
+        let v = u16::from_le_bytes([texel[0], texel[1]]);
+        packed([(v >> 11, 5), ((v >> 5) & 63, 6), (v & 31, 5)], None)
+    }
+
+    /// B5G5R5A1: blue 0-4, green 5-9, red 10-14, alpha bit 15.
+    fn b5g5r5a1_texel(texel: &[u8], _: usize, _: usize) -> ([u8; 4], Range) {
+        let v = u16::from_le_bytes([texel[0], texel[1]]);
+        packed([((v >> 10) & 31, 5), ((v >> 5) & 31, 5), (v & 31, 5)], Some((v >> 15, 1)))
+    }
+
+    /// B4G4R4A4: blue 0-3, green 4-7, red 8-11, alpha 12-15.
+    fn b4g4r4a4_texel(texel: &[u8], _: usize, _: usize) -> ([u8; 4], Range) {
+        let v = u16::from_le_bytes([texel[0], texel[1]]);
+        packed([((v >> 8) & 15, 4), ((v >> 4) & 15, 4), (v & 15, 4)], Some((v >> 12, 4)))
+    }
+
+    /// One BC4-style channel (8 bytes): its value, and its endpoint range
+    /// when it is an interpolant.
+    fn bc4_channel(block: &[u8], x: usize, y: usize) -> (u8, Option<(u8, u8)>) {
+        let (r0, r1) = (f32::from(block[0]), f32::from(block[1]));
+        let bits = u64::from_le_bytes([block[2], block[3], block[4], block[5], block[6], block[7], 0, 0]);
+        let s = ((bits >> (3 * (y * 4 + x))) & 7) as u8;
+        let span = Some((block[0].min(block[1]), block[0].max(block[1])));
+        match (s, block[0] > block[1]) {
+            (0, _) => (block[0], None),
+            (1, _) => (block[1], None),
+            (s, true) => (((r0 * f32::from(8 - s) + r1 * f32::from(s - 1)) / 7.0).round() as u8, span),
+            (6, false) => (0, None),
+            (7, false) => (255, None),
+            (s, false) => (((r0 * f32::from(6 - s) + r1 * f32::from(s - 1)) / 5.0).round() as u8, span),
+        }
+    }
+
+    /// TEXTURE.NUKE P0.7, SNORM8 by the format definition (D3D11.3 3.2.3.3):
+    /// the byte is two's complement; -128 and -127 both read as -1.0; v / 127
+    /// otherwise. Encoded as the fixture's shader writes it: round(v * 127) +
+    /// 128.
+    fn snorm8(b: u8) -> u8 {
+        (i16::from((b as i8).max(-127)) + 128) as u8
+    }
+
+    fn snorm_encoded(v: f32) -> u8 {
+        (v.round() as i16 + 128) as u8
+    }
+
+    fn rgba8_snorm_texel(texel: &[u8], _: usize, _: usize) -> ([u8; 4], Range) {
+        ([snorm8(texel[0]), snorm8(texel[1]), snorm8(texel[2]), snorm8(texel[3])], None)
+    }
+
+    /// A BC4 SNORM channel (D3D11.3 19.5.5): endpoints signed, -128 clamped
+    /// to -127; eight values when red_0 > red_1 (signed), else six with -1.0
+    /// and 1.0 as indices 6 and 7. When the raw endpoints are -127 and -128,
+    /// the raw comparison says eight values and the clamped one six; index 7
+    /// is then -1.0 or 1.0 by which the card compares, so it is allowed
+    /// either (the only ambiguity; counted as a range).
+    fn bc4_snorm_channel(block: &[u8], x: usize, y: usize) -> (u8, Option<(u8, u8)>) {
+        let (raw0, raw1) = (block[0] as i8, block[1] as i8);
+        let (e0, e1) = (f32::from(raw0.max(-127)), f32::from(raw1.max(-127)));
+        let bits = u64::from_le_bytes([block[2], block[3], block[4], block[5], block[6], block[7], 0, 0]);
+        let s = ((bits >> (3 * (y * 4 + x))) & 7) as u8;
+        let span = Some((snorm_encoded(e0.min(e1)), snorm_encoded(e0.max(e1))));
+        if raw0 == -127 && raw1 == -128 && s == 7 {
+            return (snorm_encoded(-127.0), Some((snorm_encoded(-127.0), snorm_encoded(127.0))));
+        }
+        match (s, raw0 > raw1) {
+            (0, _) => (snorm_encoded(e0), None),
+            (1, _) => (snorm_encoded(e1), None),
+            (s, true) => (snorm_encoded((e0 * f32::from(8 - s) + e1 * f32::from(s - 1)) / 7.0), span),
+            (6, false) => (snorm_encoded(-127.0), None),
+            (7, false) => (snorm_encoded(127.0), None),
+            (s, false) => (snorm_encoded((e0 * f32::from(6 - s) + e1 * f32::from(s - 1)) / 5.0), span),
+        }
+    }
+
+    /// BC4 SNORM: red; green and blue 0, alpha 1.
+    fn bc4_snorm_texel(block: &[u8], x: usize, y: usize) -> ([u8; 4], Range) {
+        let (r, span) = bc4_snorm_channel(block, x, y);
+        let want = [r, 128, 128, 255];
+        (want, ranges(want, [span, None, None, None]))
+    }
+
+    /// BC5 SNORM: two BC4 SNORM channels, red then green; blue 0, alpha 1.
+    fn bc5_snorm_texel(block: &[u8], x: usize, y: usize) -> ([u8; 4], Range) {
+        let (r, r_span) = bc4_snorm_channel(&block[..8], x, y);
+        let (g, g_span) = bc4_snorm_channel(&block[8..], x, y);
+        let want = [r, g, 128, 255];
+        (want, ranges(want, [r_span, g_span, None, None]))
+    }
+
+    /// Per-channel ranges: an exact channel's range is its own value.
+    fn ranges(want: [u8; 4], spans: [Option<(u8, u8)>; 4]) -> Range {
+        if spans.iter().all(Option::is_none) {
+            return None;
+        }
+        let lo = [0, 1, 2, 3].map(|c| spans[c].map_or(want[c], |s| s.0));
+        let hi = [0, 1, 2, 3].map(|c| spans[c].map_or(want[c], |s| s.1));
+        Some((lo, hi))
+    }
+
+    /// BC3: a BC4 alpha block, then a BC1 colour block always read with
+    /// four colours (the BC2/BC3 rule, whatever the endpoints' order).
+    fn bc3_texel(block: &[u8], x: usize, y: usize) -> ([u8; 4], Range) {
+        let (alpha, alpha_span) = bc4_channel(&block[..8], x, y);
+        let c = &block[8..];
+        let (a, b) = (rgb565(u16::from_le_bytes([c[0], c[1]])), rgb565(u16::from_le_bytes([c[2], c[3]])));
+        let selector = (u32::from_le_bytes([c[4], c[5], c[6], c[7]]) >> (2 * (y * 4 + x))) & 3;
+        let mix = |wa: f32, wb: f32| [0, 1, 2].map(|i| ((a[i] * wa + b[i] * wb) / 3.0).round() as u8);
+        let (rgb, interpolated) = match selector {
+            0 => (a.map(|v| v as u8), false),
+            1 => (b.map(|v| v as u8), false),
+            2 => (mix(2.0, 1.0), true),
+            _ => (mix(1.0, 2.0), true),
+        };
+        let span = |i: usize| interpolated.then(|| (a[i].min(b[i]) as u8, a[i].max(b[i]) as u8));
+        let want = [rgb[0], rgb[1], rgb[2], alpha];
+        (want, ranges(want, [span(0), span(1), span(2), alpha_span]))
+    }
+
+    /// BC5: two BC4 channels, red then green; blue 0, alpha 1.
+    fn bc5_texel(block: &[u8], x: usize, y: usize) -> ([u8; 4], Range) {
+        let (r, r_span) = bc4_channel(&block[..8], x, y);
+        let (g, g_span) = bc4_channel(&block[8..], x, y);
+        let want = [r, g, 0, 255];
+        (want, ranges(want, [r_span, g_span, None, None]))
+    }
+
+    /// TEXTURE.NUKE P0.7: BC2: sixteen explicit 4-bit alphas (texel k at
+    /// bits 4k, widened exactly: a * 17), then a BC1 colour block always
+    /// read with four colours.
+    fn bc2_texel(block: &[u8], x: usize, y: usize) -> ([u8; 4], Range) {
+        let k = y * 4 + x;
+        let alpha = (block[k / 2] >> (4 * (k % 2))) & 15;
+        let c = &block[8..];
+        let (a, b) = (rgb565(u16::from_le_bytes([c[0], c[1]])), rgb565(u16::from_le_bytes([c[2], c[3]])));
+        let selector = (u32::from_le_bytes([c[4], c[5], c[6], c[7]]) >> (2 * k)) & 3;
+        let mix = |wa: f32, wb: f32| [0, 1, 2].map(|i| ((a[i] * wa + b[i] * wb) / 3.0).round() as u8);
+        let (rgb, interpolated) = match selector {
+            0 => (a.map(|v| v as u8), false),
+            1 => (b.map(|v| v as u8), false),
+            2 => (mix(2.0, 1.0), true),
+            _ => (mix(1.0, 2.0), true),
+        };
+        let span = |i: usize| interpolated.then(|| (a[i].min(b[i]) as u8, a[i].max(b[i]) as u8));
+        let want = [rgb[0], rgb[1], rgb[2], alpha * 17];
+        (want, ranges(want, [span(0), span(1), span(2), None]))
+    }
+
+    /// TEXTURE.NUKE P0.7: an sRGB-encoded RGBA8 texel as the shader loads
+    /// it: colour channels decoded to linear (IEC 61966-2-1), quantized as
+    /// the load shader does; D3D allows the decode a small tolerance, so
+    /// one step either way is accepted. Alpha is linear and exact.
+    fn rgba8_srgb_texel(texel: &[u8], _: usize, _: usize) -> ([u8; 4], Range) {
+        let linear = |v: u8| {
+            let c = f64::from(v) / 255.0;
+            let l = if c <= 0.04045 { c / 12.92 } else { ((c + 0.055) / 1.055).powf(2.4) };
+            (l * 255.0 + 0.5).floor() as u8
+        };
+        let want = [linear(texel[0]), linear(texel[1]), linear(texel[2]), texel[3]];
+        let step = |v: u8| Some((v.saturating_sub(1), v.saturating_add(1)));
+        (want, ranges(want, [step(want[0]), step(want[1]), step(want[2]), None]))
     }
 
     /// The first byte where the level's own bytes of each row in
@@ -1660,6 +2072,126 @@ void look(uint3 id : SV_DispatchThreadID) {
         }
         cases.push(bc7);
         cases.push(rgba8);
+        // TEXTURE.NUKE P0.7: BC3 and BC5 from the production serializer
+        // (BC3: colour endpoints ep[0..6], alpha ep[6..8], alpha indices
+        // ix[0..16], colour ix[16..32]; BC5: red ep[0..2] ix[0..16], green
+        // ep[2..4] ix[16..32]), decoded by the format definitions above.
+        for (name, bc, format, texel) in [
+            ("BC3", 3u8, DXGI_FORMAT_BC3_UNORM, bc3_texel as Texel),
+            ("BC5", 5, DXGI_FORMAT_BC5_UNORM, bc5_texel as Texel),
+        ] {
+            let mut case = BlockCase { name, format, element_bytes: 16, block: 4, texel, levels: Vec::new() };
+            for level in 0..CASE_LEVELS {
+                let n = across(&case, level).pow(2);
+                let fields: Vec<([u8; 8], [u8; 32])> = (0..n)
+                    .map(|_| {
+                        let masks: [u32; 8] = if bc == 3 { [31, 63, 31, 31, 63, 31, 255, 255] } else { [255, 255, 255, 255, 0, 0, 0, 0] };
+                        let ep = masks.map(|mask| (xorshift(&mut seed) & mask) as u8);
+                        let mut ix = [0u8; 32];
+                        for (k, i) in ix.iter_mut().enumerate() {
+                            *i = (xorshift(&mut seed) & if bc == 3 && k >= 16 { 3 } else { 7 }) as u8;
+                        }
+                        (ep, ix)
+                    })
+                    .collect();
+                let mut packed = vec![0u8; n * 16];
+                wombatvi_formats::bcpack::serialize_fixture_blocks(bc, &fields, &mut packed).expect("the production serializer");
+                case.levels.push(packed);
+            }
+            cases.push(case);
+        }
+        // Uncompressed: every element random, every byte value.
+        for (name, format, element_bytes, texel) in [
+            ("BGRA8", DXGI_FORMAT_B8G8R8A8_UNORM, 4u32, bgra8_texel as Texel),
+            ("B5G6R5", DXGI_FORMAT_B5G6R5_UNORM, 2, b5g6r5_texel as Texel),
+            ("B5G5R5A1", DXGI_FORMAT_B5G5R5A1_UNORM, 2, b5g5r5a1_texel as Texel),
+            ("B4G4R4A4", DXGI_FORMAT_B4G4R4A4_UNORM, 2, b4g4r4a4_texel as Texel),
+            ("RGBA8 sRGB", DXGI_FORMAT_R8G8B8A8_UNORM_SRGB, 4, rgba8_srgb_texel as Texel),
+        ] {
+            let mut case = BlockCase { name, format, element_bytes, block: 1, texel, levels: Vec::new() };
+            for level in 0..CASE_LEVELS {
+                let n = across(&case, level).pow(2) * element_bytes as usize;
+                case.levels.push((0..n).map(|_| xorshift(&mut seed) as u8).collect());
+            }
+            cases.push(case);
+        }
+        // TEXTURE.NUKE P0.7: BC2, every byte random (explicit alpha, colour
+        // in four-colour mode whatever the endpoints' order).
+        let mut bc2 = BlockCase { name: "BC2", format: DXGI_FORMAT_BC2_UNORM, element_bytes: 16, block: 4, texel: bc2_texel, levels: Vec::new() };
+        for level in 0..CASE_LEVELS {
+            let n = across(&bc2, level).pow(2) * 16;
+            bc2.levels.push((0..n).map(|_| xorshift(&mut seed) as u8).collect());
+        }
+        cases.push(bc2);
+        // TEXTURE.NUKE P0.7: SNORM views. Every byte random; in the block
+        // formats every 5th block's first endpoint and every 7th block's
+        // second are -128 (0x80), and every 11th block has -127 and -128,
+        // so the clamp and the signed mode choice are always met.
+        let rgba8_snorm = BlockCase { name: "RGBA8 SNORM", format: DXGI_FORMAT_R8G8B8A8_SNORM, element_bytes: 4, block: 1, texel: rgba8_snorm_texel, levels: Vec::new() };
+        let bc4_snorm = BlockCase { name: "BC4 SNORM", format: DXGI_FORMAT_BC4_SNORM, element_bytes: 8, block: 4, texel: bc4_snorm_texel, levels: Vec::new() };
+        let bc5_snorm = BlockCase { name: "BC5 SNORM", format: DXGI_FORMAT_BC5_SNORM, element_bytes: 16, block: 4, texel: bc5_snorm_texel, levels: Vec::new() };
+        // TEXTURE.NUKE P0.7: BC7, every mode. Block k is mode k % 9 (8: the
+        // reserved mode, low byte 0); every other bit random.
+        let mut bc7_all = BlockCase { name: "BC7 all modes", format: DXGI_FORMAT_BC7_UNORM, element_bytes: 16, block: 4, texel: bc7_texel, levels: Vec::new() };
+        for level in 0..CASE_LEVELS {
+            let n = across(&bc7_all, level).pow(2);
+            let mut packed = Vec::with_capacity(n * 16);
+            for k in 0..n {
+                let mut v = (0..4).fold(0u128, |v, _| v << 32 | u128::from(xorshift(&mut seed)));
+                let mode = k % 9;
+                v &= !((1u128 << (mode.min(7) + 1)) - 1);
+                if mode < 8 {
+                    v |= 1 << mode;
+                } else {
+                    v &= !0xff;
+                }
+                packed.extend_from_slice(&v.to_le_bytes());
+            }
+            bc7_all.levels.push(packed);
+        }
+        cases.push(bc7_all);
+        // Every partition on the card: blocks alternate mode 1 (two subsets)
+        // and mode 2 (three), partition (k / 2) % 64, so each 64-block run
+        // pair covers all 128 table rows.
+        let mut bc7_parts = BlockCase { name: "BC7 every partition", format: DXGI_FORMAT_BC7_UNORM, element_bytes: 16, block: 4, texel: bc7_texel, levels: Vec::new() };
+        for level in 0..CASE_LEVELS {
+            let n = across(&bc7_parts, level).pow(2);
+            let mut packed = Vec::with_capacity(n * 16);
+            for k in 0..n {
+                let mut v = (0..4).fold(0u128, |v, _| v << 32 | u128::from(xorshift(&mut seed)));
+                let mode = 1 + k % 2;
+                v &= !((1u128 << (mode + 1 + 6)) - 1);
+                v |= 1 << mode | ((k / 2 % 64) as u128) << (mode + 1);
+                packed.extend_from_slice(&v.to_le_bytes());
+            }
+            bc7_parts.levels.push(packed);
+        }
+        cases.push(bc7_parts);
+        for mut case in [rgba8_snorm, bc4_snorm, bc5_snorm] {
+            for level in 0..CASE_LEVELS {
+                let elem = case.element_bytes as usize;
+                let n = across(&case, level).pow(2);
+                let mut bytes: Vec<u8> = (0..n * elem).map(|_| xorshift(&mut seed) as u8).collect();
+                if case.block == 4 {
+                    for (k, element) in bytes.chunks_mut(elem).enumerate() {
+                        for half in element.chunks_mut(8) {
+                            if k % 5 == 0 {
+                                half[0] = 0x80;
+                            }
+                            if k % 7 == 0 {
+                                half[1] = 0x80;
+                            }
+                            if k % 11 == 0 {
+                                half[0] = 0x81;
+                                half[1] = 0x80;
+                            }
+                        }
+                    }
+                }
+                case.levels.push(bytes);
+            }
+            cases.push(case);
+        }
         cases
     }
 
@@ -1695,7 +2227,25 @@ void look(uint3 id : SV_DispatchThreadID) {
             (root, pipeline)
         };
         let mut negative_done = false;
+        let mut skipped = Vec::new();
         for case in block_cases() {
+            // TEXTURE.NUKE P0.7: a format the adapter cannot load in a
+            // shader is SKIPPED (reported), never passed.
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: case.format, ..Default::default() };
+            // SAFETY: the structure the feature names, with its own size.
+            let queried = unsafe {
+                rig.device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut support).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+                )
+            };
+            let needed = D3D12_FORMAT_SUPPORT1_TEXTURE2D.0 | D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0 | D3D12_FORMAT_SUPPORT1_MIP.0;
+            if queried.is_err() || support.Support1.0 & needed != needed {
+                eprintln!("{}: SKIPPED (the adapter does not report 2D, mip and shader-load support)", case.name);
+                skipped.push(case.name);
+                continue;
+            }
             // S2: the title's tiled bytes.
             let layout = Layout::new(&Desc {
                 dimension: Dimension::Tex2d,
@@ -1731,7 +2281,9 @@ void look(uint3 id : SV_DispatchThreadID) {
                 }
                 #[cfg(feature = "hybrid-preload")]
                 {
-                    let plan = layout.cached_detile_plan(level as u32, 0, pitch).expect("a native detile plan");
+                    // P0.8: the production plan (Fortran lists, field-keyed cache).
+                    let engine = crate::texture::wtl::layout(&layout.desc).expect("the engine layout");
+                    let plan = crate::texture::plans::cached(&engine, level as u32, 0, pitch).expect("a native detile plan");
                     let mut planned = vec![0x5au8; pitch * rows];
                     assert!(plan.execute(&tiled, &mut planned), "{} level {level}: the native plan ran", case.name);
                     if let Some((at, got, want)) = first_wrong_byte(&planned, pitch, &case.levels[level], row) {
@@ -1740,6 +2292,7 @@ void look(uint3 id : SV_DispatchThreadID) {
                 }
             }
             // S5/S6: upload, whole read-back, every texel loaded.
+            let snorm = u32::from(matches!(case.format, DXGI_FORMAT_R8G8B8A8_SNORM | DXGI_FORMAT_BC4_SNORM | DXGI_FORMAT_BC5_SNORM));
             let heap = D3D12_HEAP_PROPERTIES {
                 Type: D3D12_HEAP_TYPE_DEFAULT,
                 ..Default::default()
@@ -1797,8 +2350,8 @@ void look(uint3 id : SV_DispatchThreadID) {
                     list.SetComputeRootUnorderedAccessView(1, words.GetGPUVirtualAddress());
                     for level in 0..CASE_LEVELS {
                         let side = CASE_SIDE >> level;
-                        let constants = [level, side, bases[level as usize]];
-                        list.SetComputeRoot32BitConstants(2, 3, constants.as_ptr().cast(), 0);
+                        let constants = [level, side, bases[level as usize], snorm];
+                        list.SetComputeRoot32BitConstants(2, 4, constants.as_ptr().cast(), 0);
                         list.Dispatch(side.div_ceil(8), side.div_ceil(8), 1);
                     }
                     list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
@@ -1850,7 +2403,9 @@ void look(uint3 id : SV_DispatchThreadID) {
                         None => d == 0,
                         Some((lo, hi)) => (0..4).all(|c| lo[c] <= got[c] && got[c] <= hi[c]),
                     };
-                    if want[3] != got[3] || !fits {
+                    // (Alpha is in the range: exact unless it is itself an
+                    // interpolant, as BC3's can be.)
+                    if !fits {
                         return Err(format!("{} level {level} texel ({x}, {y}): loaded {got:?}, the format gives {want:?} (element {element:02x?})", case.name));
                     }
                     Ok(())
@@ -1874,12 +2429,887 @@ void look(uint3 id : SV_DispatchThreadID) {
                 }
             }
             eprintln!(
-                "{}: {CASE_LEVELS} levels tiled, detiled{}, uploaded, read back byte-exact, every texel loaded (endpoints exact; {interpolated} interpolants between their endpoints, at most {worst} from the format's rounding)",
+                "{}: {CASE_LEVELS} levels tiled, detiled{}, uploaded, read back byte-exact, every texel loaded (exact values exact; {interpolated} texels within their allowed range (BC interpolants, or 4-6-bit fields widened by repeating bits), at most {worst} from the exact UNORM value)",
                 case.name,
                 if cfg!(feature = "hybrid-preload") { " (native plan and Rust walk)" } else { " (Rust walk)" }
             );
         }
         assert!(negative_done);
+        if !skipped.is_empty() {
+            eprintln!("SKIPPED formats (not passed): {skipped:?}");
+        }
+    }
+
+    const ARRAY_LOOK: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0), RootConstants(num32BitConstants = 5, b0)"
+Texture2DArray<float4> texels : register(t0);
+RWByteAddressBuffer words : register(u0);
+cbuffer Part : register(b0) { uint level; uint slice; uint width; uint height; uint base; };
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void look(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) return;
+    uint4 u = uint4(saturate(texels.Load(int4(id.xy, slice, level))) * 255.0 + 0.5);
+    words.Store(base + (id.y * width + id.x) * 4, u.r | (u.g << 8) | (u.b << 16) | (u.a << 24));
+}
+"#;
+
+    /// TEXTURE.NUKE P0.7: odd and non-power-of-two sizes, partial blocks in
+    /// small levels, padded rows and array slices, end to end: known
+    /// elements tiled (SW_64KB_S) per slice and level, detiled at the card's
+    /// own footprints (`GetCopyableFootprints`, every subresource), uploaded,
+    /// read back byte-exact (padding stripped), and every texel of every
+    /// slice and level loaded through a `Texture2DArray`. The tiled layout
+    /// is the production engine's; its addresses are checked against addrlib
+    /// elsewhere (`texture_layout_check`), not here.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn odd_sizes_and_array_slices_survive_upload_and_sampling() {
+        use wombatvi_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        struct Shape {
+            name: &'static str,
+            format: DXGI_FORMAT,
+            element_bytes: u32,
+            block: u32,
+            texel: Texel,
+            width: u32,
+            height: u32,
+            levels: u32,
+            slices: u32,
+        }
+        let shapes = [
+            Shape { name: "RGBA8 37x23", format: DXGI_FORMAT_R8G8B8A8_UNORM, element_bytes: 4, block: 1, texel: rgba8_texel, width: 37, height: 23, levels: 6, slices: 3 },
+            Shape { name: "B5G5R5A1 13x7", format: DXGI_FORMAT_B5G5R5A1_UNORM, element_bytes: 2, block: 1, texel: b5g5r5a1_texel, width: 13, height: 7, levels: 4, slices: 2 },
+            Shape { name: "BC1 44x12", format: DXGI_FORMAT_BC1_UNORM, element_bytes: 8, block: 4, texel: bc1_texel, width: 44, height: 12, levels: 3, slices: 3 },
+            Shape { name: "BC7 mode 6 52x20", format: DXGI_FORMAT_BC7_UNORM, element_bytes: 16, block: 4, texel: bc7_mode6_texel, width: 52, height: 20, levels: 4, slices: 2 },
+        ];
+        let mut rig = Rig::new(true, false).expect("hardware D3D12 fixture unavailable");
+        rig.step = "TEXTURE.NUKE odd sizes and array slices";
+        let cs = compile(ARRAY_LOOK, s!("look"), s!("cs_5_1")).expect("the load shader");
+        // SAFETY: plain object creation from the compiled shader.
+        let (root, pipeline): (ID3D12RootSignature, ID3D12PipelineState) = unsafe {
+            let root: ID3D12RootSignature = rig.device.CreateRootSignature(0, &cs[..]).expect("the root signature");
+            let pipeline = rig
+                .device
+                .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                    pRootSignature: std::mem::transmute_copy(&root),
+                    CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr().cast(), BytecodeLength: cs.len() },
+                    ..Default::default()
+                })
+                .expect("the load pipeline");
+            (root, pipeline)
+        };
+        let mut seed = 0x6c07_e5a1u32;
+        let mut negative_done = false;
+        for shape in shapes {
+            let w = |level: u32| (shape.width >> level).max(1);
+            let h = |level: u32| (shape.height >> level).max(1);
+            let across = |level: u32| w(level).div_ceil(shape.block) as usize;
+            let down = |level: u32| h(level).div_ceil(shape.block) as usize;
+            let elem = shape.element_bytes as usize;
+            let parts = (shape.levels * shape.slices) as usize;
+            // Known elements, subresource order (level fastest, as D3D12 counts).
+            let known: Vec<Vec<u8>> = (0..parts as u32)
+                .map(|i| {
+                    let level = i % shape.levels;
+                    let n = across(level) * down(level);
+                    if shape.format == DXGI_FORMAT_BC1_UNORM {
+                        let fields: Vec<([u8; 8], [u8; 32])> = (0..n)
+                            .map(|_| {
+                                let mut ep = [0u8; 8];
+                                for (e, mask) in ep.iter_mut().zip([31u32, 63, 31, 31, 63, 31]) {
+                                    *e = (xorshift(&mut seed) & mask) as u8;
+                                }
+                                let mut ix = [0u8; 32];
+                                for i in &mut ix[..16] {
+                                    *i = (xorshift(&mut seed) & 3) as u8;
+                                }
+                                (ep, ix)
+                            })
+                            .collect();
+                        let mut packed = vec![0u8; n * 8];
+                        wombatvi_formats::bcpack::serialize_fixture_blocks(1, &fields, &mut packed).expect("the production serializer");
+                        packed
+                    } else if shape.format == DXGI_FORMAT_BC7_UNORM {
+                        (0..n)
+                            .flat_map(|_| {
+                                let mut v: u128 = 0x40;
+                                for k in 0..8 {
+                                    v |= u128::from(xorshift(&mut seed) & 0x7f) << (7 + 7 * k);
+                                }
+                                v |= u128::from(xorshift(&mut seed) & 3) << 63;
+                                v.to_le_bytes()
+                            })
+                            .collect()
+                    } else {
+                        (0..n * elem).map(|_| xorshift(&mut seed) as u8).collect()
+                    }
+                })
+                .collect();
+            let layout = Layout::new(&Desc {
+                dimension: Dimension::Tex2d,
+                width: shape.width,
+                height: shape.height,
+                depth: shape.slices,
+                mips: shape.levels,
+                element_bytes: shape.element_bytes,
+                block: shape.block,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            })
+            .unwrap_or_else(|e| panic!("{}: no GFX10 layout ({e:?})", shape.name));
+            let mut tiled = vec![0u8; layout.size as usize];
+            for (i, packed) in known.iter().enumerate() {
+                let (level, slice) = (i as u32 % shape.levels, i as u32 / shape.levels);
+                layout.tile(&mut tiled, level, slice, packed, across(level) * elem, 0).expect("tiling the known elements");
+            }
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                Width: u64::from(shape.width),
+                Height: shape.height,
+                DepthOrArraySize: shape.slices as u16,
+                MipLevels: shape.levels as u16,
+                Format: shape.format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts];
+            let mut rows = vec![0u32; parts];
+            let mut total = 0u64;
+            // SAFETY: outputs for `parts` subresources.
+            unsafe {
+                rig.device.GetCopyableFootprints(&desc, 0, parts as u32, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total));
+            }
+            let mut staging = vec![0xa5u8; total as usize];
+            for i in 0..parts {
+                let (level, slice) = (i as u32 % shape.levels, i as u32 / shape.levels);
+                let (f, pitch) = (footprints[i], footprints[i].Footprint.RowPitch as usize);
+                assert_eq!(rows[i] as usize, down(level), "{}: the card's rows of subresource {i}", shape.name);
+                let len = (pitch * rows[i] as usize).min(staging.len() - f.Offset as usize);
+                let part = &mut staging[f.Offset as usize..][..len];
+                layout.detile(&tiled, level, slice, part, pitch, 0).expect("the Rust detile walk");
+                if let Some((at, got, want)) = first_wrong_byte(part, pitch, &known[i], across(level) * elem) {
+                    panic!("{} level {level} slice {slice}: staged byte {at} is {got:#04x}, the known value {want:#04x}", shape.name);
+                }
+                #[cfg(feature = "hybrid-preload")]
+                {
+                    // P0.8: the production plan (Fortran lists, field-keyed cache).
+                    let engine = crate::texture::wtl::layout(&layout.desc).expect("the engine layout");
+                    let plan = crate::texture::plans::cached(&engine, level, slice, pitch).expect("a native detile plan");
+                    let mut planned = vec![0x5au8; pitch * rows[i] as usize];
+                    assert!(plan.execute(&tiled, &mut planned), "{} level {level} slice {slice}: the native plan ran", shape.name);
+                    if let Some((at, got, want)) = first_wrong_byte(&planned, pitch, &known[i], across(level) * elem) {
+                        panic!("{} level {level} slice {slice}: native plan byte {at} is {got:#04x}, the known value {want:#04x}", shape.name);
+                    }
+                }
+            }
+            let bases: Vec<u32> = (0..parts as u32)
+                .scan(0u32, |at, i| {
+                    let here = *at;
+                    *at += w(i % shape.levels) * h(i % shape.levels) * 4;
+                    Some(here)
+                })
+                .collect();
+            let texel_bytes = u64::from(bases[parts - 1] + w(shape.levels - 1) * h(shape.levels - 1) * 4);
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let upload = rig.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, total);
+            let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, total);
+            let words = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, texel_bytes);
+            let seen = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, texel_bytes);
+            // SAFETY: plain object creation; the staging bytes fill the
+            // mapped upload buffer; the view's heap outlives the run.
+            let (texture, views) = unsafe {
+                let mut texture: Option<ID3D12Resource> = None;
+                rig.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)
+                    .expect("the texture");
+                let texture = texture.expect("the texture");
+                let mut data = std::ptr::null_mut();
+                upload.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)).unwrap();
+                std::slice::from_raw_parts_mut(data.cast::<u8>(), staging.len()).copy_from_slice(&staging);
+                upload.Unmap(0, None);
+                let views: ID3D12DescriptorHeap = rig
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .expect("a view heap");
+                rig.device.CreateShaderResourceView(&texture, None, views.GetCPUDescriptorHandleForHeapStart());
+                (texture, views)
+            };
+            rig.check("the array texture and its view made");
+            rig.run(|list| {
+                // SAFETY: an open list; every object outlives the run.
+                unsafe {
+                    for (i, f) in footprints.iter().enumerate() {
+                        list.CopyTextureRegion(&sub(&texture, i as u32), 0, 0, 0, &placed(&upload, *f), None);
+                    }
+                    list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    for (i, f) in footprints.iter().enumerate() {
+                        list.CopyTextureRegion(&placed(&back, *f), 0, 0, 0, &sub(&texture, i as u32), None);
+                    }
+                    list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                    list.SetDescriptorHeaps(&[Some(views.clone())]);
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&pipeline);
+                    list.SetComputeRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+                    list.SetComputeRootUnorderedAccessView(1, words.GetGPUVirtualAddress());
+                    for i in 0..parts as u32 {
+                        let level = i % shape.levels;
+                        let constants = [level, i / shape.levels, w(level), h(level), bases[i as usize]];
+                        list.SetComputeRoot32BitConstants(2, 5, constants.as_ptr().cast(), 0);
+                        list.Dispatch(w(level).div_ceil(8), h(level).div_ceil(8), 1);
+                    }
+                    list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyBufferRegion(&seen, 0, &words, 0, texel_bytes);
+                }
+            });
+            // SAFETY: read-back buffers the finished list copied into.
+            let (read, loaded) = unsafe {
+                let mut data = std::ptr::null_mut();
+                back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: total as usize }), Some(&mut data)).unwrap();
+                let read = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
+                back.Unmap(0, None);
+                seen.Map(0, Some(&D3D12_RANGE { Begin: 0, End: texel_bytes as usize }), Some(&mut data)).unwrap();
+                let loaded = std::slice::from_raw_parts(data.cast::<u8>(), texel_bytes as usize).to_vec();
+                seen.Unmap(0, None);
+                (read, loaded)
+            };
+            let mut ranged = 0usize;
+            for i in 0..parts {
+                let (level, slice) = (i as u32 % shape.levels, i as u32 / shape.levels);
+                let pitch = footprints[i].Footprint.RowPitch as usize;
+                let part = &read[footprints[i].Offset as usize..];
+                if let Some((at, got, want)) = first_wrong_byte(part, pitch, &known[i], across(level) * elem) {
+                    panic!("{} level {level} slice {slice}: read-back byte {at} is {got:#04x}, the known value {want:#04x}", shape.name);
+                }
+                let check = |x: usize, y: usize, got: [u8; 4]| -> Result<bool, String> {
+                    let (bx, by) = (x / shape.block as usize, y / shape.block as usize);
+                    let element = &known[i][(by * across(level) + bx) * elem..][..elem];
+                    let (want, range) = (shape.texel)(element, x % shape.block as usize, y % shape.block as usize);
+                    let fits = match range {
+                        None => want == got,
+                        Some((lo, hi)) => (0..4).all(|c| lo[c] <= got[c] && got[c] <= hi[c]),
+                    };
+                    if !fits {
+                        return Err(format!("{} level {level} slice {slice} texel ({x}, {y}): loaded {got:?}, the format gives {want:?} (element {element:02x?})", shape.name));
+                    }
+                    Ok(range.is_some())
+                };
+                let side = w(level) as usize;
+                for y in 0..h(level) as usize {
+                    for x in 0..side {
+                        let at = bases[i] as usize + (y * side + x) * 4;
+                        let got: [u8; 4] = loaded[at..at + 4].try_into().unwrap();
+                        ranged += usize::from(check(x, y, got).unwrap_or_else(|e| panic!("{e}")));
+                    }
+                }
+                if !negative_done && slice == 1 {
+                    // Negative control: a texel of slice 0 is not slice 1's.
+                    let other = bases[level as usize] as usize;
+                    let got: [u8; 4] = loaded[other..other + 4].try_into().unwrap();
+                    assert!(check(0, 0, got).is_err(), "{}: slice 0's texel passes as slice 1's", shape.name);
+                    negative_done = true;
+                }
+            }
+            eprintln!(
+                "{}: {} levels x {} slices tiled, detiled{}, uploaded at the card's footprints, read back byte-exact, every texel loaded ({ranged} within their allowed range)",
+                shape.name,
+                shape.levels,
+                shape.slices,
+                if cfg!(feature = "hybrid-preload") { " (native plan and Rust walk)" } else { " (Rust walk)" }
+            );
+        }
+        assert!(negative_done);
+    }
+
+    /// Loads (2D, 3D) or point-samples at texel centres (cube) every texel
+    /// of one plane: as 8-bit UNORM, or as the four half floats' bits.
+    const FLOAT_LOOK: &str = r#"
+#define RS "DescriptorTable(SRV(t0)), UAV(u0), RootConstants(num32BitConstants = 6, b0), StaticSampler(s0, filter = FILTER_MIN_MAG_MIP_POINT, addressU = TEXTURE_ADDRESS_CLAMP, addressV = TEXTURE_ADDRESS_CLAMP, addressW = TEXTURE_ADDRESS_CLAMP)"
+#if KIND == 0
+Texture2D<float4> texels : register(t0);
+#elif KIND == 1
+Texture3D<float4> texels : register(t0);
+#else
+TextureCube<float4> texels : register(t0);
+#endif
+SamplerState nearest : register(s0);
+RWByteAddressBuffer words : register(u0);
+cbuffer Plane : register(b0) { uint level; uint layer; uint width; uint height; uint base; uint halves; };
+[RootSignature(RS)]
+[numthreads(8, 8, 1)]
+void look(uint3 id : SV_DispatchThreadID) {
+    if (id.x >= width || id.y >= height) return;
+#if KIND == 0
+    float4 c = texels.Load(int3(id.xy, level));
+#elif KIND == 1
+    float4 c = texels.Load(int4(id.xy, layer, level));
+#else
+    // The direction through the centre of texel (x, y) of face `layer`
+    // (the D3D cube face selection, faces +X -X +Y -Y +Z -Z).
+    float u = 2.0 * (id.x + 0.5) / width - 1.0;
+    float v = 2.0 * (id.y + 0.5) / height - 1.0;
+    float3 d = layer == 0 ? float3(1, -v, -u)
+             : layer == 1 ? float3(-1, -v, u)
+             : layer == 2 ? float3(u, 1, v)
+             : layer == 3 ? float3(u, -1, -v)
+             : layer == 4 ? float3(u, -v, 1)
+             : float3(-u, -v, -1);
+    float4 c = texels.SampleLevel(nearest, d, level);
+#endif
+    uint at = base + (id.y * width + id.x) * 8;
+    if (halves != 0) {
+        uint4 h = f32tof16(c);
+        words.Store2(at, uint2(h.r | (h.g << 16), h.b | (h.a << 16)));
+    } else {
+        uint4 q = uint4(saturate(c) * 255.0 + 0.5);
+        words.Store2(at, uint2(q.r | (q.g << 8) | (q.b << 16) | (q.a << 24), 0));
+    }
+}
+"#;
+
+    /// BC6H 4-bit index weights.
+    const BC6H_WEIGHTS: [u32; 16] = [0, 4, 9, 13, 17, 21, 26, 30, 34, 38, 43, 47, 51, 55, 60, 64];
+
+    /// A random BC6H mode 11 block (one region, 10-bit endpoints, no
+    /// transform): mode 0b00011 in bits 0-4, endpoint 0 (R, G, B) in bits
+    /// 5-34, endpoint 1 in 35-64, a 3-bit anchor index then fifteen 4-bit.
+    fn bc6h_mode11_block(seed: &mut u32) -> [u8; 16] {
+        let mut v: u128 = 0x03;
+        for k in 0..6 {
+            v |= u128::from(xorshift(seed) & 0x3ff) << (5 + 10 * k);
+        }
+        let indices = (u128::from(xorshift(seed)) | u128::from(xorshift(seed)) << 32) & ((1u128 << 63) - 1);
+        v |= indices << 65;
+        v.to_le_bytes()
+    }
+
+    /// BC6H mode codes (modes 1-14), and their widths: modes 1 and 2 use two
+    /// bits, the rest five. Codes 19, 23, 27 and 31 are reserved.
+    const BC6H_CODE: [(u32, u32); 15] = [(0, 0), (0, 2), (1, 2), (2, 5), (6, 5), (10, 5), (14, 5), (18, 5), (22, 5), (26, 5), (30, 5), (3, 5), (7, 5), (11, 5), (15, 5)];
+    /// Bits of endpoint 0, then of the other endpoints' R, G, B.
+    const BC6H_BITS: [[u32; 4]; 15] = [
+        [0; 4], [10, 5, 5, 5], [7, 6, 6, 6], [11, 5, 4, 4], [11, 4, 5, 4], [11, 4, 4, 5], [9, 5, 5, 5], [8, 6, 5, 5],
+        [8, 5, 6, 5], [8, 5, 5, 6], [6, 6, 6, 6], [10, 10, 10, 10], [11, 9, 9, 9], [12, 8, 8, 8], [16, 4, 4, 4],
+    ];
+    /// The header after the mode bits (D3D11.3 19.5.9), as runs (channel,
+    /// endpoint, first bit, length); channel 3 is the partition. Adapted
+    /// from `wombatvi-formats` `bcpack.rs` `BC6_LAYOUT`, except that modes
+    /// 13 and 14 read endpoint 0's high bits highest first, as the D3D
+    /// definition stores them (the RTX 4070 refuses ascending order,
+    /// 2026-12-10). `BC6_LAYOUT` keeps them ascending as a BCPack record
+    /// convention: a round trip with the console encoder restores the
+    /// original bytes either way, so this is not evidence against it.
+    #[rustfmt::skip]
+    const BC6H_RUNS: [&[(u8, u8, u8, u8)]; 15] = [
+        &[],
+        &[(1,2,4,1),(2,2,4,1),(2,3,4,1),(0,0,0,10),(1,0,0,10),(2,0,0,10),(0,1,0,5),(1,3,4,1),(1,2,0,4),(1,1,0,5),(2,3,0,1),(1,3,0,4),(2,1,0,5),(2,3,1,1),(2,2,0,4),(0,2,0,5),(2,3,2,1),(0,3,0,5),(2,3,3,1),(3,0,0,5)],
+        &[(1,2,5,1),(1,3,4,1),(1,3,5,1),(0,0,0,7),(2,3,0,1),(2,3,1,1),(2,2,4,1),(1,0,0,7),(2,2,5,1),(2,3,2,1),(1,2,4,1),(2,0,0,7),(2,3,3,1),(2,3,5,1),(2,3,4,1),(0,1,0,6),(1,2,0,4),(1,1,0,6),(1,3,0,4),(2,1,0,6),(2,2,0,4),(0,2,0,6),(0,3,0,6),(3,0,0,5)],
+        &[(0,0,0,10),(1,0,0,10),(2,0,0,10),(0,1,0,5),(0,0,10,1),(1,2,0,4),(1,1,0,4),(1,0,10,1),(2,3,0,1),(1,3,0,4),(2,1,0,4),(2,0,10,1),(2,3,1,1),(2,2,0,4),(0,2,0,5),(2,3,2,1),(0,3,0,5),(2,3,3,1),(3,0,0,5)],
+        &[(0,0,0,10),(1,0,0,10),(2,0,0,10),(0,1,0,4),(0,0,10,1),(1,3,4,1),(1,2,0,4),(1,1,0,5),(1,0,10,1),(1,3,0,4),(2,1,0,4),(2,0,10,1),(2,3,1,1),(2,2,0,4),(0,2,0,4),(2,3,0,1),(2,3,2,1),(0,3,0,4),(1,2,4,1),(2,3,3,1),(3,0,0,5)],
+        &[(0,0,0,10),(1,0,0,10),(2,0,0,10),(0,1,0,4),(0,0,10,1),(2,2,4,1),(1,2,0,4),(1,1,0,4),(1,0,10,1),(2,3,0,1),(1,3,0,4),(2,1,0,5),(2,0,10,1),(2,2,0,4),(0,2,0,4),(2,3,1,1),(2,3,2,1),(0,3,0,4),(2,3,4,1),(2,3,3,1),(3,0,0,5)],
+        &[(0,0,0,9),(2,2,4,1),(1,0,0,9),(1,2,4,1),(2,0,0,9),(2,3,4,1),(0,1,0,5),(1,3,4,1),(1,2,0,4),(1,1,0,5),(2,3,0,1),(1,3,0,4),(2,1,0,5),(2,3,1,1),(2,2,0,4),(0,2,0,5),(2,3,2,1),(0,3,0,5),(2,3,3,1),(3,0,0,5)],
+        &[(0,0,0,8),(1,3,4,1),(2,2,4,1),(1,0,0,8),(2,3,2,1),(1,2,4,1),(2,0,0,8),(2,3,3,1),(2,3,4,1),(0,1,0,6),(1,2,0,4),(1,1,0,5),(2,3,0,1),(1,3,0,4),(2,1,0,5),(2,3,1,1),(2,2,0,4),(0,2,0,6),(0,3,0,6),(3,0,0,5)],
+        &[(0,0,0,8),(2,3,0,1),(2,2,4,1),(1,0,0,8),(1,2,5,1),(1,2,4,1),(2,0,0,8),(1,3,5,1),(2,3,4,1),(0,1,0,5),(1,3,4,1),(1,2,0,4),(1,1,0,6),(1,3,0,4),(2,1,0,5),(2,3,1,1),(2,2,0,4),(0,2,0,5),(2,3,2,1),(0,3,0,5),(2,3,3,1),(3,0,0,5)],
+        &[(0,0,0,8),(2,3,1,1),(2,2,4,1),(1,0,0,8),(2,2,5,1),(1,2,4,1),(2,0,0,8),(2,3,5,1),(2,3,4,1),(0,1,0,5),(1,3,4,1),(1,2,0,4),(1,1,0,5),(2,3,0,1),(1,3,0,4),(2,1,0,6),(2,2,0,4),(0,2,0,5),(2,3,2,1),(0,3,0,5),(2,3,3,1),(3,0,0,5)],
+        &[(0,0,0,6),(1,3,4,1),(2,3,0,1),(2,3,1,1),(2,2,4,1),(1,0,0,6),(1,2,5,1),(2,2,5,1),(2,3,2,1),(1,2,4,1),(2,0,0,6),(1,3,5,1),(2,3,3,1),(2,3,5,1),(2,3,4,1),(0,1,0,6),(1,2,0,4),(1,1,0,6),(1,3,0,4),(2,1,0,6),(2,2,0,4),(0,2,0,6),(0,3,0,6),(3,0,0,5)],
+        &[(0,0,0,10),(1,0,0,10),(2,0,0,10),(0,1,0,10),(1,1,0,10),(2,1,0,10)],
+        &[(0,0,0,10),(1,0,0,10),(2,0,0,10),(0,1,0,9),(0,0,10,1),(1,1,0,9),(1,0,10,1),(2,1,0,9),(2,0,10,1)],
+        &[(0,0,0,10),(1,0,0,10),(2,0,0,10),(0,1,0,8),(0,0,10,2),(1,1,0,8),(1,0,10,2),(2,1,0,8),(2,0,10,2)],
+        &[(0,0,0,10),(1,0,0,10),(2,0,0,10),(0,1,0,4),(0,0,10,6),(1,1,0,4),(1,0,10,6),(2,1,0,4),(2,0,10,6)],
+    ];
+
+    /// Whether D3D reads this run's bits highest first (endpoint 0's high
+    /// bits in modes 13 and 14).
+    fn bc6h_reversed(mode: usize, run: (u8, u8, u8, u8)) -> bool {
+        mode >= 13 && run.1 == 0 && run.2 == 10 && run.3 > 1
+    }
+
+    /// The mode (1-14) of a BC6H block; 0 for a reserved code.
+    fn bc6h_mode(v: u128) -> usize {
+        if v & 2 == 0 {
+            return 1 + (v & 1) as usize;
+        }
+        BC6H_CODE.iter().position(|&(code, width)| width == 5 && u128::from(code) == v & 0x1f).unwrap_or(0)
+    }
+
+    /// A random BC6H block of `mode` (1-14; 0: a reserved code), every
+    /// other bit random.
+    fn bc6h_block(seed: &mut u32, mode: usize) -> [u8; 16] {
+        let mut v = (0..4).fold(0u128, |v, _| v << 32 | u128::from(xorshift(seed)));
+        let (code, width) = if mode == 0 { (19 + 4 * (xorshift(seed) % 4), 5) } else { BC6H_CODE[mode] };
+        v = v & !((1u128 << width) - 1) | u128::from(code);
+        v.to_le_bytes()
+    }
+
+    /// Half-float bits in value order (for range checks of signed halves).
+    fn half_order(h: u16) -> u32 {
+        if h & 0x8000 != 0 { 0x8000 - u32::from(h & 0x7fff) } else { 0x8000 + u32::from(h) }
+    }
+
+    /// TEXTURE.NUKE P0.7: a texel of a BC6H block (UF16 or SF16), every mode,
+    /// by the format's definition (D3D11.3 19.5.9): endpoints from the
+    /// mode's layout; sign extension (signed format, or deltas); deltas
+    /// added to endpoint 0 and wrapped to its width; unquantize;
+    /// ((64 - w) * a + w * b + 32) >> 6; finish (UF16 times 31 / 64, SF16
+    /// times 31 / 32 with the sign apart). Returns half-float bits (the
+    /// definition's value, lowest, highest allowed), all exact (a zero's
+    /// sign aside: value order puts -0 and +0 together). Reserved codes
+    /// decode to 0 (alpha 1.0).
+    fn bc6h_texel(block: &[u8], x: usize, y: usize, signed: bool) -> ([u16; 4], [u16; 4], [u16; 4]) {
+        let v = u128::from_le_bytes(block.try_into().expect("16 bytes"));
+        let mode = bc6h_mode(v);
+        if mode == 0 {
+            let zero = [0, 0, 0, 0x3c00];
+            return (zero, zero, zero);
+        }
+        let mut at = BC6H_CODE[mode].1;
+        let mut e = [[0i32; 3]; 4];
+        let mut partition = 0usize;
+        for &run in BC6H_RUNS[mode] {
+            let (ch, ep, first, len) = (usize::from(run.0), usize::from(run.1), u32::from(run.2), u32::from(run.3));
+            let mut got = ((v >> at) & ((1u128 << len) - 1)) as u32;
+            if bc6h_reversed(mode, run) {
+                got = got.reverse_bits() >> (32 - len);
+            }
+            at += len;
+            if ch == 3 {
+                partition = got as usize;
+            } else {
+                e[ep][ch] |= (got << first) as i32;
+            }
+        }
+        let regions = if mode <= 10 { 2 } else { 1 };
+        assert_eq!(at, if regions == 2 { 82 } else { 65 }, "BC6H mode {mode} header");
+        let bits = BC6H_BITS[mode];
+        let transformed = mode != 10 && mode != 11;
+        let extend = |value: i32, n: u32| (value << (32 - n)) >> (32 - n);
+        for (k, end) in e.iter_mut().enumerate().take(regions * 2) {
+            for (c, value) in end.iter_mut().enumerate() {
+                let n = if k == 0 { bits[0] } else { bits[c + 1] };
+                if signed || (k > 0 && transformed) {
+                    *value = extend(*value, n);
+                }
+            }
+        }
+        if transformed {
+            for k in 1..regions * 2 {
+                for c in 0..3 {
+                    let sum = (e[0][c] + e[k][c]) & ((1 << bits[0]) - 1);
+                    e[k][c] = if signed { extend(sum, bits[0]) } else { sum };
+                }
+            }
+        }
+        let unquantize = |c: i32| -> i32 {
+            let n = bits[0] as i32;
+            if !signed {
+                if n >= 15 || c == 0 {
+                    c
+                } else if c == (1 << n) - 1 {
+                    0xffff
+                } else {
+                    ((c << 16) + 0x8000) >> n
+                }
+            } else if n >= 16 {
+                c
+            } else {
+                let magnitude = c.abs();
+                let u = if magnitude == 0 {
+                    0
+                } else if magnitude >= (1 << (n - 1)) - 1 {
+                    0x7fff
+                } else {
+                    ((magnitude << 15) + 0x4000) >> (n - 1)
+                };
+                if c < 0 { -u } else { u }
+            }
+        };
+        let finish = |c: i32| -> u16 {
+            if !signed {
+                ((c * 31) >> 6) as u16
+            } else if c < 0 {
+                0x8000 | (((-c) * 31) >> 5) as u16
+            } else {
+                ((c * 31) >> 5) as u16
+            }
+        };
+        let texel = y * 4 + x;
+        let subset = if regions == 2 { bc7_subset(2, partition, texel) } else { 0 };
+        let ib = if regions == 2 { 3 } else { 4 };
+        let mut index = 0u32;
+        for i in 0..16 {
+            let anchor = i == 0 || (regions == 2 && i == usize::from(BC7_A2[partition]));
+            let n = ib - u32::from(anchor);
+            if i == texel {
+                index = ((v >> at) & ((1u128 << n) - 1)) as u32;
+            }
+            at += n;
+        }
+        assert_eq!(at, 128, "BC6H mode {mode} indices");
+        let w = if ib == 3 { [0, 9, 18, 27, 37, 46, 55, 64][index as usize] } else { BC6H_WEIGHTS[index as usize] as i32 };
+        let (mut want, mut lo, mut hi) = ([0x3c00u16; 4], [0x3c00u16; 4], [0x3c00u16; 4]);
+        for c in 0..3 {
+            let (a, b) = (unquantize(e[subset * 2][c]), unquantize(e[subset * 2 + 1][c]));
+            want[c] = finish(((64 - w) * a + w * b + 32) >> 6);
+            // Exact: the RTX 4070 matched the definition for every texel
+            // of every mode, UF16 and SF16 (2026-12-10).
+            (lo[c], hi[c]) = (want[c], want[c]);
+        }
+        (want, lo, hi)
+    }
+
+    /// TEXTURE.NUKE P0.7: BC6H (UF16, mode 11), a cube (6 faces) and a 3D
+    /// texture (odd sizes, every depth slice of every level), end to end:
+    /// known elements tiled (SW_64KB_S, when the production layout engine
+    /// supports the shape; otherwise staged linear and reported), detiled
+    /// at the card's footprints, uploaded, read back byte-exact (padding
+    /// stripped, every depth slice), and every texel loaded (2D, 3D) or
+    /// point-sampled at its centre through a `TextureCube` view. BC6H
+    /// comes back as half floats, compared by bits. Negative controls: a
+    /// neighbouring face's or depth slice's texel is refused, and so is a
+    /// BC6H texel with its alpha's bits changed.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn bc6h_cube_and_volume_textures_survive_upload_and_sampling() {
+        use wombatvi_formats::texture::{Desc, Dimension, Layout, Swizzle};
+        #[derive(Clone, Copy, PartialEq)]
+        enum Kind {
+            Plain = 0,
+            Volume = 1,
+            Cube = 2,
+        }
+        struct Shape {
+            name: &'static str,
+            format: DXGI_FORMAT,
+            kind: Kind,
+            width: u32,
+            height: u32,
+            /// Depth (volume), else 1; a cube has 6 faces.
+            depth: u32,
+            levels: u32,
+            element_bytes: u32,
+            block: u32,
+            halves: bool,
+            /// BC6H blocks: 0 none, 1 mode 11 only, 2 every mode and a reserved code.
+            bc6: u8,
+        }
+        let shapes = [
+            Shape { name: "BC6H UF16 mode 11 40x24", format: DXGI_FORMAT_BC6H_UF16, kind: Kind::Plain, width: 40, height: 24, depth: 1, levels: 4, element_bytes: 16, block: 4, halves: true, bc6: 1 },
+            Shape { name: "BC6H UF16 all modes 128x64", format: DXGI_FORMAT_BC6H_UF16, kind: Kind::Plain, width: 128, height: 64, depth: 1, levels: 4, element_bytes: 16, block: 4, halves: true, bc6: 2 },
+            Shape { name: "BC6H SF16 all modes 128x64", format: DXGI_FORMAT_BC6H_SF16, kind: Kind::Plain, width: 128, height: 64, depth: 1, levels: 4, element_bytes: 16, block: 4, halves: true, bc6: 2 },
+            Shape { name: "RGBA8 cube 16x16", format: DXGI_FORMAT_R8G8B8A8_UNORM, kind: Kind::Cube, width: 16, height: 16, depth: 1, levels: 3, element_bytes: 4, block: 1, halves: false, bc6: 0 },
+            Shape { name: "BC1 cube 32x32", format: DXGI_FORMAT_BC1_UNORM, kind: Kind::Cube, width: 32, height: 32, depth: 1, levels: 3, element_bytes: 8, block: 4, halves: false, bc6: 0 },
+            Shape { name: "RGBA8 volume 13x9x5", format: DXGI_FORMAT_R8G8B8A8_UNORM, kind: Kind::Volume, width: 13, height: 9, depth: 5, levels: 3, element_bytes: 4, block: 1, halves: false, bc6: 0 },
+        ];
+        let mut rig = Rig::new(true, false).expect("hardware D3D12 fixture unavailable");
+        rig.step = "TEXTURE.NUKE BC6H, cube and volume textures";
+        let mut seed = 0x1b6c_3e95u32;
+        let (mut negative_planes, mut negative_bits) = (0usize, false);
+        let mut skipped = Vec::new();
+        for shape in shapes {
+            let w = |level: u32| (shape.width >> level).max(1);
+            let h = |level: u32| (shape.height >> level).max(1);
+            let d = |level: u32| if shape.kind == Kind::Volume { (shape.depth >> level).max(1) } else { 1 };
+            let across = |level: u32| w(level).div_ceil(shape.block) as usize;
+            let down = |level: u32| h(level).div_ceil(shape.block) as usize;
+            let elem = shape.element_bytes as usize;
+            let layers = if shape.kind == Kind::Cube { 6 } else { 1 };
+            let parts = (shape.levels * layers) as usize;
+            // TEXTURE.NUKE P0.7: unsupported on the adapter = SKIPPED.
+            let mut support = D3D12_FEATURE_DATA_FORMAT_SUPPORT { Format: shape.format, ..Default::default() };
+            // SAFETY: the structure the feature names, with its own size.
+            let queried = unsafe {
+                rig.device.CheckFeatureSupport(
+                    D3D12_FEATURE_FORMAT_SUPPORT,
+                    (&raw mut support).cast(),
+                    std::mem::size_of::<D3D12_FEATURE_DATA_FORMAT_SUPPORT>() as u32,
+                )
+            };
+            let needed = D3D12_FORMAT_SUPPORT1_MIP.0
+                | match shape.kind {
+                    Kind::Plain => D3D12_FORMAT_SUPPORT1_TEXTURE2D.0 | D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0,
+                    Kind::Volume => D3D12_FORMAT_SUPPORT1_TEXTURE3D.0 | D3D12_FORMAT_SUPPORT1_SHADER_LOAD.0,
+                    Kind::Cube => D3D12_FORMAT_SUPPORT1_TEXTURECUBE.0 | D3D12_FORMAT_SUPPORT1_SHADER_SAMPLE.0,
+                };
+            if queried.is_err() || support.Support1.0 & needed != needed {
+                eprintln!("{}: SKIPPED (the adapter does not report the dimension, mip and shader support)", shape.name);
+                skipped.push(shape.name);
+                continue;
+            }
+            // Known elements per subresource (level fastest), volume
+            // levels with all their depth slices, packed.
+            let known: Vec<Vec<u8>> = (0..parts as u32)
+                .map(|i| {
+                    let level = i % shape.levels;
+                    let n = across(level) * down(level) * d(level) as usize;
+                    if shape.bc6 == 1 {
+                        (0..n).flat_map(|_| bc6h_mode11_block(&mut seed)).collect()
+                    } else if shape.bc6 == 2 {
+                        (0..n).flat_map(|k| bc6h_block(&mut seed, k % 15)).collect()
+                    } else {
+                        (0..n * elem).map(|_| xorshift(&mut seed) as u8).collect()
+                    }
+                })
+                .collect();
+            let desc = D3D12_RESOURCE_DESC {
+                Dimension: if shape.kind == Kind::Volume { D3D12_RESOURCE_DIMENSION_TEXTURE3D } else { D3D12_RESOURCE_DIMENSION_TEXTURE2D },
+                Width: u64::from(shape.width),
+                Height: shape.height,
+                DepthOrArraySize: if shape.kind == Kind::Volume { shape.depth as u16 } else { layers as u16 },
+                MipLevels: shape.levels as u16,
+                Format: shape.format,
+                SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                ..Default::default()
+            };
+            let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts];
+            let mut rows = vec![0u32; parts];
+            let mut total = 0u64;
+            // SAFETY: outputs for `parts` subresources.
+            unsafe {
+                rig.device.GetCopyableFootprints(&desc, 0, parts as u32, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total));
+            }
+            // S2 -> S3/S4: tiled by the production layout engine and detiled
+            // at the card's pitches, when it supports the shape.
+            let layout = Layout::new(&Desc {
+                dimension: if shape.kind == Kind::Volume { Dimension::Tex3d } else { Dimension::Tex2d },
+                width: shape.width,
+                height: shape.height,
+                depth: if shape.kind == Kind::Volume { shape.depth } else { layers },
+                mips: shape.levels,
+                element_bytes: shape.element_bytes,
+                block: shape.block,
+                samples: 1,
+                swizzle: Swizzle::SW_64KB_S,
+            });
+            let mut tiled = layout.as_ref().ok().map(|l| vec![0u8; l.size as usize]);
+            let mut tiling = String::from("tiled SW_64KB_S and detiled (Rust walk)");
+            if let (Ok(l), Some(t)) = (&layout, tiled.as_mut()) {
+                for (i, packed) in known.iter().enumerate() {
+                    let (level, layer) = (i as u32 % shape.levels, i as u32 / shape.levels);
+                    let row = across(level) * elem;
+                    if let Err(e) = l.tile(t, level, layer, packed, row, row * down(level)) {
+                        tiling = format!("staged linear: tiling SKIPPED, the layout engine refused level {level} ({e:?})");
+                        break;
+                    }
+                }
+            } else if let Err(e) = &layout {
+                tiling = format!("staged linear: tiling SKIPPED, no layout ({e:?})");
+            }
+            let tiled_ok = tiling.starts_with("tiled");
+            let mut staging = vec![0xa5u8; total as usize];
+            for i in 0..parts {
+                let level = i as u32 % shape.levels;
+                let layer = i as u32 / shape.levels;
+                let (f, pitch) = (footprints[i], footprints[i].Footprint.RowPitch as usize);
+                assert_eq!(rows[i] as usize, down(level), "{}: the card's rows of subresource {i}", shape.name);
+                assert_eq!(f.Footprint.Depth, d(level), "{}: the card's depth of subresource {i}", shape.name);
+                let (row, slice_bytes, slice_pitch) = (across(level) * elem, across(level) * elem * down(level), pitch * down(level));
+                let len = (slice_pitch * d(level) as usize).min(staging.len() - f.Offset as usize);
+                let part = &mut staging[f.Offset as usize..][..len];
+                match (&layout, &tiled) {
+                    (Ok(l), Some(t)) if tiled_ok => l.detile(t, level, layer, part, pitch, slice_pitch).expect("the Rust detile walk"),
+                    _ => {
+                        for z in 0..d(level) as usize {
+                            for r in 0..down(level) {
+                                part[z * slice_pitch + r * pitch..][..row].copy_from_slice(&known[i][z * slice_bytes + r * row..][..row]);
+                            }
+                        }
+                    }
+                }
+                for z in 0..d(level) as usize {
+                    if let Some((at, got, want)) = first_wrong_byte(&part[z * slice_pitch..], pitch, &known[i][z * slice_bytes..][..slice_bytes], row) {
+                        panic!("{} level {level} layer {layer} depth {z}: staged byte {at} is {got:#04x}, the known value {want:#04x}", shape.name);
+                    }
+                }
+            }
+            // The planes the shader writes: (subresource, level, layer or
+            // depth slice, base byte), 8 bytes a texel.
+            let mut planes = Vec::new();
+            let mut texel_bytes = 0u32;
+            for i in 0..parts {
+                let level = i as u32 % shape.levels;
+                for z in 0..d(level) {
+                    let layer = if shape.kind == Kind::Volume { z } else { i as u32 / shape.levels };
+                    planes.push((i, level, layer, texel_bytes));
+                    texel_bytes += w(level) * h(level) * 8;
+                }
+            }
+            let source = format!("#define KIND {}\n{FLOAT_LOOK}", shape.kind as u32);
+            let cs = compile(&source, s!("look"), s!("cs_5_1")).expect("the load shader");
+            let heap = D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() };
+            let upload = rig.buffer(D3D12_HEAP_TYPE_UPLOAD, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_GENERIC_READ, total);
+            let back = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, total);
+            let words = rig.buffer(D3D12_HEAP_TYPE_DEFAULT, D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, u64::from(texel_bytes));
+            let seen = rig.buffer(D3D12_HEAP_TYPE_READBACK, D3D12_RESOURCE_FLAG_NONE, D3D12_RESOURCE_STATE_COPY_DEST, u64::from(texel_bytes));
+            // SAFETY: plain object creation from the compiled shader; the
+            // staging bytes fill the mapped upload buffer; the view's heap
+            // outlives the run.
+            let (root, pipeline, texture, views) = unsafe {
+                let root: ID3D12RootSignature = rig.device.CreateRootSignature(0, &cs[..]).expect("the root signature");
+                let pipeline: ID3D12PipelineState = rig
+                    .device
+                    .CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                        pRootSignature: std::mem::transmute_copy(&root),
+                        CS: D3D12_SHADER_BYTECODE { pShaderBytecode: cs.as_ptr().cast(), BytecodeLength: cs.len() },
+                        ..Default::default()
+                    })
+                    .expect("the load pipeline");
+                let mut texture: Option<ID3D12Resource> = None;
+                rig.device
+                    .CreateCommittedResource(&heap, D3D12_HEAP_FLAG_NONE, &desc, D3D12_RESOURCE_STATE_COPY_DEST, None, &mut texture)
+                    .expect("the texture");
+                let texture = texture.expect("the texture");
+                let mut data = std::ptr::null_mut();
+                upload.Map(0, Some(&D3D12_RANGE { Begin: 0, End: 0 }), Some(&mut data)).unwrap();
+                std::slice::from_raw_parts_mut(data.cast::<u8>(), staging.len()).copy_from_slice(&staging);
+                upload.Unmap(0, None);
+                let views: ID3D12DescriptorHeap = rig
+                    .device
+                    .CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
+                        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+                        NumDescriptors: 1,
+                        Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
+                        NodeMask: 0,
+                    })
+                    .expect("a view heap");
+                if shape.kind == Kind::Cube {
+                    let view = D3D12_SHADER_RESOURCE_VIEW_DESC {
+                        Format: shape.format,
+                        ViewDimension: D3D12_SRV_DIMENSION_TEXTURECUBE,
+                        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+                        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+                            TextureCube: D3D12_TEXCUBE_SRV { MostDetailedMip: 0, MipLevels: shape.levels, ResourceMinLODClamp: 0.0 },
+                        },
+                    };
+                    rig.device.CreateShaderResourceView(&texture, Some(&view), views.GetCPUDescriptorHandleForHeapStart());
+                } else {
+                    rig.device.CreateShaderResourceView(&texture, None, views.GetCPUDescriptorHandleForHeapStart());
+                }
+                (root, pipeline, texture, views)
+            };
+            rig.check("the texture and its view made");
+            rig.run(|list| {
+                // SAFETY: an open list; every object outlives the run.
+                unsafe {
+                    for (i, f) in footprints.iter().enumerate() {
+                        list.CopyTextureRegion(&sub(&texture, i as u32), 0, 0, 0, &placed(&upload, *f), None);
+                    }
+                    list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_DEST, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    for (i, f) in footprints.iter().enumerate() {
+                        list.CopyTextureRegion(&placed(&back, *f), 0, 0, 0, &sub(&texture, i as u32), None);
+                    }
+                    list.ResourceBarrier(&[transition(&texture, D3D12_RESOURCE_STATE_COPY_SOURCE, D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE)]);
+                    list.SetDescriptorHeaps(&[Some(views.clone())]);
+                    list.SetComputeRootSignature(&root);
+                    list.SetPipelineState(&pipeline);
+                    list.SetComputeRootDescriptorTable(0, views.GetGPUDescriptorHandleForHeapStart());
+                    list.SetComputeRootUnorderedAccessView(1, words.GetGPUVirtualAddress());
+                    for &(_, level, layer, base) in &planes {
+                        let constants = [level, layer, w(level), h(level), base, u32::from(shape.halves)];
+                        list.SetComputeRoot32BitConstants(2, 6, constants.as_ptr().cast(), 0);
+                        list.Dispatch(w(level).div_ceil(8), h(level).div_ceil(8), 1);
+                    }
+                    list.ResourceBarrier(&[transition(&words, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+                    list.CopyBufferRegion(&seen, 0, &words, 0, u64::from(texel_bytes));
+                }
+            });
+            // SAFETY: read-back buffers the finished list copied into.
+            let (read, loaded) = unsafe {
+                let mut data = std::ptr::null_mut();
+                back.Map(0, Some(&D3D12_RANGE { Begin: 0, End: total as usize }), Some(&mut data)).unwrap();
+                let read = std::slice::from_raw_parts(data.cast::<u8>(), total as usize).to_vec();
+                back.Unmap(0, None);
+                seen.Map(0, Some(&D3D12_RANGE { Begin: 0, End: texel_bytes as usize }), Some(&mut data)).unwrap();
+                let loaded = std::slice::from_raw_parts(data.cast::<u8>(), texel_bytes as usize).to_vec();
+                seen.Unmap(0, None);
+                (read, loaded)
+            };
+            // S5: every subresource and depth slice read back byte-exact.
+            for i in 0..parts {
+                let level = i as u32 % shape.levels;
+                let pitch = footprints[i].Footprint.RowPitch as usize;
+                let (row, slice_bytes, slice_pitch) = (across(level) * elem, across(level) * elem * down(level), pitch * down(level));
+                for z in 0..d(level) as usize {
+                    let part = &read[footprints[i].Offset as usize + z * slice_pitch..];
+                    if let Some((at, got, want)) = first_wrong_byte(part, pitch, &known[i][z * slice_bytes..][..slice_bytes], row) {
+                        panic!("{} subresource {i} depth {z}: read-back byte {at} is {got:#04x}, the known value {want:#04x}", shape.name);
+                    }
+                }
+            }
+            // S6: every texel, by the format's definition.
+            let expect = |i: usize, z: usize, level: u32, x: usize, y: usize| -> ([u16; 4], [u16; 4], [u16; 4]) {
+                let (bx, by) = (x / shape.block as usize, y / shape.block as usize);
+                let at = (z * across(level) * down(level) + by * across(level) + bx) * elem;
+                let element = &known[i][at..][..elem];
+                let (bxi, byi) = (x % shape.block as usize, y % shape.block as usize);
+                if shape.halves {
+                    return bc6h_texel(element, bxi, byi, shape.format == DXGI_FORMAT_BC6H_SF16);
+                }
+                let (want, range) = if shape.format == DXGI_FORMAT_BC1_UNORM { bc1_texel(element, bxi, byi) } else { rgba8_texel(element, bxi, byi) };
+                let (lo, hi) = range.unwrap_or((want, want));
+                (want.map(u16::from), lo.map(u16::from), hi.map(u16::from))
+            };
+            let texel = |base: u32, level: u32, x: usize, y: usize| -> [u16; 4] {
+                let at = base as usize + (y * w(level) as usize + x) * 8;
+                let (a, b) = (u32::from_le_bytes(loaded[at..at + 4].try_into().unwrap()), u32::from_le_bytes(loaded[at + 4..at + 8].try_into().unwrap()));
+                if shape.halves {
+                    [a as u16, (a >> 16) as u16, b as u16, (b >> 16) as u16]
+                } else {
+                    a.to_le_bytes().map(u16::from)
+                }
+            };
+            let order = |h: u16| if shape.halves { half_order(h) } else { u32::from(h) };
+            let fits = |got: [u16; 4], lo: [u16; 4], hi: [u16; 4]| (0..4).all(|c| order(lo[c]) <= order(got[c]) && order(got[c]) <= order(hi[c]));
+            let (mut ranged, mut off_formula) = (0usize, 0usize);
+            for &(i, level, layer, base) in &planes {
+                let z = if shape.kind == Kind::Volume { layer as usize } else { 0 };
+                for y in 0..h(level) as usize {
+                    for x in 0..w(level) as usize {
+                        let got = texel(base, level, x, y);
+                        let (want, lo, hi) = expect(i, z, level, x, y);
+                        if !fits(got, lo, hi) {
+                            panic!("{} level {level} layer {layer} texel ({x}, {y}): loaded {got:04x?}, the format gives {want:04x?} (allowed {lo:04x?}..={hi:04x?})", shape.name);
+                        }
+                        ranged += usize::from(lo != hi);
+                        off_formula += usize::from(lo != hi && got != want);
+                    }
+                }
+                // Negative control: face or depth slice 0's texel (0, 0) of
+                // the same level is refused as layer 1's (a shader reading
+                // the wrong plane would be caught).
+                if layer == 1 && shape.kind != Kind::Plain {
+                    let other = planes.iter().find(|q| q.1 == level && q.2 == 0).expect("layer 0 of the level");
+                    let (_, lo, hi) = expect(i, z, level, 0, 0);
+                    if !fits(texel(other.3, level, 0, 0), lo, hi) {
+                        negative_planes += 1;
+                    }
+                }
+            }
+            if shape.halves {
+                // Negative control: alpha (1.0, exact) with one bit changed.
+                let (_, lo, hi) = expect(0, 0, 0, 0, 0);
+                let mut got = texel(planes[0].3, 0, 0, 0);
+                got[3] ^= 0x0001;
+                assert!(!fits(got, lo, hi), "a BC6H texel with a changed bit passes");
+                negative_bits = true;
+            }
+            eprintln!(
+                "{}: {} levels x {} layers ({tiling}), uploaded at the card's footprints, read back byte-exact (every depth slice), every texel {} ({ranged} within their allowed range, {off_formula} of those not equal to the definition's exact value)",
+                shape.name,
+                shape.levels,
+                if shape.kind == Kind::Volume { shape.depth } else { layers },
+                if shape.kind == Kind::Cube { "point-sampled at its centre through a cube view" } else { "loaded" }
+            );
+        }
+        assert!(negative_planes > 0, "no neighbouring-plane negative control refused a wrong plane");
+        assert!(negative_bits || skipped.contains(&"BC6H UF16 mode 11 40x24"), "the BC6H negative control did not run");
+        if !skipped.is_empty() {
+            eprintln!("SKIPPED formats (not passed): {skipped:?}");
+        }
     }
 
     #[test]

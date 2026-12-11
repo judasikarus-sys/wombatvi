@@ -689,34 +689,17 @@ impl Layout {
     }
 
     #[cfg(all(windows, feature = "hybrid-preload"))]
-    pub fn cached_detile_plan(&self, mip: u32, slice: u32, pitch: usize) -> Option<std::sync::Arc<DetilePlan>> {
-        use std::collections::{HashMap, VecDeque};
-        use std::sync::{Arc, LazyLock, Mutex};
-
-        type Key = (Mip, u32, [u32; 3], u64, u64, u32, usize, bool, usize);
-        type Cache = (HashMap<Key, Arc<DetilePlan>>, VecDeque<Key>);
-        static PLANS: LazyLock<Mutex<Cache>> = LazyLock::new(|| Mutex::new(Cache::default()));
-        let (m, base, inner) = self.detile_geometry(mip, slice)?;
-        let key = (*m, self.desc.element_bytes, self.block, self.alignment, base, inner,
-            self.pattern as *const _ as usize, self.desc.swizzle == Swizzle::LINEAR, pitch);
-        if let Some(plan) = PLANS.lock().unwrap_or_else(|e| e.into_inner()).0.get(&key).cloned() {
-            return Some(plan);
-        }
-        let plan = Arc::new(self.detile_plan(mip, slice, pitch)?);
-        let mut cache = PLANS.lock().unwrap_or_else(|e| e.into_inner());
-        if let Some(existing) = cache.0.get(&key) {
-            return Some(existing.clone());
-        }
-        if cache.0.len() == 256 && let Some(oldest) = cache.1.pop_front() {
-            cache.0.remove(&oldest);
-        }
-        cache.0.insert(key, plan.clone());
-        cache.1.push_back(key);
-        Some(plan)
+    pub fn detile_plan(&self, mip: u32, slice: u32, pitch: usize) -> Option<DetilePlan> {
+        let (rows, runs) = self.detile_lists(mip, slice)?;
+        DetilePlan::new(&rows, &runs, pitch)
     }
 
-    #[cfg(all(windows, feature = "hybrid-preload"))]
-    pub fn detile_plan(&self, mip: u32, slice: u32, pitch: usize) -> Option<DetilePlan> {
+    /// The row and run lists [`Layout::detile_plan`] hands the native
+    /// executor: each row's tiled offset (column part excluded) and the
+    /// row's contiguous runs `[tiled offset, bytes]`. TEXTURE.NUKE P0.8: the
+    /// reference for the Fortran `wombatvi_wtl_detile_plan_v1`.
+    #[doc(hidden)]
+    pub fn detile_lists(&self, mip: u32, slice: u32) -> Option<(Vec<u64>, Vec<[u64; 2]>)> {
         let (m, base, inner) = self.detile_geometry(mip, slice)?;
         let linear = self.desc.swizzle == Swizzle::LINEAR;
         let rows: Vec<u64> = (0..m.height).map(|y| {
@@ -732,10 +715,9 @@ impl Layout {
         } else {
             self.column_runs(m, |offset, _, len| runs.push([offset as u64, len as u64]));
         }
-        DetilePlan::new(&rows, &runs, pitch)
+        Some((rows, runs))
     }
 
-    #[cfg(all(windows, feature = "hybrid-preload"))]
     fn detile_geometry(&self, mip: u32, slice: u32) -> Option<(&Mip, u64, u32)> {
         let m = self.mips.get(mip as usize)?;
         if !self.addressable() || self.render_xor.is_some()
@@ -794,12 +776,28 @@ impl Layout {
         self.walk::<false>(linear, tiled, mip, slice, row_pitch, depth_pitch)
     }
 
-    /// Copies contiguous runs in one direction between the two layouts.
-    #[allow(clippy::too_many_arguments)]
-    fn walk<const DETILE: bool>(
+    /// Whether [`Layout::detile`] of mip `mip`, slice `slice` from `tiled_len`
+    /// bytes into `linear_len` bytes would be refused, without copying: the
+    /// same checks (TEXTURE.NUKE P0.4: a texture's subresources are all
+    /// checked before any is written, so a refusal leaves the destination
+    /// whole).
+    pub fn detile_check(
         &self,
-        src: &[u8],
-        dst: &mut [u8],
+        tiled_len: usize,
+        mip: u32,
+        slice: u32,
+        linear_len: usize,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
+        self.bounds::<true>(tiled_len, linear_len, mip, slice, row_pitch, depth_pitch)
+    }
+
+    /// The checks of [`Layout::walk`], before anything is copied.
+    fn bounds<const DETILE: bool>(
+        &self,
+        tiled_len: usize,
+        linear_len: usize,
         mip: u32,
         slice: u32,
         row_pitch: usize,
@@ -821,31 +819,45 @@ impl Layout {
         if !self.addressable() {
             return Err(Error::Unsupported);
         }
-        let n = self.desc.element_bytes as usize;
-        let bytes = m.width as usize * n;
+        let bytes = m.width as usize * self.desc.element_bytes as usize;
         let slice_bytes = (m.height as usize - 1)
             .checked_mul(row_pitch)
             .and_then(|offset| offset.checked_add(bytes))
             .ok_or(Error::TooSmall)?;
-
         // Multiple depth slices must not overwrite each other.
         if depth > 1 && depth_pitch < slice_bytes {
             return Err(Error::TooSmall);
         }
-
         let need = (depth as usize - 1)
             .checked_mul(depth_pitch)
             .and_then(|offset| offset.checked_add(slice_bytes))
             .ok_or(Error::TooSmall)?;
-        let (tiled_len, linear_len) = if DETILE {
-            (src.len(), dst.len())
-        } else {
-            (dst.len(), src.len())
-        };
         let tiled_need = if DETILE { self.bytes_from(mip) } else { self.size };
         if tiled_len < tiled_need as usize || linear_len < need || row_pitch < bytes {
             return Err(Error::TooSmall);
         }
+        Ok(())
+    }
+
+    /// Copies contiguous runs in one direction between the two layouts.
+    #[allow(clippy::too_many_arguments)]
+    fn walk<const DETILE: bool>(
+        &self,
+        src: &[u8],
+        dst: &mut [u8],
+        mip: u32,
+        slice: u32,
+        row_pitch: usize,
+        depth_pitch: usize,
+    ) -> Result<(), Error> {
+        let (tiled_len, linear_len) = if DETILE { (src.len(), dst.len()) } else { (dst.len(), src.len()) };
+        self.bounds::<DETILE>(tiled_len, linear_len, mip, slice, row_pitch, depth_pitch)?;
+        // Checked by `bounds`: the mip exists, the slice is in range.
+        let m = &self.mips[mip as usize];
+        let depth = m.depth;
+        let first = if self.desc.dimension == Dimension::Tex3d { 0 } else { slice };
+        let n = self.desc.element_bytes as usize;
+        let bytes = m.width as usize * n;
         if let Some(config) = self.render_xor {
             for y in 0..256 {
                 // X0 and X1 select adjacent dwords in both equations.
@@ -1112,6 +1124,49 @@ mod tests {
         }
     }
 
+    /// TEXTURE.NUKE P0.4: `detile_check` refuses exactly what `detile`
+    /// refuses (so checking every subresource first leaves a staging buffer
+    /// whole), and a refused detile writes nothing.
+    #[test]
+    fn detile_check_refuses_exactly_what_detile_refuses() {
+        let (mut agreed, mut refused) = (0, 0);
+        for (dimension, depth) in [(Dimension::Tex2d, 1), (Dimension::Tex2d, 4), (Dimension::Tex3d, 5)] {
+            for swizzle in [Swizzle::LINEAR, Swizzle::SW_64KB_S, Swizzle::SW_4KB_S, Swizzle::SW_64KB_R_X] {
+                for element in [1, 4, 16] {
+                    let mut d = desc(67, 35, 4, element, swizzle);
+                    d.dimension = dimension;
+                    d.depth = depth;
+                    let Ok(layout) = Layout::new(&d) else { continue };
+                    let tiled_full = vec![0x5a; layout.size as usize];
+                    for mip in 0..d.mips + 1 {
+                        let m = layout.mips.get(mip as usize).copied();
+                        let (width, height, mdepth) = m.map_or((1, 1, 1), |m| ((m.width * element) as usize, m.height as usize, m.depth as usize));
+                        for slice in [0, 1, depth] {
+                            for tiled_len in [tiled_full.len(), layout.bytes_from(mip.min(d.mips - 1)) as usize, 1, 0] {
+                                let tiled_len = tiled_len.min(tiled_full.len());
+                                for pitch in [width + 3, width, width.saturating_sub(1)] {
+                                    let full = pitch * height * mdepth;
+                                    for linear_len in [full, full.saturating_sub(1)] {
+                                        let check = layout.detile_check(tiled_len, mip, slice, linear_len, pitch, pitch * height);
+                                        let mut linear = vec![0xc3; linear_len];
+                                        let done = layout.detile(&tiled_full[..tiled_len], mip, slice, &mut linear, pitch, pitch * height);
+                                        assert_eq!(check, done, "{d:?} mip {mip} slice {slice} tiled {tiled_len} pitch {pitch} linear {linear_len}");
+                                        if done.is_err() {
+                                            assert!(linear.iter().all(|&b| b == 0xc3), "a refused detile wrote");
+                                            refused += 1;
+                                        }
+                                        agreed += 1;
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        assert!(agreed > 2000 && refused > 1000 && agreed - refused > 200, "{agreed} {refused}");
+    }
+
     fn desc(w: u32, h: u32, mips: u32, bpe: u32, swizzle: Swizzle) -> Desc {
         Desc {
             dimension: Dimension::Tex2d,
@@ -1179,7 +1234,7 @@ mod tests {
             let mut buffers: Vec<_> = (0..working_set)
                 .map(|i| (vec![i as u8 + 1; layout.size as usize], vec![0; len]))
                 .collect();
-            let plan = layout.cached_detile_plan(0, 0, pitch).unwrap();
+            let plan = layout.detile_plan(0, 0, pitch).unwrap();
             let mut timings = [[0.0; 9]; 4];
             for sample in 0..9 {
                 for step in 0..4 {
@@ -1192,14 +1247,14 @@ mod tests {
                             0 => layout.detile(black_box(source), 0, 0, black_box(dest), pitch, len).unwrap(),
                             1 => assert!(plan.execute(black_box(source), black_box(dest))),
                             2 => { black_box(layout.detile_plan(0, 0, pitch).unwrap()); }
-                            _ => { black_box(layout.cached_detile_plan(0, 0, pitch).unwrap()); }
+                            _ => { black_box(layout.detile_lists(0, 0).unwrap()); }
                         }
                     }
                     timings[backend][sample] = start.elapsed().as_secs_f64() * 1e6 / iterations as f64;
                 }
             }
             print!("{width}x{height} x{working_set}");
-            for (label, times) in ["rust", "native", "create_drop", "cache_hit"].into_iter().zip(&mut timings) {
+            for (label, times) in ["rust", "native", "create_drop", "lists"].into_iter().zip(&mut timings) {
                 times.sort_unstable_by(f64::total_cmp);
                 print!(" {label}={:.3}/{:.3}/{:.3}us", times[1], times[4], times[7]);
             }
@@ -1267,12 +1322,8 @@ mod tests {
         }
         assert_eq!(destination[162..176], [0xbb; 14]);
 
-        let d = desc(256, 128, 1, 4, Swizzle::SW_64KB_S);
-        let first = Layout::new(&d).unwrap().cached_detile_plan(0, 0, 1024).unwrap();
-        let second = Layout::new(&d).unwrap().cached_detile_plan(0, 0, 1024).unwrap();
-        let padded = Layout::new(&d).unwrap().cached_detile_plan(0, 0, 1280).unwrap();
-        assert!(std::sync::Arc::ptr_eq(&first, &second));
-        assert!(!std::sync::Arc::ptr_eq(&first, &padded));
+        // Plan sharing (the production cache) is tested in wombatvi-gpu
+        // `texture::plans` (Fortran lists, field key), TEXTURE.NUKE P0.8.
 
         let layout = Layout::new(&desc(2051, 67, 1, 4, Swizzle::SW_64KB_S)).unwrap();
         let tiled: Vec<_> = (0..layout.size).map(|i| (i * 17 + (i >> 11)) as u8).collect();

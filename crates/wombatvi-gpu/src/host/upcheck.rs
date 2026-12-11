@@ -668,9 +668,15 @@ mod tests {
     }
 
     /// The tests below want processes of their own with the relay on: each
-    /// `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_UPCOPY_CHECK=1 cargo
-    /// test -p wombatvi-gpu --lib upcheck -- --ignored --test-threads=1
-    /// <name>`.
+    /// `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 <its own settings> cargo test
+    /// -p wombatvi-gpu --lib upcheck -- --ignored --exact --test-threads=1
+    /// <path>`, with the settings its `ignore` names. Their copies of 4 MiB
+    /// are in the card's memory only with `VICTORY_CARD_BUFFERS_MIN_MB=4`
+    /// on a card whose budget is 12 GiB or less (`card_limits`: 16 MiB
+    /// there by default); without it they stop at "the copy is in the
+    /// card's memory". Each ends by asserting that the relay thread landed
+    /// its flights ([`crate::host::relay_ran`]), not only that the switches
+    /// were read.
     const LEN: usize = 4 << 20;
 
     /// Title memory of our own (write-watched, or a view of a section, which
@@ -752,11 +758,12 @@ mod tests {
     /// what it found. Without `VICTORY_FETCH_CHECK` title memory keeps what
     /// was in between, and the next refresh of the 64 KiB sends it up.
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_FETCH_CHECK=1 VICTORY_CARD_BUFFERS_MIN_MB=4 and a process of its own"]
     fn a_result_caught_in_between_is_put_right() {
         let Some(host) = host() else {
             return;
         };
+        let before = crate::host::relayed();
         let (title, start, shadow) = title(0x3333, false);
         let slow = Slow::new(host);
         let (mut wrong, mut undone) = (0, 0);
@@ -798,17 +805,19 @@ mod tests {
         );
         assert_eq!(look(host), Some(0));
         assert_eq!((wrong, undone), (0, 0), "without VICTORY_FETCH_CHECK=1 most are wrong");
+        crate::host::relay_ran(before, true);
     }
 
     /// What nobody declared: a shader writes a piece through a view that was
     /// not known. The title writes another byte of the piece: it goes up
     /// whole, with title memory's older bytes, and the check says so.
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_UPCOPY_CHECK=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_UPCOPY_CHECK=1 VICTORY_CARD_BUFFERS_MIN_MB=4 and a process of its own"]
     fn the_check_finds_an_undeclared_write_undone() {
         let Some(host) = host() else {
             return;
         };
+        let before = crate::host::relayed();
         assert!(on(), "set VICTORY_UPCOPY_CHECK=1");
         let (title, start, shadow) = title(0x4444, false);
         let a = host.new_list().unwrap();
@@ -832,16 +841,18 @@ mod tests {
         let found = stale.get(&shadow.span()).map_or(0, |s| s.words);
         eprintln!("undone on the card: {undone}; the check found {found} words");
         assert_eq!((undone, found), (true, 16));
+        crate::host::relay_ran(before, false);
     }
 
     /// A shader that writes through views it picks: its buffer is found when
     /// it comes to it in turn, and what it writes from then on is landed.
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_PICKED_WRITES=1 VICTORY_PICKED_MB=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_PICKED_WRITES=2 VICTORY_PICKED_MB=1 VICTORY_CARD_BUFFERS_MIN_MB=4 and a process of its own"]
     fn writes_through_picked_views_come_back() {
         let Some(host) = host() else {
             return;
         };
+        let before = crate::host::relayed();
         assert!(crate::picked::on(), "set VICTORY_PICKED_WRITES=1");
         let (title, start, shadow) = title(0x6666, true);
         crate::picked::shown(vec![(shadow.clone(), start as u64, (start + LEN) as u64)], true);
@@ -877,6 +888,7 @@ mod tests {
         eprintln!("came back, by round: {back:?}");
         let first = back.iter().position(|b| *b).expect("it is found");
         assert!(first <= 6 && back[first..].iter().all(|b| *b), "{back:?}");
+        crate::host::relay_ran(before, true);
     }
 
     /// The title copies another value to the same bytes in each of three
@@ -887,6 +899,7 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
+        let before = crate::host::relayed();
         let (title, start, shadow) = title_of(resource, true, len);
         assert_eq!(shadow.carded(), carded, "where the copy is");
         let slow = Slow::new(host);
@@ -940,16 +953,23 @@ mod tests {
         assert_eq!(found, 0);
         // With the debug layer (`VICTORY_D3D12_DEBUG=1`, diagnostics).
         assert_eq!(host.log_messages(), None);
+        crate::host::relay_ran(before, false);
     }
 
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_BUFFERS_MIN_MB=4 and a process of its own"]
     fn each_submission_reads_its_own_copy_on_the_card() {
         each_reads_its_own(LEN, 0x7777, true);
     }
 
+    /// With `VICTORY_CARD_ALL=1` (two sides, the card's in the PC's memory).
+    /// Without it the copy has one side, which the card reads while the
+    /// copies the title asked for are put in at preparing: every submission
+    /// in the air reads the last one's bytes (12 of 18 reads wrong,
+    /// 2026-12-10, RTX 4070; and at 56e88aa). That is `card_all`'s known
+    /// limit with its default off, open in TEXTURE-NUKE.md, not a pass.
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_ALL=1 and a process of its own"]
     fn each_submission_reads_its_own_copy_in_pc_memory() {
         each_reads_its_own(256 << 10, 0x8888, wombatvi_formats::switch::on("VICTORY_CARD_ALL"));
     }
@@ -973,6 +993,7 @@ mod tests {
         let Some(host) = host() else {
             return;
         };
+        let before = crate::host::relayed();
         let buffers: Vec<_> = sizes.iter().enumerate().map(|(i, &n)| title_of(resource + i, i == 0, n)).collect();
         let slow = Slow::new(host);
         let (out, out_data) = host.shared_buffer(1 << 20).unwrap();
@@ -1100,11 +1121,14 @@ mod tests {
             "copies at their place, bytes, out of host copies, into textures: {:?}",
             super::place::STATS.iter().map(|s| s.load(Ordering::Relaxed)).collect::<Vec<_>>()
         );
+        // What shaders wrote in copies with two sides (the first two buffers;
+        // never the third) is fetched on the relay copy queue.
+        crate::host::relay_ran(before, made[..2].iter().any(|(_, shadow)| shadow.carded()));
     }
 
     /// Two buffers with two sides.
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_BUFFERS_MIN_MB=4 and a process of its own"]
     fn copies_stand_where_the_list_has_them_on_the_card() {
         in_order(0x9100, [LEN, LEN, LEN]);
     }
@@ -1112,13 +1136,13 @@ mod tests {
     /// One in the card's memory, one in the PC's (one side without
     /// `VICTORY_CARD_ALL`).
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_BUFFERS_MIN_MB=4 and a process of its own"]
     fn copies_stand_where_the_list_has_them_mixed() {
         in_order(0x9200, [LEN, 256 << 10, 256 << 10]);
     }
 
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_BUFFERS_MIN_MB=4 and a process of its own"]
     fn copies_stand_where_the_list_has_them_in_pc_memory() {
         in_order(0x9300, [256 << 10, 256 << 10, LEN]);
     }
@@ -1126,11 +1150,12 @@ mod tests {
     /// As the title records it: copy, draw, copy, draw in one list; a source
     /// a shader writes first; a counter copied to zero and counted up.
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_BUFFERS_MIN_MB=4 and a process of its own"]
     fn copy_draw_copy_draw() {
         let Some(host) = host() else {
             return;
         };
+        let before = crate::host::relayed();
         let (title, start, shadow) = title_of(0x9400, true, LEN);
         let (out, out_data) = host.shared_buffer(1 << 16).unwrap();
         let all = host.new_list().unwrap();
@@ -1183,6 +1208,7 @@ mod tests {
         let holds = card(host, &shadow);
         assert_eq!([holds[D], holds[D + 64], holds[D + 128], holds[D + 192], holds[S]], [2, 7, 0, 5, 9], "the card");
         assert_eq!(look(host), Some(0));
+        crate::host::relay_ran(before, true);
         // With the debug layer.
         if let Some(said) = host.log_messages() {
             eprintln!("{said}");
@@ -1194,14 +1220,16 @@ mod tests {
     /// the end title memory and the card hold what each wrote last. (A byte
     /// is written by flights or by the title, not both at a time.)
     #[test]
-    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 VICTORY_CARD_BUFFERS_MIN_MB=4 and a process of its own"]
     fn declared_writes_beside_the_titles_own_stay() {
         let Some(host) = host() else {
             return;
         };
+        let before = crate::host::relayed();
         for view in [false, true] {
             beside(host, 0x5555 + usize::from(view), view);
         }
+        crate::host::relay_ran(before, true);
     }
 
     fn beside(host: &Host, resource: usize, view: bool) {

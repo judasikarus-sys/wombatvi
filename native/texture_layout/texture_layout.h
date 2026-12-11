@@ -55,7 +55,28 @@ typedef struct wtl_copy {
     uint32_t status, reserved;
 } wtl_copy;
 
+/* A texture as the title describes it: dimension 1, 2, 3; DXGI format;
+ * depth_or_array is the depth of 3D textures, the slices of others; mips 0
+ * means the full chain. */
+typedef struct wtl_texture_desc {
+    uint32_t dimension, width, height, depth_or_array, mips, format, samples, swizzle;
+} wtl_texture_desc;
+
+/* One data plane: offset from the texture's start; stencil 1 for the
+ * console's separate stencil plane. */
+typedef struct wtl_plane {
+    uint64_t offset;
+    uint32_t stencil, reserved;
+    wtl_layout layout;
+} wtl_plane;
+
 WTL_API int32_t wombatvi_wtl_available_v1(void);
+/* TEXTURE.NUKE P0.3: every data plane of a texture (depth, then stencil for
+ * formats the console keeps apart), their total size and largest alignment.
+ * 0, -1 (unknown format or refused extent) or -3 (capacity too small;
+ * *count says how many are needed). */
+WTL_API int32_t wombatvi_wtl_planes_v1(const wtl_texture_desc *texture, wtl_plane *out, int32_t capacity,
+                                       int32_t *count, uint64_t *size, uint64_t *alignment);
 WTL_API int32_t wombatvi_wtl_layout_v1(const wtl_desc *desc, wtl_layout *layout);
 WTL_API int32_t wombatvi_wtl_layout_batch_v1(int32_t n, const wtl_desc *desc, wtl_layout *layout, int32_t *status);
 WTL_API int32_t wombatvi_wtl_offset_v1(const wtl_layout *layout, int32_t mip, int32_t x, int32_t y, int32_t z, int64_t *at);
@@ -83,6 +104,34 @@ WTL_API int32_t wombatvi_wtl_upload_check_v1(const wtl_layout *layout, int32_t f
     const wtl_footprint *footprints, const uint32_t *rows, int64_t total, int32_t *status);
 WTL_API int32_t wombatvi_wtl_detile_v1(const wtl_layout *layout, int32_t mip, int32_t slice, const uint8_t *src,
     int64_t src_len, uint8_t *dst, int64_t dst_len, int64_t row_pitch, int64_t depth_pitch);
+/* TEXTURE.NUKE P0.8: the inverse of wombatvi_wtl_detile_v1: linear `src`
+ * (row_pitch, depth_pitch) into tiled `dst`. Same refusals, checked before
+ * writing (detile_check with the buffers' roles swapped); bytes of `dst` the
+ * subresource does not cover are kept. */
+WTL_API int32_t wombatvi_wtl_tile_v1(const wtl_layout *layout, int32_t mip, int32_t slice, const uint8_t *src,
+    int64_t src_len, uint8_t *dst, int64_t dst_len, int64_t row_pitch, int64_t depth_pitch);
+/* TEXTURE.NUKE P0.8: the row and run lists of the hybrid detile executor
+ * (fox_detile_create_v1), as Rust Layout::detile_plan makes them: rows[y] the
+ * tiled offset of row y (column part excluded), runs[2r..2r+1] = {tiled
+ * offset from the row, bytes}. WTL_UNSUPPORTED where that refuses (XOR,
+ * MSAA, 3D, depth > 1, slice outside, extents > 16384); WTL_CAPACITY for
+ * short arrays (rows_cap >= height and runs_cap >= width suffice). */
+WTL_API int32_t wombatvi_wtl_detile_plan_v1(const wtl_layout *layout, int32_t mip, int32_t slice, uint64_t *rows,
+    int32_t rows_cap, uint64_t *runs, int32_t runs_cap, int32_t *n_rows, int32_t *n_runs);
+/* TEXTURE.NUKE P0.8: the one pipe-XOR layout addressed (a 256x256 R32 2D
+ * SW_64KB_R_X plane, one mip, 256 KiB; Rust configure_render_xor), with the
+ * console's pipes: 8 (Series S) or 32 (Series X). Any other layout or pipe
+ * count: WTL_UNSUPPORTED. Offsets and copies as the addressable layouts'. */
+WTL_API int32_t wombatvi_wtl_render_xor_offset_v1(const wtl_layout *layout, int32_t pipes, int32_t x, int32_t y,
+    int32_t z, int64_t *at);
+WTL_API int32_t wombatvi_wtl_render_xor_detile_v1(const wtl_layout *layout, int32_t pipes, int32_t mip, int32_t slice,
+    const uint8_t *src, int64_t src_len, uint8_t *dst, int64_t dst_len, int64_t row_pitch);
+WTL_API int32_t wombatvi_wtl_render_xor_tile_v1(const wtl_layout *layout, int32_t pipes, int32_t mip, int32_t slice,
+    const uint8_t *src, int64_t src_len, uint8_t *dst, int64_t dst_len, int64_t row_pitch);
+/* TEXTURE.NUKE P0.3: what wombatvi_wtl_detile_v1 would refuse before writing,
+ * with no buffers (the same function runs first inside it). Same codes. */
+WTL_API int32_t wombatvi_wtl_detile_check_v1(const wtl_layout *layout, int32_t mip, int32_t slice, int64_t src_len,
+    int64_t dst_len, int64_t row_pitch, int64_t depth_pitch);
 
 #ifdef __cplusplus
 }

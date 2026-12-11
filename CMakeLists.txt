@@ -125,8 +125,17 @@ if(WOMBATVI_TEXTURE_SCHEDULER)
         native/texture_scheduler_amd64.S
         native/k67_shadow.cpp
         native/texture_prediction_bridge.cpp
+        native/upload_sched/upload_sched.c
         ${native}/texture_predict.f90)
-    target_include_directories(fox_bc7_entropy PRIVATE ${native})
+    target_include_directories(fox_bc7_entropy PRIVATE ${native} native native/upload_sched)
+    # TEXTURE.NUKE P0.6: C17 upload-ahead batch choice (replaces Rust scheduler logic).
+    set_source_files_properties(native/upload_sched/upload_sched.c PROPERTIES COMPILE_OPTIONS "-Wpedantic")
+    add_executable(upload_sched_check native/upload_sched/upload_sched_check.c)
+    target_include_directories(upload_sched_check PRIVATE native native/upload_sched)
+    target_link_libraries(upload_sched_check PRIVATE fox_bc7_entropy)
+    target_compile_options(upload_sched_check PRIVATE -O2 -fno-lto -UNDEBUG -Wall -Wextra -Wpedantic -Werror)
+    target_link_options(upload_sched_check PRIVATE -fno-lto)
+    add_test(NAME upload_sched_check COMMAND upload_sched_check)
     add_executable(wombatvi_k67_check native/k67_check.cpp)
     target_link_libraries(wombatvi_k67_check PRIVATE fox_bc7_entropy)
     target_compile_options(wombatvi_k67_check PRIVATE -O2 -fno-lto -UNDEBUG -Wall -Wextra -Werror)

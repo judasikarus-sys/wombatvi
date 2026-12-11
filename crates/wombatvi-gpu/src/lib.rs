@@ -80,6 +80,17 @@ mod residency;
 pub use residency::{texture_ram_budget, texture_ram_stats_enabled};
 pub mod resource;
 pub mod root;
+
+/// TEXTURE.NUKE P0.8: the size and largest alignment of a title texture as
+/// the console lays it out, from the Fortran layout engine
+/// (`wombatvi_wtl_planes_v1`; XOR modes included). `None`: refused.
+#[cfg(windows)]
+pub use texture::wtl::{TitleLayout, TitleMip, TitlePlane, TitleTexture, title_texture};
+
+#[cfg(windows)]
+pub fn texture_extent(desc: &wombatvi_formats::texture::TextureDesc) -> Option<(u64, u64)> {
+    texture::wtl::extent(desc)
+}
 #[cfg(windows)]
 mod safecopy;
 #[cfg(all(windows, feature = "native-p1p2"))]

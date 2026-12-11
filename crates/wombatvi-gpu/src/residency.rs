@@ -15,28 +15,90 @@ fn memory_status() -> Option<MEMORYSTATUSEX> {
     (unsafe { GlobalMemoryStatusEx(&mut status) } != 0).then_some(status)
 }
 
-/// Caps optional CPU texture storage before active staging and I/O charges.
 #[cfg(feature = "hybrid-preload")]
-pub fn texture_ram_budget(configured: u64, io_in_flight: u64) -> u64 {
-    #[link(name = "fox_bc7_entropy", kind = "raw-dylib")]
-    unsafe extern "C" {
-        fn wombatvi_texture_ram_budget_v1(
-            now_ms: u64,
-            configured: u64,
-            staging: u64,
-            io_in_flight: u64,
-            pressured: u32,
-        ) -> u64;
-    }
+#[link(name = "fox_bc7_entropy", kind = "raw-dylib")]
+unsafe extern "C" {
+    fn wombatvi_texture_ram_budget_v2(
+        now_ms: u64,
+        configured: u64,
+        cached: u64,
+        staging: u64,
+        io_in_flight: u64,
+        pressured: u32,
+    ) -> u64;
+    #[cfg(test)]
+    fn wombatvi_texture_ram_budget_from_v1(
+        free_without_us: u64,
+        configured: u64,
+        staging: u64,
+        io_in_flight: u64,
+        pressured: u32,
+    ) -> u64;
+}
+
+/// Caps optional CPU texture storage before active staging and I/O charges.
+/// `cached`: the bytes the RAM cache holds now (TEXTURE.NUKE P0.6: the native
+/// budget adds them and the live staging back to the sampled free memory, so
+/// neither is counted twice; `native/ram_budget.h`).
+#[cfg(feature = "hybrid-preload")]
+pub fn texture_ram_budget(configured: u64, cached: u64, io_in_flight: u64) -> u64 {
     // SAFETY: the native budget takes only scalar snapshots and owns its state.
     unsafe {
-        wombatvi_texture_ram_budget_v1(
+        wombatvi_texture_ram_budget_v2(
             crate::host::coarse_ms(),
             configured,
+            cached,
             crate::texture::live_staging_bytes(),
             io_in_flight,
             u32::from(pressured()),
         )
+    }
+}
+
+#[cfg(all(test, feature = "hybrid-preload"))]
+mod ram_budget_tests {
+    use super::{GIB, wombatvi_texture_ram_budget_from_v1 as from};
+
+    /// TEXTURE.NUKE P0.6: the budget's arithmetic, exactly (no system call).
+    /// Free memory is given as if we held nothing; staging and I/O are
+    /// charged once.
+    #[test]
+    fn staging_and_the_cache_are_counted_once() {
+        // SAFETY: scalar arguments only.
+        let b = |free, cap, staging, io, pressured| unsafe { from(free, cap, staging, io, pressured) };
+        // Plenty free: the 16 GiB cap binds; staging and I/O come off it.
+        assert_eq!(b(100 * GIB, 16 * GIB, 2 * GIB, GIB, 0), 13 * GIB);
+        // Free binds: (24 - 8) / 2 = 8 GiB, then staging once.
+        assert_eq!(b(24 * GIB, 16 * GIB, 2 * GIB, 0, 0), 6 * GIB);
+        // The v1 rule on the same machine state: the sample lacks the 2 GiB
+        // of staging and 4 GiB the cache holds (free 18), and staging came
+        // off again: (18 - 8) / 2 - 2 = 3 GiB, not 6.
+        assert_eq!(b(18 * GIB, 16 * GIB, 2 * GIB, 0, 0), 3 * GIB);
+        // Saturation, pressure, no sample.
+        assert_eq!(b(9 * GIB, 16 * GIB, 2 * GIB, 0, 0), 0);
+        assert_eq!(b(100 * GIB, 16 * GIB, 0, 0, 1), 0);
+        assert_eq!(b(u64::MAX, 16 * GIB, 0, 0, 0), 0);
+        assert_eq!(b(100 * GIB, 16 * GIB, 20 * GIB, 0, 0), 0);
+    }
+
+    /// The sampling half of v2: bytes the cache holds are added back to the
+    /// sampled free memory (half of them reach the budget, uncapped). Two
+    /// fresh samples (the clock argument is ours) a moment apart; the
+    /// machine's own free memory may move a little between them.
+    #[test]
+    fn the_sample_adds_back_what_the_cache_holds() {
+        use super::wombatvi_texture_ram_budget_v2 as v2;
+        let at = 1u64 << 60;
+        // SAFETY: scalar arguments only.
+        let none = unsafe { v2(at, u64::MAX, 0, 0, 0, 0) };
+        let held = unsafe { v2(at + 1_000, u64::MAX, 4 * GIB, 0, 0, 0) };
+        if none == 0 {
+            println!("less than 8 GiB free: the add-back is not visible here (SKIPPED, not passed)");
+            return;
+        }
+        let gained = held as i128 - none as i128;
+        let want = (2 * GIB) as i128;
+        assert!((gained - want).abs() < (256 << 20), "budget rose {gained} bytes for 4 GiB held, want about {want}");
     }
 }
 

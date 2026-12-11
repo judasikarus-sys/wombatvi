@@ -134,7 +134,11 @@ Push-Location $root
 try {
     # The diagnostics bundle keeps the production features (same code paths;
     # hybrid preload stays off at run time) and adds `diagnostics`.
-    $features = if ($Diagnostics) { 'native-bc7,hybrid-preload,diagnostics' } else { 'native-bc7,hybrid-preload' }
+    # TEXTURE.NUKE P0.6: the native texture scheduler's Rust side (the DLL side is
+    # WOMBATVI_TEXTURE_SCHEDULER, on unless -NoTextureScheduler). Everything it adds
+    # is off until switched on (VICTORY_TEXTURE_SCHEDULER).
+    $scheduler = if ($schedulerOn) { ',native-texture-scheduler' } else { '' }
+    $features = if ($Diagnostics) { "native-bc7,hybrid-preload,diagnostics$scheduler" } else { "native-bc7,hybrid-preload$scheduler" }
     cargo build --offline --locked --release --target-dir $build -p wombatvi --features $features
     if ($LASTEXITCODE) { throw 'WOMBATVI release build failed.' }
 } finally {

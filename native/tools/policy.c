@@ -18,7 +18,10 @@
 
 static const char *const ALLOWED_EXTENSIONS[] = {
     "rs", "toml", "md", "txt", "lock", "yml", "yaml", "json", "hlsl", "hlsli", "ps1", "cmd", "sh",
-    "py", "cs", NULL,
+    "py", "cs",
+    /* ASCII-armored OpenPGP signatures of repository files (owner, 2026-12-11);
+     * binary signatures stay refused by the NUL and encoded-run checks. */
+    "asc", NULL,
 };
 static const char *const ALLOWED_NAMES[] = {
     ".gitignore", ".gitattributes", ".editorconfig", ".victory-root", "pre-commit",

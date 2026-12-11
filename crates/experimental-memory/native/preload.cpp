@@ -267,6 +267,11 @@ extern "C" void fox_detile_destroy_v1(fox_detile_plan *plan)
     delete plan;
 }
 
+extern "C" uint64_t fox_detile_bytes_v1(void)
+{
+    return detile_bytes.load(std::memory_order_relaxed);
+}
+
 namespace {
 using TextureKey = std::array<uint8_t, 32>;
 constexpr uint64_t texture_ram_max = 16ull << 30;

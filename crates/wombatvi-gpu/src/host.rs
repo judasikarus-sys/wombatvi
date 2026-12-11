@@ -79,26 +79,16 @@ unsafe impl Send for Host {}
 unsafe impl Sync for Host {}
 
 /// Host objects the title let go of while a submission may still use them
-/// (a texture its descriptors name, a descriptor slot's old resource), by
-/// the submission count they wait for. The title's descriptor writes and
-/// releases reach the host at once, from its own threads, while the host
-/// runs a submission: freeing there is a GPU page fault on the freed
-/// texture (a device hang).
-static RETIRED: Mutex<std::collections::VecDeque<(u64, Retired)>> = Mutex::new(std::collections::VecDeque::new());
+/// (a texture its descriptors name, a descriptor slot's old resource) wait,
+/// by the submission count they wait for, in the C17 retirement queue
+/// ([`retire`]). The title's descriptor writes and releases reach the host
+/// at once, from its own threads, while the host runs a submission: freeing
+/// there is a GPU page fault on the freed texture (a device hang).
+mod pins;
+mod retire;
 /// Submissions started and finished (waited for).
 static STARTED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 static FINISHED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-
-/// A retired object, dropped on whatever thread finishes the submission.
-#[allow(dead_code)]
-enum Retired {
-    Any(Box<dyn std::any::Any>),
-    /// What a descriptor slot showed: 20,000 a frame, without a box each.
-    Resource(ID3D12Resource),
-}
-// SAFETY: what is retired is D3D12 objects (free-threaded) and the
-// reference-counted wrappers holding them, dropped once.
-unsafe impl Send for Retired {}
 
 /// Milliseconds since the first call.
 pub(crate) fn now_ms() -> u64 {
@@ -478,54 +468,61 @@ pub(crate) fn submissions() -> (u64, u64) {
 }
 
 /// Drops `object` once every submission running now has finished: at once
-/// if none is.
+/// if none is (the C17 queue decides, [`retire`]).
 pub(crate) fn retire<T: 'static>(object: T) {
-    // (Those the title made and the host has not begun get the next numbers.)
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .push_back((started, Retired::Any(Box::new(object))));
+    let (started, finished) = retire_window();
+    retire::retire(object, started, finished, bury_lag());
 }
 
-/// [`retire`] for a resource.
+/// [`retire`] for a resource (no box: 20,000 a frame are a slot's view).
 pub(crate) fn retire_resource(object: ID3D12Resource) {
-    let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(1, Ordering::Relaxed);
-        drop(object);
-        return;
-    }
-    RETIREMENTS[1].fetch_add(1, Ordering::Relaxed);
-    RETIRED.lock().unwrap_or_else(|e| e.into_inner()).push_back((started, Retired::Resource(object)));
+    let (started, finished) = retire_window();
+    retire::retire_resource(object, started, finished, bury_lag());
 }
 
-/// Batched [`retire_resource`]: acquires `RETIRED` once for the whole batch.
-pub(crate) fn retire_resources(mut objects: Vec<ID3D12Resource>) {
+/// Batched [`retire_resource`]: one call into the queue for the batch.
+pub(crate) fn retire_resources(objects: Vec<ID3D12Resource>) {
     if objects.is_empty() {
         return;
     }
+    let (started, finished) = retire_window();
+    retire::retire_resources(objects, started, finished, bury_lag());
+}
+
+/// Tests only: `list` (closed) sent as a flight ([`Host::execute_own`]):
+/// with the relay on it joins the line of flights, not waited for; the
+/// caller keeps the list until [`settle_flights`]. The submission's number;
+/// 0 if it ran and was waited for after all.
+#[cfg(test)]
+pub(crate) fn execute_flight(host: &Host, list: &HostList) -> u64 {
+    host.execute_own(list)
+}
+
+/// Tests only: every flight in the air landed and settled.
+#[cfg(test)]
+pub(crate) fn settle_flights() {
+    settle_now(WHY_SYNC);
+}
+
+/// Tests only, with the card idle and nothing recorded unsent: drops all
+/// that waits in the retirement queue now, lag or not, and waits for the
+/// dropping thread to finish what it was given ([`bury`]).
+#[cfg(test)]
+pub(crate) fn drain_retired() {
+    drop(retire::take_due(u64::MAX, 0));
+    let until = std::time::Instant::now() + std::time::Duration::from_secs(10);
+    while BURY_WAITING.load(Ordering::Relaxed) != 0 && std::time::Instant::now() < until {
+        std::thread::yield_now();
+    }
+    assert_eq!(BURY_WAITING.load(Ordering::Relaxed), 0, "the dropping thread finished what it was given");
+}
+
+/// The newest submission that may use what is let go now (those the title
+/// made and the host has not begun get the next numbers), and the newest
+/// finished.
+fn retire_window() -> (u64, u64) {
     let queued = crate::queue::queued();
-    let started = STARTED.load(Ordering::Acquire) + queued;
-    if bury_lag() == 0 && started <= FINISHED.load(Ordering::Acquire) {
-        RETIREMENTS[0].fetch_add(objects.len() as u64, Ordering::Relaxed);
-        drop(objects);
-        return;
-    }
-    RETIREMENTS[1].fetch_add(objects.len() as u64, Ordering::Relaxed);
-    let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-    retired.reserve(objects.len());
-    for object in objects.drain(..) {
-        retired.push_back((started, Retired::Resource(object)));
-    }
+    (STARTED.load(Ordering::Acquire) + queued, FINISHED.load(Ordering::Acquire))
 }
 
 /// How many submissions later than it could (the last one that may use it
@@ -546,15 +543,12 @@ fn bury_lag() -> u64 {
 /// numbers come in order, but for threads that overtake each other: one of
 /// those is dropped a little later than it could be.
 fn bury(finished: u64) {
-    let finished = finished.saturating_sub(bury_lag());
-    let done: Vec<(u64, Retired)> = {
-        let mut retired = RETIRED.lock().unwrap_or_else(|e| e.into_inner());
-        let n = retired.iter().take_while(|(at, _)| *at <= finished).count();
-        if n == 0 {
-            return;
-        }
-        retired.drain(..n).collect()
-    };
+    // The C17 queue gives what waited for submissions up to `finished`
+    // less the lag, oldest first ([`retire`]).
+    let done = retire::take_due(finished, bury_lag());
+    if done.is_empty() {
+        return;
+    }
     // Dropped by a thread of their own (`VICTORY_BURY_ASIDE=0`: here, as
     // before). The caller is the thread that lands flights and tells the
     // title the card is done: in run opt2-tl's timeline its stage "read-backs,
@@ -573,12 +567,12 @@ fn bury(finished: u64) {
     // caller's stalls were back, three or four of 17 to 25 ms in the same
     // 60 frames, and the frame's threads stood "woken, not running" longer:
     // runs opt5-tl, opt6-w8. The bound is far now, the priority normal.)
-    static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<Vec<(u64, Retired)>>>>> = OnceLock::new();
+    static ASIDE: OnceLock<Option<Mutex<std::sync::mpsc::Sender<retire::Due>>>> = OnceLock::new();
     let aside = ASIDE.get_or_init(|| {
         if wombatvi_formats::switch::off("VICTORY_BURY_ASIDE") {
             return None;
         }
-        let (sender, receiver) = std::sync::mpsc::channel::<Vec<(u64, Retired)>>();
+        let (sender, receiver) = std::sync::mpsc::channel::<retire::Due>();
         std::thread::Builder::new()
             .name("victory-bury".into())
             .spawn(move || {
@@ -639,13 +633,13 @@ const BURY_MOST: u64 = 1_000_000;
 /// nothing said whether that is 600,000 cheap releases a second or a few
 /// thousand objects whose release frees their memory.
 #[cfg(feature = "diagnostics")]
-fn bury_timed(gone: Vec<(u64, Retired)>) {
+fn bury_timed(gone: retire::Due) {
     use std::sync::atomic::AtomicU64;
     // [kind][band]: count, nanoseconds.
     static SEEN: [[[AtomicU64; 2]; 5]; 2] = [const { [const { [const { AtomicU64::new(0) }; 2] }; 5] }; 2];
     static SINCE: Mutex<Option<std::time::Instant>> = Mutex::new(None);
-    for (_, object) in gone {
-        let kind = usize::from(matches!(object, Retired::Any(_)));
+    for object in gone.each() {
+        let kind = usize::from(!object.is_resource());
         let began = std::time::Instant::now();
         drop(object);
         let ns = began.elapsed().as_nanos() as u64;
@@ -681,10 +675,6 @@ fn bury_timed(gone: Vec<(u64, Retired)>) {
         );
     }
 }
-
-/// Objects [`retire`] dropped at once (no submission was running) and
-/// kept until a running submission finished, since the start.
-static RETIREMENTS: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
 /// What the layer did to the host's objects lately, newest last (sweeps
 /// that let host copies go, pipeline library calls, saves and trims): said
@@ -754,13 +744,16 @@ pub(crate) fn removal_context() -> String {
         2 => "waiting for the card to run a submission",
         _ => "copying back what a submission wrote (nothing of ours was running on the card)",
     };
+    // [at once, after a running submission, waiting now, released after waiting].
+    let retired = retire::stats();
     let mut text = format!(
-        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {}; submissions started {} finished {}",
+        "the submitting thread was {phase}, of {} lists, for {:.1} ms; {}; objects let go at once {} and after a running submission {} (still waiting {}); submissions started {} finished {}",
         SUBMITTING[1].load(Ordering::Relaxed),
         ms(SUBMITTING[2].load(Ordering::Relaxed)),
         crate::pipeline::library_removal_note(),
-        RETIREMENTS[0].load(Ordering::Relaxed),
-        RETIREMENTS[1].load(Ordering::Relaxed),
+        retired[0],
+        retired[1],
+        retired[2],
         STARTED.load(Ordering::Relaxed),
         FINISHED.load(Ordering::Relaxed),
     );
@@ -954,6 +947,38 @@ static ON_FAILURE: OnceLock<fn(&str) -> !> = OnceLock::new();
 /// Sets what a host GPU failure does (the runtime's crash report).
 pub fn on_failure(report: fn(&str) -> !) {
     let _ = ON_FAILURE.set(report);
+}
+
+/// After a submission's wait could not be set up: whether the card is now
+/// known to run none of it, so what it reads may be released.
+///
+/// - The device is removed: nothing more runs (true).
+/// - The signal failed on a live device: the fence never says when the
+///   lists end (false; the caller stops the run rather than guess).
+/// - The signal was queued (only the event failed): the fence is polled
+///   until it reaches `value`, or reads `u64::MAX` (removal) (true).
+fn finished_after_failed_wait(device: &ID3D12Device, fence: &ID3D12Fence, value: u64, signalled: bool) -> bool {
+    // SAFETY: plain queries on live objects.
+    if unsafe { device.GetDeviceRemovedReason() }.is_err() {
+        return true;
+    }
+    if !signalled {
+        return false;
+    }
+    let mut spins = 0u32;
+    loop {
+        // SAFETY: a plain query.
+        let completed = unsafe { fence.GetCompletedValue() };
+        if completed >= value {
+            return true;
+        }
+        spins = spins.saturating_add(1);
+        if spins < 64 {
+            std::thread::yield_now();
+        } else {
+            std::thread::sleep(std::time::Duration::from_micros(100));
+        }
+    }
 }
 
 /// Ends the run on a host GPU failure: what failed, the removal reason and
@@ -2835,7 +2860,7 @@ enum Step {
     GpuWrite(std::sync::Arc<crate::shadow::Shadow>, usize, usize),
     /// Brings a texture's staging buffer up to date: once per submission,
     /// whichever lists sample it, until a `Copy` or `Run` intervenes.
-    Texture(std::sync::Arc<crate::texture::Staging>),
+    Texture(crate::texture::owner::Staged),
     /// Reads a CPU-written linear movie plane into a per-list upload buffer.
     Plane((usize, usize), Box<dyn Fn() + Send>),
     /// A title buffer copy that the list does on the card ([`place`]): what
@@ -2913,7 +2938,8 @@ struct Deferred {
     guest_maps: Vec<std::sync::Arc<crate::descriptor::host::GuestMap>>,
     /// Destination, source, bytes.
     copies: Vec<Step>,
-    uploads: Vec<ID3D12Resource>,
+    /// Upload buffers held for the list's commands (in [`Deferred::pins`]).
+    uploads: u64,
     /// Pooled per-copy upload buffers returned to [`LIST_UPLOAD_POOL`] when dropped.
     pooled_uploads: Vec<ListUpload>,
     /// Standalone upload footprints kept through this list's fence (movie planes).
@@ -2924,9 +2950,10 @@ struct Deferred {
     /// The bytes of `uploads` (counted in [`ALIVE`] while they are held).
     upload_bytes: u64,
     /// Host objects the list's commands name (pipelines, root signatures,
-    /// descriptor heaps): the title may release its objects before it
-    /// submits the list.
-    kept: Vec<windows::core::IUnknown>,
+    /// descriptor heaps), and the upload buffers they read: the title may
+    /// release its objects before it submits the list. Held by the C17 pin
+    /// set ([`pins::Pins`]) and released, in pin order, at reset.
+    pins: pins::Pins,
     /// The pipelines [`HostList::bind_pipeline`] kept, by address.
     bound: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Buffer ranges refreshed since the last title copy (host copy,
@@ -2971,7 +2998,8 @@ impl Deferred {
         ALIVE[6].fetch_add(1, Ordering::Relaxed);
         ALIVE[7].fetch_add(size, Ordering::Relaxed);
         self.upload_bytes += size;
-        self.uploads.push(buffer);
+        self.uploads += 1;
+        self.pins.pin(buffer);
     }
 
     /// Holds a pooled upload buffer until the list is reset and returns it to
@@ -2997,10 +3025,10 @@ impl Drop for Deferred {
         // Drop `copies` first so `Step::Fill(_, _, _, Some(FillTo::Buffer(..)))`
         // releases its local clones before `give_list_uploads` checks `references == 1`.
         self.copies.clear();
-        let count = self.uploads.len() + self.pooled_uploads.len();
+        let count = self.uploads + self.pooled_uploads.len() as u64;
         give_chunks(std::mem::take(&mut self.plane_uploads));
         give_list_uploads(std::mem::take(&mut self.pooled_uploads));
-        ALIVE[6].fetch_sub(count as u64, Ordering::Relaxed);
+        ALIVE[6].fetch_sub(count, Ordering::Relaxed);
         ALIVE[7].fetch_sub(self.upload_bytes, Ordering::Relaxed);
     }
 }
@@ -3216,7 +3244,56 @@ static QUEUE_ORDER: Mutex<u64> = Mutex::new(0);
 /// ([`relay`]): landings, flights landed, microseconds it waited for the
 /// card with nothing to land, microseconds it waited for fetches of card
 /// copies' pieces, microseconds of landing in all.
+/// What [`Batch::texture_due`] tells staging buffers apart by: the address
+/// of what is held (an `Arc`'s value, a C17 staging record's payload).
+pub(crate) trait Held {
+    fn held_at(&self) -> usize;
+}
+
+impl<T> Held for std::sync::Arc<T> {
+    fn held_at(&self) -> usize {
+        std::sync::Arc::as_ptr(self) as *const () as usize
+    }
+}
+
+impl Held for crate::texture::owner::Staged {
+    fn held_at(&self) -> usize {
+        Self::as_ptr(self) as usize
+    }
+}
+
 static RELAY_STATS: [std::sync::atomic::AtomicU64; 5] = [const { std::sync::atomic::AtomicU64::new(0) }; 5];
+
+/// Tests only: fetches of card copies' pieces that ran on the relay's own
+/// copy queue (`VICTORY_RELAY_COPY=1`) and were waited for.
+#[cfg(test)]
+static RELAY_COPY_FETCHES: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+
+/// Tests only, positive evidence that the relay ran (no frame-rate line
+/// resets the counts in a test process): landings by the thread that lands
+/// flights, flights it landed, and fetches it sent on the relay copy queue.
+#[cfg(test)]
+pub(crate) fn relayed() -> [u64; 3] {
+    [
+        RELAY_STATS[0].load(Ordering::Relaxed),
+        RELAY_STATS[1].load(Ordering::Relaxed),
+        RELAY_COPY_FETCHES.load(Ordering::Relaxed),
+    ]
+}
+
+/// Positive evidence that the relay ran the test's flights, not only that
+/// its switches were read: the thread that lands flights landed more of
+/// them than at `before` ([`relayed`]), and with `copy` at
+/// least one fetch of card copies' pieces ran on the relay copy queue.
+#[cfg(test)]
+pub(crate) fn relay_ran(before: [u64; 3], copy: bool) {
+    let after = crate::host::relayed();
+    eprintln!("relay landings, flights landed, copy-queue fetches: {before:?} -> {after:?}");
+    assert!(after[1] > before[1], "no flight was landed by the relay thread (relay NOT TESTED)");
+    if copy {
+        assert!(after[2] > before[2], "no fetch ran on the relay copy queue (relay copy queue NOT TESTED)");
+    }
+}
 
 /// Of the line's things in order (a flight: the value signalled on the
 /// host's fence behind it; a write or a signal behind a flight: `None`):
@@ -6006,6 +6083,8 @@ impl Host {
                     #[cfg(feature = "diagnostics")]
                     let _card = crate::timeline::card_wait(None);
                     WaitForSingleObject(event, INFINITE);
+                    #[cfg(test)]
+                    RELAY_COPY_FETCHES.fetch_add(1, Ordering::Relaxed);
                     return Ok(behind);
                 }
                 // In the order of the queue: the sends of title bytes so
@@ -6713,7 +6792,13 @@ impl Host {
                             stood(waiting);
                             working(true);
                         }
-                        Err(e) => tracing::warn!(error = %e, "submissions sent ahead not waited for"),
+                        Err(e) => {
+                            // Their signals were queued when they were sent:
+                            // poll the fence rather than land (and store
+                            // FINISHED for) lists the card may still run.
+                            finished_after_failed_wait(&self.device, &self.fence, *submitted, true);
+                            tracing::warn!(error = %e, "submissions sent ahead: event failed; waited for the fence by polling");
+                        }
                     }
                 }
                 let gpu = waiting.elapsed();
@@ -7321,10 +7406,9 @@ impl Host {
                     }
                 }
                 self.card_sent();
-                let waited = self
-                    .queue
-                    .Signal(&self.fence, *submitted)
-                    .and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
+                let signalled = self.queue.Signal(&self.fence, *submitted);
+                let waited =
+                    signalled.clone().and_then(|()| self.fence.SetEventOnCompletion(*submitted, self.event));
                 #[cfg(feature = "diagnostics")]
                 crate::timeline::sent(sending, *submitted, stamp, two_queues::title_kind() == Some(two_queues::COMPUTE));
                 match waited {
@@ -7348,7 +7432,17 @@ impl Host {
                             tracing::error!(error = %e, "DESC5BCD-C signal/event failed; no reuse");
                             std::process::abort();
                         }
-                        tracing::warn!(error = %e, "host submission not waited for");
+                        // FINISHED is stored below as if this submission
+                        // ran to its end: retired objects, the lists' pins
+                        // and staging are released or reused on that word.
+                        // Never let it stand while the card may still run
+                        // the lists (TEXTURE.NUKE P0.5, failed submission).
+                        if !finished_after_failed_wait(&self.device, &self.fence, *submitted, signalled.is_ok()) {
+                            fail(format_args!(
+                                "a host submission could not be followed by a signal ({e}); its end cannot be known"
+                            ));
+                        }
+                        tracing::warn!(error = %e, "host submission's event failed; waited for its fence by polling");
                     },
                 }
             }
@@ -7970,7 +8064,16 @@ impl HostList {
         self.upscale.store(0, Ordering::Relaxed);
         self.hudless.store(0, Ordering::Relaxed);
         *self.coming.lock().unwrap_or_else(|e| e.into_inner()) = None;
-        *self.deferred() = Deferred::default();
+        {
+            // The pins are released here, then their native set (and its
+            // storage) is kept for the next recording: no allocation per
+            // list once it has grown.
+            let mut deferred = self.deferred();
+            let mut pins = std::mem::take(&mut deferred.pins);
+            pins.release_all();
+            *deferred = Deferred::default();
+            deferred.pins = pins;
+        }
         self.states.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.twins.lock().unwrap_or_else(|e| e.into_inner()).clear();
         self.drawn.lock().unwrap_or_else(|e| e.into_inner()).clear();
@@ -8623,9 +8726,8 @@ impl HostList {
         {
             let deferred = self.deferred();
             if !(deferred.copies.is_empty()
-                && deferred.uploads.is_empty()
                 && deferred.pooled_uploads.is_empty()
-                && deferred.kept.is_empty()
+                && deferred.pins.is_empty()
                 && deferred.textures.is_empty()
                 && deferred.writes.is_empty()
                 && deferred.backs.is_empty()
@@ -8664,8 +8766,8 @@ impl HostList {
             if !deferred.bound.insert(pso.as_raw() as usize) {
                 return;
             }
-            deferred.kept.push(pso.clone().into());
-            deferred.kept.push(root.clone().into());
+            deferred.pins.pin(pso.clone());
+            deferred.pins.pin(root.clone());
         }
         self.used_pipeline(name);
     }
@@ -9100,9 +9202,7 @@ impl HostList {
 
     /// Keeps `object` alive until the list is reset.
     pub(crate) fn keep(&self, object: &impl Interface) {
-        if let Ok(object) = object.cast::<windows::core::IUnknown>() {
-            self.deferred().kept.push(object);
-        }
+        self.deferred().pins.pin(object.clone());
     }
 
     /// Whether this is the first time since the reset that the list asks
@@ -9166,7 +9266,7 @@ impl HostList {
 
     /// Brings a texture's staging buffer up to date when the list is
     /// submitted, keeping it alive until the list is reset.
-    pub(crate) fn defer_texture(&self, staging: std::sync::Arc<crate::texture::Staging>) {
+    pub(crate) fn defer_texture(&self, staging: crate::texture::owner::Staged) {
         self.deferred().copies.push(Step::Texture(staging));
     }
 
@@ -9741,7 +9841,7 @@ struct Batch {
     /// or due to be.
     textures: std::collections::HashSet<usize, std::hash::BuildHasherDefault<AddressHash>>,
     /// Those due ([`Batch::refresh_textures`]).
-    due: Vec<std::sync::Arc<crate::texture::Staging>>,
+    due: Vec<crate::texture::owner::Staged>,
     /// What copies at their place in the submission's lists put into title
     /// memory ([`place`]): the host copy, the title address, the bytes.
     placed: Vec<(std::sync::Arc<crate::shadow::Shadow>, usize, Vec<u8>)>,
@@ -10110,8 +10210,8 @@ impl Batch {
 
     /// Whether `staging` is still to be refreshed in this submission (and
     /// notes it refreshed).
-    fn texture_due<T>(&mut self, staging: &std::sync::Arc<T>) -> bool {
-        self.textures.insert(std::sync::Arc::as_ptr(staging) as *const () as usize)
+    fn texture_due<T: Held>(&mut self, staging: &T) -> bool {
+        self.textures.insert(staging.held_at())
     }
 
     /// Before a step that writes title memory: pending refreshes are done
@@ -13616,3 +13716,35 @@ mod batch {   // Batch::texture_due lives here; `mod tests` is already taken at 
     }
 }
 
+
+#[cfg(test)]
+mod failed_wait_tests {
+    use super::*;
+
+    /// TEXTURE.NUKE P0.5: when a submission's wait cannot be set up, its end
+    /// is waited for by the fence (never assumed), and a signal that never
+    /// went out on a live device is refused.
+    #[test]
+    fn a_failed_wait_polls_the_fence_and_refuses_an_unsignalled_submission() {
+        let Some(host) = host() else {
+            eprintln!("no host GPU, skipped");
+            return;
+        };
+        // SAFETY: a new fence on the live device.
+        let fence: ID3D12Fence = unsafe { host.device.CreateFence(0, D3D12_FENCE_FLAG_NONE) }.unwrap();
+        assert!(!finished_after_failed_wait(&host.device, &fence, 5, false), "no signal on a live device");
+        let late = fence.clone();
+        let started = std::time::Instant::now();
+        let signaller = std::thread::spawn(move || {
+            std::thread::sleep(std::time::Duration::from_millis(60));
+            // SAFETY: a CPU-side signal of our fence.
+            unsafe { late.Signal(5) }.unwrap();
+        });
+        assert!(finished_after_failed_wait(&host.device, &fence, 5, true));
+        let waited = started.elapsed();
+        // SAFETY: a plain query.
+        assert!(unsafe { fence.GetCompletedValue() } >= 5, "returned before the fence reached its value");
+        assert!(waited >= std::time::Duration::from_millis(50), "returned after {waited:?}");
+        signaller.join().unwrap();
+    }
+}

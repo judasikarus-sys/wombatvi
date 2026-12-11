@@ -1727,6 +1727,7 @@ mod tests {
             return;
         };
         assert!(relay_exact() && stage() == 2, "set VICTORY_RELAY=2 VICTORY_CARD_STEPS=2");
+        let relayed = crate::host::relayed();
         // Two title buffers: in the first a copy within it, from it into the
         // second, and back.
         let (title, start) = {
@@ -1828,5 +1829,6 @@ mod tests {
         eprintln!("{done} of 48 copies were done on the card, {} submissions waited", DONE[3].load(Ordering::Relaxed));
         eprintln!("settles for title memory under shader writes: {}", LATE_STATS[WHY_STALE].load(Ordering::Relaxed));
         assert!(done >= 20, "only {done} copies were done on the card");
+        crate::host::relay_ran(relayed, false);
     }
 }

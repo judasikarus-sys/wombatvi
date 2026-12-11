@@ -1,7 +1,8 @@
 //! `xg_xs.dll`: the console's texture layout library. Titles ask it which
 //! swizzle mode a texture should use, how large it is, where each mip and
 //! slice lies, and to copy linear data into tiled memory and back. Served
-//! from `wombatvi_formats::texture`.
+//! from the Fortran texture layout engine (`wombatvi_gpu::title_texture`;
+//! TEXTURE.NUKE P0.8, was `wombatvi_formats::texture`).
 //!
 //! The title imports `XGCreateTextureComputer` and
 //! `XGSuggestSwizzleMode` and calls these computer methods: Release (0x08),
@@ -13,7 +14,8 @@
 
 use std::sync::atomic::{AtomicU32, Ordering};
 
-use wombatvi_formats::texture::{Dimension, Error, Layout, Swizzle, Texture, TextureDesc};
+use wombatvi_formats::texture::{Dimension, Error, Swizzle, TextureDesc};
+use wombatvi_gpu::{TitleLayout, TitleTexture};
 
 use super::xasync::{E_INVALIDARG, E_NOTIMPL};
 use super::xgameruntime::{HRESULT, S_OK};
@@ -91,7 +93,7 @@ pub struct Computer {
     refs: AtomicU32,
     desc: ResourceDesc,
     mips: u32,
-    texture: Texture,
+    texture: TitleTexture,
 }
 
 type This = *mut Computer;
@@ -121,7 +123,7 @@ pub extern "system" fn XGCreateTextureComputer(
         size = texture.size,
         "texture computer"
     );
-    let mips = texture.planes[0].layout.mips.len() as u32;
+    let mips = texture.planes[0].layout.mip_count();
     let computer = Box::new(Computer {
         vtable: &VTABLE,
         refs: AtomicU32::new(1),
@@ -134,7 +136,7 @@ pub extern "system" fn XGCreateTextureComputer(
     S_OK
 }
 
-fn texture(desc: &ResourceDesc) -> Option<Texture> {
+fn texture(desc: &ResourceDesc) -> Option<TitleTexture> {
     let dimension = match desc.dimension {
         TEXTURE_1D => Dimension::Tex1d,
         3 => Dimension::Tex2d,
@@ -147,7 +149,7 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         l if l & !0xff == SWIZZLED => Swizzle(l & 0xff),
         _ => return None,
     };
-    let texture = Texture::new(&TextureDesc {
+    let texture = wombatvi_gpu::title_texture(&TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -156,10 +158,9 @@ fn texture(desc: &ResourceDesc) -> Option<Texture> {
         format: desc.format,
         samples: desc.samples.max(1),
         swizzle,
-    })
-    .ok()?;
+    })?;
     // The layout struct has room for 15 mips.
-    (texture.planes[0].layout.mips.len() <= MIPS).then_some(texture)
+    (texture.planes[0].layout.mip_count() as usize <= MIPS).then_some(texture)
 }
 
 const MIPS: usize = 15;
@@ -230,21 +231,23 @@ fn tail_swizzle(swizzle: Swizzle) -> u32 {
     }
 }
 
-fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
-    let m = &l.mips[i];
-    let bpe = u64::from(l.desc.element_bytes);
-    let block = l.desc.block;
+fn mip_out(desc: &ResourceDesc, l: &TitleLayout, i: usize) -> MipOut {
+    let Some(m) = l.mip(i as u32) else {
+        return MipOut::default();
+    };
+    let bpe = u64::from(l.element_bytes());
+    let block = l.texel_block();
     let three_d = desc.dimension == TEXTURE_3D;
     let array = u32::from(desc.depth_or_array).max(1);
     let mut out = MipOut {
         pitch_texels: m.pitch * block,
-        pitch_bytes: m.pitch * l.desc.element_bytes,
+        pitch_bytes: m.pitch * l.element_bytes(),
         padded: [m.pitch, m.rows, if three_d { m.depth_pitch } else { array }],
         elements: [m.width, m.height],
         texels: [((desc.width >> i) as u32).max(1), (desc.height >> i).max(1)],
         depth_or_array: if three_d { m.depth } else { array },
-        samples: l.desc.samples,
-        slice_depth: l.block[2],
+        samples: l.samples(),
+        slice_depth: l.block()[2],
         ..MipOut::default()
     };
     let slice = u64::from(m.pitch) * u64::from(m.rows) * bpe;
@@ -252,21 +255,21 @@ fn mip_out(desc: &ResourceDesc, l: &Layout, i: usize) -> MipOut {
     match m.tail {
         None => {
             out.offset = m.offset;
-            out.slice_size = slice * u64::from(l.desc.samples);
+            out.slice_size = slice * u64::from(l.samples());
             out.size = out.slice_size * depth;
-            out.alignment = l.alignment as u32;
-            out.swizzle = l.desc.swizzle.0;
+            out.alignment = l.alignment() as u32;
+            out.swizzle = l.swizzle();
         }
-        Some(t) => {
+        Some((tail_offset, tail_x, tail_y)) => {
             out.in_tail = 1;
             out.alignment = 256;
-            out.swizzle = tail_swizzle(l.desc.swizzle);
-            if l.thick {
+            out.swizzle = tail_swizzle(Swizzle(l.swizzle()));
+            if l.thick() {
                 // A 3D tail mip is placed by position, not by offset.
-                out.slice_size = l.alignment / u64::from(l.block[2]);
-                out.tail_position = t.x | t.y << 11;
+                out.slice_size = l.alignment() / u64::from(l.block()[2]);
+                out.tail_position = tail_x | tail_y << 11;
             } else {
-                out.offset = u64::from(t.offset);
+                out.offset = u64::from(tail_offset);
                 out.slice_size = slice;
             }
             out.size = out.slice_size * depth;
@@ -316,14 +319,14 @@ extern "system" fn layout(this: This, out: *mut LayoutOut) -> HRESULT {
             (false, true) => 7,
             (false, false) => 1,
         };
-        plane.size = l.size;
-        plane.slice_size = l.slice_size;
+        plane.size = l.size();
+        plane.slice_size = l.slice_size();
         plane.offset = p.offset;
-        plane.alignment = l.alignment;
-        plane.element_bytes = l.desc.element_bytes;
-        plane.standard_mips = l.first_tail_mip;
-        plane.tail_mips = c.mips - l.first_tail_mip;
-        for (i, mip) in plane.mips.iter_mut().take(l.mips.len()).enumerate() {
+        plane.alignment = l.alignment();
+        plane.element_bytes = l.element_bytes();
+        plane.standard_mips = l.first_tail_mip();
+        plane.tail_mips = c.mips - l.first_tail_mip();
+        for (i, mip) in plane.mips.iter_mut().take(l.mip_count() as usize).enumerate() {
             *mip = mip_out(&c.desc, l, i);
         }
     }
@@ -333,7 +336,7 @@ extern "system" fn layout(this: This, out: *mut LayoutOut) -> HRESULT {
 /// The plane, its mip and array slice for a subresource index, and the
 /// tiled bytes and the linear bytes the copy touches.
 struct CopyArgs<'a> {
-    layout: &'a Layout,
+    layout: &'a TitleLayout,
     mip: u32,
     slice: u32,
     tiled: usize,
@@ -350,15 +353,15 @@ fn copy_args(
     let p = c.texture.planes.get(plane as usize)?;
     let l = &p.layout;
     let (mip, slice) = (subresource % c.mips, subresource / c.mips);
-    let m = l.mips.get(mip as usize)?;
-    let bytes = m.width as usize * l.desc.element_bytes as usize;
-    let depths = l.subresource_depth(mip) as usize;
+    let m = l.mip(mip)?;
+    let bytes = m.width as usize * l.element_bytes() as usize;
+    let depths = m.depth as usize;
     let linear = (depths - 1) * depth as usize + (m.height as usize - 1) * row as usize + bytes;
     Some(CopyArgs {
         layout: l,
         mip,
         slice,
-        tiled: (p.offset + l.size) as usize,
+        tiled: (p.offset + l.size()) as usize,
         linear,
     })
 }
@@ -478,25 +481,26 @@ extern "system" fn tiling(
 ) -> HRESULT {
     let c = computer(this);
     let l = &c.texture.planes[0].layout;
-    if l.alignment != TILE {
+    if l.alignment() != TILE {
         return E_FAIL;
     }
-    if l.thick {
+    if l.thick() {
         return E_NOTIMPL;
     }
-    let standard = l.first_tail_mip;
+    let standard = l.first_tail_mip();
     let tail = standard < c.mips;
     let tail_tiles = match standard {
-        0 => l.slice_size / TILE,
-        s if s < c.mips => l.mips[s as usize - 1].offset / TILE,
+        0 => l.slice_size() / TILE,
+        s if s < c.mips => l.mip(s - 1).map_or(0, |m| m.offset) / TILE,
         _ => 0,
     };
-    let block = l.desc.block;
+    let block = l.texel_block();
+    let blocks = l.block();
     // SAFETY: each output is null or room for its value; `out` has room
     // for `*count` entries.
     unsafe {
         if let Some(t) = tiles.as_mut() {
-            *t = (l.size / TILE) as u32;
+            *t = (l.size() / TILE) as u32;
         }
         if let Some(p) = packed.as_mut() {
             *p = PackedMips {
@@ -507,14 +511,14 @@ extern "system" fn tiling(
             };
         }
         if let Some(s) = shape.as_mut() {
-            *s = [l.block[0] * block, l.block[1] * block, l.block[2]];
+            *s = [blocks[0] * block, blocks[1] * block, blocks[2]];
         }
         if let Some(n) = count.as_mut() {
-            let slices = if tail { l.slices.min(2) } else { l.slices };
+            let slices = if tail { l.slices().min(2) } else { l.slices() };
             let wanted = (standard * slices).saturating_sub(first).min(*n);
             for i in 0..wanted {
                 let (slice, mip) = ((first + i) / standard, (first + i) % standard);
-                let m = &l.mips[mip as usize];
+                let Some(m) = l.mip(mip) else { break };
                 let entry = if tail && slice > 0 {
                     SubresourceTiling {
                         width: 0,
@@ -524,10 +528,10 @@ extern "system" fn tiling(
                     }
                 } else {
                     SubresourceTiling {
-                        width: m.pitch / l.block[0],
-                        height: (m.rows / l.block[1]) as u16,
+                        width: m.pitch / blocks[0],
+                        height: (m.rows / blocks[1]) as u16,
                         depth: 1,
-                        start: ((u64::from(slice) * l.slice_size + m.offset) / TILE) as u32,
+                        start: ((u64::from(slice) * l.slice_size() + m.offset) / TILE) as u32,
                     }
                 };
                 out.add(i as usize).write(entry);

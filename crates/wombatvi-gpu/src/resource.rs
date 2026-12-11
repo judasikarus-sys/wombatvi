@@ -160,7 +160,28 @@ fn console_plane(format: u32) -> Option<(u32, u32, bool)> {
 /// A texture's layout in console memory, as the console's layout library
 /// gives it (`wombatvi-hle`'s `xg` serves the same): the description's
 /// layout field is `0x100 | swizzle mode`, 1 linear, 0 the library's pick.
+#[cfg(test)]
 pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
+    texture::Texture::new(&texture_desc(desc)?).ok()
+}
+
+/// TEXTURE.NUKE P0.3: the Fortran engine's layout of the first data plane
+/// of [`texture_layout`] and the number of planes (`wtl::first_plane`); the
+/// production source of mip, pitch and read-span arithmetic.
+pub(crate) fn native_layout(desc: &ResourceDesc) -> Option<(Box<crate::texture::wtl::WtlLayout>, usize)> {
+    crate::texture::wtl::first_plane(&texture_desc(desc)?)
+}
+
+/// What the upload can read (`crate::texture` `staging`): a console layout
+/// the engine takes, in no XOR mode. TEXTURE.NUKE P0.3: from the engine's
+/// plane 0 (was `texture_layout`'s; parity: `read_from_equals_the_rust_rule`).
+fn upload_readable(desc: &ResourceDesc) -> bool {
+    native_layout(desc).is_some_and(|(l, _)| !texture::Swizzle(l.desc.swizzle).xor())
+}
+
+/// The console texture description of a resource description (see
+/// [`texture_layout`]), `None` for what has no console layout.
+fn texture_desc(desc: &ResourceDesc) -> Option<texture::TextureDesc> {
     use texture::{Dimension, Swizzle, TextureDesc};
     const TEXTURE_1D: u32 = 2;
     const TEXTURE_2D: u32 = 3;
@@ -181,7 +202,7 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         l if l & !0xff == 0x100 => Swizzle(l & 0xff),
         _ => return None,
     };
-    texture::Texture::new(&TextureDesc {
+    Some(TextureDesc {
         dimension,
         width: u32::try_from(desc.width).ok()?,
         height: desc.height,
@@ -191,7 +212,6 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
         samples: desc.sample_count.max(1),
         swizzle,
     })
-    .ok()
 }
 
 /// Bytes and alignment a resource takes: buffers their width (64 KiB
@@ -199,19 +219,22 @@ pub(crate) fn texture_layout(desc: &ResourceDesc) -> Option<texture::Texture> {
 /// every mip of every array slice and sample, packed, 64 KiB aligned),
 /// rounded up to the alignment.
 fn footprint(desc: &ResourceDesc) -> Option<AllocationInfo> {
+    // TEXTURE.NUKE P0.3: the planes (depth, then the console's separate
+    // stencil plane), their total size and alignment come from the Fortran
+    // layout engine (`wombatvi_wtl_planes_v1`).
     if desc.dimension != BUFFER
-        && let Some(t) = texture_layout(desc)
+        && let Some((size, layout_alignment)) = texture_desc(desc).and_then(|t| crate::texture::wtl::extent(&t))
     {
         // As the console: the layout's own alignment unless more is asked
         // (4 KiB for 4 KiB modes, where PC says 64 KiB).
         // The title keeps these sizes in its texture tables, and its streaming
         // asserts when they disagree with the streamed layout.
-        let alignment = desc.alignment.max(t.alignment);
+        let alignment = desc.alignment.max(layout_alignment);
         if !alignment.is_power_of_two() {
             return None;
         }
         return Some(AllocationInfo {
-            size: t.size.checked_next_multiple_of(alignment)?,
+            size: size.checked_next_multiple_of(alignment)?,
             alignment,
         });
     }
@@ -330,6 +353,14 @@ pub(crate) fn stands_in(this: This) -> bool {
         && host_resource(this)
             // SAFETY: a live resource.
             .is_some_and(|host| unsafe { host.GetDesc() }.Format.0 as u32 == target_format(own))
+}
+
+/// TEXTURE.NUKE P0.6: whether `this` is a title texture in a format without
+/// alpha (R9G9B9E5, 67) whose host copy is in its stand-in, which has alpha
+/// ([`target_format`]).
+#[cfg(windows)]
+pub(crate) fn stands_in_without_alpha(this: This) -> bool {
+    !this.is_null() && pc_format(resource(this).desc.format) == 67 && stands_in(this)
 }
 
 /// Depth textures the title also asks unordered access for (the console
@@ -1366,7 +1397,9 @@ unsafe impl Sync for NativeTexture {}
 
 #[cfg(windows)]
 impl NativeTexture {
-    fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> Self {
+    /// Takes `texture`'s COM reference into the native owner (any
+    /// `ID3D12Resource`: host textures, staging buffers).
+    pub(crate) fn new(texture: windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> Self {
         use windows::core::Interface;
         let mut owner = std::mem::MaybeUninit::uninit();
         // SAFETY: init takes the owned COM reference and initializes the record.
@@ -1509,12 +1542,14 @@ pub(crate) fn first_mip(view: &[u32]) -> u32 {
 /// The level from which on a texture of layout `layout` is read for a view
 /// that starts at `first`: the smallest levels share a block and are read
 /// together; 0 where the larger ones lie between the smaller ones.
-pub(crate) fn read_from(layout: &wombatvi_formats::texture::Layout, first: u32) -> u32 {
-    if layout.slices != 1 || layout.mips.is_empty() {
+/// TEXTURE.NUKE P0.3: on the Fortran engine's layout (it replaced the Rust
+/// `Layout`; `read_from_equals_the_rust_rule` pins the two).
+pub(crate) fn read_from(layout: &crate::texture::wtl::WtlLayout, first: u32) -> u32 {
+    if layout.slices != 1 || layout.mips == 0 {
         return 0;
     }
-    let first = first.min(layout.first_tail_mip).min(layout.mips.len() as u32 - 1);
-    if layout.bytes_from(first) < layout.size { first } else { 0 }
+    let first = first.min(layout.first_tail_mip).min(layout.mips - 1);
+    if crate::texture::wtl::bytes_from(layout, first) < layout.size { first } else { 0 }
 }
 
 /// The level a host copy begins at for views that start at `first`: one the
@@ -1532,15 +1567,14 @@ fn base_level(desc: &ResourceDesc, first: u32) -> u32 {
     {
         return 0;
     }
-    let Some(t) = texture_layout(desc).filter(|t| t.planes.len() == 1) else {
+    let Some((layout, 1)) = native_layout(desc) else {
         return 0;
     };
-    let layout = &t.planes[0].layout;
-    if layout.desc.swizzle.xor() {
+    if texture::Swizzle(layout.desc.swizzle).xor() {
         return 0;
     }
-    let block = u64::from(layout.desc.block.max(1));
-    let mut base = read_from(layout, first).min(u32::from(desc.mip_levels) - 1);
+    let block = u64::from(layout.desc.texel_block.max(1));
+    let mut base = read_from(&layout, first).min(u32::from(desc.mip_levels) - 1);
     let whole = |side: u64| side != 0 && side.is_multiple_of(block);
     while base > 0 && !(whole(desc.width >> base) && whole(u64::from(desc.height) >> base)) {
         base -= 1;
@@ -1565,11 +1599,10 @@ pub(crate) fn placed_bytes_from(desc: &[u32; 14], first: u32) -> Option<u64> {
             let whole = placed_bytes(desc)?;
             // SAFETY: 56 bytes in the description's layout.
             let d = unsafe { desc.as_ptr().cast::<ResourceDesc>().read_unaligned() };
-            let Some(t) = texture_layout(&d).filter(|t| t.planes.len() == 1) else {
+            let Some((layout, 1)) = native_layout(&d) else {
                 return Some(whole);
             };
-            let layout = &t.planes[0].layout;
-            Some(layout.bytes_from(read_from(layout, first)).min(whole))
+            Some(crate::texture::wtl::bytes_from(&layout, read_from(&layout, first)).min(whole))
         })
     })
 }
@@ -1809,7 +1842,9 @@ fn alias_plans() -> bool {
 /// The guest layout of a texture's first plane, for the layout engine.
 #[cfg(windows)]
 pub(crate) fn guest_layout(desc: &ResourceDesc) -> Option<crate::texture::registry::WtlDesc> {
-    texture_layout(desc).map(|t| crate::texture::registry::WtlDesc::of(&t.planes[0].layout.desc))
+    // TEXTURE.NUKE P0.3: the engine's own plane-0 description (equal to the
+    // Rust plane's: `read_from_equals_the_rust_rule`).
+    native_layout(desc).map(|(l, _)| l.desc)
 }
 
 /// Says once per kind of pair (at most 64) what [`alias_of`] found for a view
@@ -2009,7 +2044,7 @@ fn hosted(this: This, make: bool) -> Option<Made> {
             let start = r.data() as u64;
             // What the upload can read: a console layout, no XOR mode
             // (`crate::texture` `staging`).
-            let readable = texture_layout(&r.desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor());
+            let readable = upload_readable(&r.desc);
             let partly = readable
                 && bytes >= crate::tiles::floor()
                 && (!crate::texture::committed(r.data().cast_const(), bytes as usize)
@@ -2564,7 +2599,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
     let video = crate::host::host().and_then(|h| h.video_memory());
     let noted_us = began.elapsed().as_micros() as u64;
     let walk = move || {
-        fn texels(m: &texture::Mip) -> u64 {
+        fn texels(m: &crate::texture::wtl::WtlMip) -> u64 {
             u64::from(m.width) * u64::from(m.height) * u64::from(m.depth)
         }
         let began = std::time::Instant::now();
@@ -2582,7 +2617,8 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
                 on_demand[1] += bytes;
                 continue;
             }
-            let Some(layout) = texture_layout(&desc).map(|t| t.planes[0].layout.clone()) else {
+            // TEXTURE.NUKE P0.3: the engine's plane-0 layout.
+            let Some((layout, _)) = native_layout(&desc) else {
                 c[6] += 1;
                 continue;
             };
@@ -2593,7 +2629,7 @@ pub(crate) fn card_accounting(room: bool, due: [u64; 5], never: Vec<(u64, u64)>,
             // Every slice holds the whole chain: the levels of the tail in
             // its first block, the others after it from the smallest up
             // (`wombatvi_formats::texture::Layout`).
-            let mips = &layout.mips;
+            let mips = &layout.mip[..(layout.mips as usize).min(layout.mip.len())];
             let tail = (layout.first_tail_mip as usize).min(mips.len());
             let there = |from: u64, to: u64| {
                 (0..u64::from(layout.slices)).all(|slice| {
@@ -3385,7 +3421,7 @@ fn host_texture_as(
     if fills(desc)
         && d.sample_count <= 1
         && clear_value.is_none()
-        && texture_layout(desc).is_some_and(|t| !t.planes[0].layout.desc.swizzle.xor())
+        && upload_readable(desc)
         // SAFETY: the description has the host layout, as below.
         && let Some(t) = unsafe {
             let state = D3D12_RESOURCE_STATES(crate::host::legal_for(d.flags, crate::host::texture_state(state)) as i32);
@@ -3420,7 +3456,9 @@ fn host_texture_as(
         return Some(t);
     }
     let mut texture: Option<ID3D12Resource> = None;
-    let made = if reserved {
+    let made = if host_copy_fails(2) {
+        Err(windows::Win32::Foundation::E_OUTOFMEMORY.into())
+    } else if reserved {
         // The card's own layout of 64 KiB tiles, which a reserved texture
         // must have.
         d.layout = D3D12_TEXTURE_LAYOUT_64KB_UNDEFINED_SWIZZLE.0 as u32;
@@ -3971,10 +4009,10 @@ pub(crate) fn texture_kind(this: This) -> Option<(u64, u32, u32)> {
 /// memory and the bytes that layout takes, for `crate::texback`; `None` for
 /// a buffer or a texture with planes. An `R32_FLOAT` texture at a 64 KiB
 /// boundary in `SW_64KB_R_X` (a water height map) is addressed with the
-/// console's pipes and packers
-/// ([`wombatvi_formats::texture::Layout::configure_render_xor`]).
+/// console's pipes and packers. TEXTURE.NUKE P0.8: the Fortran engine
+/// (`wtl::TitleLayout`; was the Rust `Layout` with `configure_render_xor`).
 #[cfg(windows)]
-pub(crate) fn title_texture(this: This) -> Option<(wombatvi_formats::texture::Layout, usize, usize)> {
+pub(crate) fn title_texture(this: This) -> Option<(crate::texture::wtl::TitleLayout, usize, usize)> {
     if this.is_null() {
         return None;
     }
@@ -3982,21 +4020,23 @@ pub(crate) fn title_texture(this: This) -> Option<(wombatvi_formats::texture::La
     if r.desc.dimension == BUFFER {
         return None;
     }
-    let t = texture_layout(&r.desc)?;
-    let [mut plane]: [_; 1] = t.planes.try_into().ok()?;
+    let desc = texture_desc(&r.desc)?;
+    let (layout, 1) = crate::texture::wtl::first_plane(&desc)? else {
+        return None;
+    };
+    let (size, _) = crate::texture::wtl::extent(&desc)?;
     let at = r.data() as usize;
     const R32_FLOAT: u32 = 41;
-    if r.desc.format == R32_FLOAT && at.is_multiple_of(65536) {
-        use wombatvi_formats::texture::RenderPipeConfig;
-        let pipes = match crate::console::current() {
-            crate::console::Console::SeriesS => RenderPipeConfig::Pipes8Packers4,
-            crate::console::Console::SeriesX => RenderPipeConfig::Pipes32Packers8,
-        };
-        plane.layout.configure_render_xor(pipes);
-    }
-    Some((plane.layout, at, t.size as usize))
+    let pipes = if r.desc.format == R32_FLOAT && at.is_multiple_of(65536) {
+        match crate::console::current() {
+            crate::console::Console::SeriesS => 8,
+            crate::console::Console::SeriesX => 32,
+        }
+    } else {
+        0
+    };
+    Some((crate::texture::wtl::TitleLayout::new(layout, pipes), at, size as usize))
 }
-
 /// The bytes of title memory a texture with the resource description
 /// `desc` (as words) takes where the title placed it; `None` for a buffer
 /// and for a description without a size.
@@ -4374,6 +4414,90 @@ pub(crate) fn test_buffer(width: u64) -> This {
     );
     assert_eq!(hr, S_OK);
     out
+}
+
+/// TEXTURE.NUKE P0.7: a title 2D texture made through the title's own
+/// `CreateCommittedResource` (as `test_buffer`): DXGI `format`, console
+/// layout `0x100 | swizzle`.
+#[cfg(test)]
+pub(crate) fn test_texture(width: u32, height: u32, mips: u16, format: u32, swizzle: u32) -> This {
+    test_texture_with(width, height, mips, format, swizzle, 1, 0)
+}
+
+/// [`test_texture`] with a sample count and resource flags (1: render
+/// target), as the title would make a multisampled target.
+#[cfg(test)]
+pub(crate) fn test_texture_with(width: u32, height: u32, mips: u16, format: u32, swizzle: u32, samples: u32, flags: u32) -> This {
+    let heap = HeapProperties {
+        kind: 1,
+        cpu_pages: 0,
+        pool: 0,
+        creation_nodes: 0,
+        visible_nodes: 0,
+    };
+    let desc = ResourceDesc {
+        dimension: 3,
+        alignment: 0,
+        width: u64::from(width),
+        height,
+        depth_or_array_size: 1,
+        mip_levels: mips,
+        format,
+        sample_count: samples,
+        sample_quality: 0,
+        layout: 0x100 | swizzle,
+        flags,
+    };
+    let mut out = std::ptr::null();
+    let hr = create_committed(
+        std::ptr::null(),
+        &heap,
+        0,
+        &desc,
+        0,
+        std::ptr::null(),
+        &RESOURCE_IIDS[0],
+        &mut out,
+    );
+    assert_eq!(hr, S_OK);
+    out
+}
+
+#[cfg(test)]
+thread_local! {
+    /// P0.5 tests: on this thread, host copies cannot be made, as on a card
+    /// with no room (E_OUTOFMEMORY): bit 1 placing one in a pool piece (the
+    /// piece was taken), bit 2 the committed one made when that fails.
+    pub(crate) static HOST_COPY_FAILS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// [`HOST_COPY_FAILS`] bit `bit` is set on this thread (never outside tests).
+#[inline]
+pub(crate) fn host_copy_fails(bit: u8) -> bool {
+    #[cfg(test)]
+    return HOST_COPY_FAILS.get() & bit != 0;
+    #[cfg(not(test))]
+    {
+        let _ = bit;
+        false
+    }
+}
+
+/// Tests only: the title's release of a [`test_texture`] (its last
+/// reference frees it, as the title's would).
+#[cfg(test)]
+pub(crate) fn release_test_texture(this: This) -> u32 {
+    resource_release(this)
+}
+
+/// Tests only: a [`texture_at`] view out of the placed cache, and the
+/// cache's reference released (as `tests::release_cached_view`).
+#[cfg(all(test, windows))]
+pub(crate) fn release_test_view(view: This) -> u32 {
+    // SAFETY: the caller has finished borrowing this view.
+    let taken = unsafe { wombatvi_texreg_placed_take_v1(crate::texture::registry::handle(), view.cast_mut().cast()) };
+    assert_eq!(taken, 1, "the view was in the placed cache");
+    resource_release(view)
 }
 
 #[cfg(test)]

@@ -4,10 +4,11 @@
 pub mod switch;
 
 /// Reads the decoder switch once when configuring a caller.
-/// `1` (see [`switch`]) enables native decoding. `0`, an unset variable, and
-/// any unrecognised value select the Rust reference through `decode_bc7`.
+/// On unless the variable is an off spelling (`FRAN`, see [`switch`]), as
+/// `wombatvi_formats` since 2026-12-11; off selects the Rust reference
+/// through `decode_bc7`.
 pub fn native_bc7_requested() -> bool {
-    switch::on("VICTORY_BC7_NATIVE")
+    switch::default_on("VICTORY_BC7_NATIVE")
 }
 
 /// BCPack tables in the layout expected by the experimental C ABI.

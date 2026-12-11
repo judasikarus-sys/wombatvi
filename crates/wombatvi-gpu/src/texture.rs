@@ -16,9 +16,15 @@
 //! (every mip and array slice), depth and stencil planes are not.
 
 pub(crate) mod ahead;
+pub(crate) mod generation;
+pub(crate) mod owner;
+#[cfg(feature = "hybrid-preload")]
+pub(crate) mod plans;
 pub(crate) mod registry;
 #[cfg(test)]
 mod layout_engine;
+#[cfg(test)]
+mod sampled_tests;
 pub(crate) mod wtl;
 
 use std::collections::HashMap;
@@ -39,8 +45,10 @@ macro_rules! once {
 /// A texture's upload state: the staging buffer laid out as the host
 /// texture's subresources, and what was last detiled.
 pub(crate) struct Staging {
-    /// A buffer of its own, or the block [`Staging::piece`] is part of.
-    buffer: ID3D12Resource,
+    /// A buffer of its own, or the block [`Staging::piece`] is part of. Its
+    /// COM reference is owned natively (P0.5: `wtr_com_init`/`wtr_com_drop`,
+    /// `native/texture_registry`), as the host textures' are; Rust borrows it.
+    buffer: crate::resource::NativeTexture,
     /// Where in `buffer` it begins (the footprints count from there).
     base: u64,
     /// Back in the pool with the last list that names it.
@@ -53,10 +61,16 @@ pub(crate) struct Staging {
     #[cfg(feature = "hybrid-preload")]
     detile_plans: std::sync::OnceLock<Vec<Option<Arc<wombatvi_formats::texture::DetilePlan>>>>,
     rows: Vec<u32>,
-    layout: wombatvi_formats::texture::Layout,
-    /// TEXTURE.NUKE P0.2: the Fortran engine's layout of layout, when it
-    /// addresses it (wtl::addressable_layout), made at the first detile.
-    native_layout: std::sync::OnceLock<Option<Box<wtl::WtlLayout>>>,
+    /// TEXTURE.NUKE P0.3: the Fortran engine's layout of the title texture's
+    /// first plane (`resource::native_layout`), addressable or not
+    /// ([`Staging::native`]). The production source of sizes, levels, the
+    /// description and the detile.
+    layout: Box<wtl::WtlLayout>,
+    /// The Rust layout of the same plane, made on first use only for a
+    /// traced texture's reference walk (diagnostics). The hybrid plan is
+    /// made by the Fortran engine ([`plans`], TEXTURE.NUKE P0.8).
+    #[cfg(feature = "diagnostics")]
+    reference: std::sync::OnceLock<Option<wombatvi_formats::texture::Layout>>,
     /// Mips per array slice, of the title's texture.
     mips: u32,
     /// The first of them that is read and uploaded
@@ -71,7 +85,8 @@ pub(crate) struct Staging {
     /// Made by the pass over textures picked by index, for one upload
     /// ([`once`]): read when the list is submitted, and never looked at again.
     once: std::sync::atomic::AtomicBool,
-    /// The staging buffer's bytes (counted in `STAGED` while it lives).
+    /// The staging buffer's bytes (counted by the native owner while its
+    /// record lives: `owner::stats`).
     bytes: u64,
     memory: *const u8,
     last: Mutex<Last>,
@@ -80,12 +95,14 @@ pub(crate) struct Staging {
     /// the upload only then. (Every list that sampled a title texture
     /// uploaded all of it again, changed or not: 5,411 subresource copies
     /// of 1,120 textures in one frame of run 18.)
-    dirty: std::sync::atomic::AtomicBool,
-    uploaded: std::sync::atomic::AtomicBool,
-    /// TEXTURE.NUKE P0.5: the last detile failed part-way; the buffer holds
-    /// no complete generation and is not copied into the host texture
-    /// ([`claim_published`]).
-    incomplete: std::sync::atomic::AtomicBool,
+    ///
+    /// TEXTURE.NUKE P0.5: with whether the last detile failed part-way (then
+    /// no complete generation is held and nothing is published), one word
+    /// changed only by the C17 state machine ([`generation`]).
+    generation: generation::Generation,
+    /// TEXTURE.NUKE P0.6: when the last complete detile finished
+    /// ([`publication_now_us`], never 0; 0: none waiting to be claimed).
+    ready_us: std::sync::atomic::AtomicU64,
     /// When a list last recorded a use of it (`crate::host::moment`).
     used: std::sync::atomic::AtomicU64,
     /// How many bytes of the texture's memory were mapped when a list last
@@ -109,6 +126,32 @@ pub(crate) struct Staging {
     /// (`title_memory_reading`) instead of taking `no_wait()` /
     /// `refresh_unlocked()` or the 30-frame partial-read throttle.
     exact: std::sync::atomic::AtomicBool,
+    /// TEXTURE.NUKE P0.5: its record in the C17 staging owner (`owner`),
+    /// which owns this value: set once by `owner::make` before anyone else
+    /// sees it, never changed. The owner's gate on it is the release window:
+    /// every read of the title memory for this buffer holds it shared
+    /// ([`Staging::read_gate`]), the title's release ([`forget`]) holds it
+    /// exclusively and marks the record released, so a read under way ends
+    /// before the memory can go and no read follows.
+    record: std::sync::atomic::AtomicPtr<std::ffi::c_void>,
+}
+
+impl Staging {
+    fn record(&self) -> *mut std::ffi::c_void {
+        self.record.load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    /// A read of the texture's memory begins: held until the value drops;
+    /// `None` once the title released the texture (no read follows).
+    fn read_gate(&self) -> Option<owner::ReadGate> {
+        owner::read_begin(self.record())
+    }
+
+    /// Whether the title released the texture.
+    #[cfg(test)]
+    fn gone(&self) -> bool {
+        owner::released(self.record())
+    }
 }
 
 /// What a texture's staging buffer holds: the hash of the memory detiled
@@ -180,8 +223,6 @@ unsafe impl Send for Staging {}
 // SAFETY: as above.
 unsafe impl Sync for Staging {}
 
-static STAGING: Mutex<Option<HashMap<usize, Arc<Staging>>>> = Mutex::new(None);
-
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory ([`alias`]), by the view's
 /// texture. Its size grows to the largest plan seen for that view.
@@ -210,6 +251,21 @@ thread_local! {
     /// RT.A3 tests: on this thread, a copy buffer [`alias`] has to make is
     /// not made, as on a card with no room left.
     pub(crate) static THROUGH_FAILS: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// P0.5 tests: on this thread, staging buffers fail as on a card with
+    /// no room: bit 1 the pool's piece, bit 2 a buffer of its own.
+    pub(crate) static STAGING_FAILS: std::cell::Cell<u8> = const { std::cell::Cell::new(0) };
+}
+
+/// [`STAGING_FAILS`] bit `bit` is set on this thread (never outside tests).
+#[inline]
+fn staging_fails(bit: u8) -> bool {
+    #[cfg(test)]
+    return STAGING_FAILS.get() & bit != 0;
+    #[cfg(not(test))]
+    {
+        let _ = bit;
+        false
+    }
 }
 
 /// Brings `placed`, the texture of a view the title placed in the memory of
@@ -500,37 +556,21 @@ fn with_pinned_source<R>(memory: *const u8, size: usize, f: impl FnOnce(&[u8]) -
     Some(f(unsafe { std::slice::from_raw_parts(memory, size) }))
 }
 
-/// Staging buffers alive (also those only a list still holds) and their
-/// bytes.
-static STAGED: [std::sync::atomic::AtomicU64; 2] = [const { std::sync::atomic::AtomicU64::new(0) }; 2];
-
+/// The bytes of staging buffers alive (also those only a list still holds),
+/// as the C17 staging owner counts them ([`owner`]).
 pub(crate) fn live_staging_bytes() -> u64 {
-    STAGED[1].load(std::sync::atomic::Ordering::Relaxed)
+    owner::stats()[1]
 }
 
 #[cfg(feature = "hybrid-preload")]
 pub(crate) static RAM_UPLOAD_STATS: [std::sync::atomic::AtomicU64; 2] =
     [const { std::sync::atomic::AtomicU64::new(0) }; 2];
 
-impl Drop for Staging {
-    fn drop(&mut self) {
-        use std::sync::atomic::Ordering::Relaxed;
-        STAGED[0].fetch_sub(1, Relaxed);
-        STAGED[1].fetch_sub(self.bytes, Relaxed);
-    }
-}
-
 /// For the memory line: staging buffers alive, their bytes, and how many
 /// of them their texture still has (the others wait for a list's reset).
 #[cfg(feature = "diagnostics")]
 pub(crate) fn memory() -> [u64; 3] {
-    use std::sync::atomic::Ordering::Relaxed;
-    let kept = STAGING
-        .lock()
-        .unwrap_or_else(|e| e.into_inner())
-        .as_ref()
-        .map_or(0, |map| map.len() as u64);
-    [STAGED[0].load(Relaxed), STAGED[1].load(Relaxed), kept]
+    owner::stats()
 }
 
 /// Staging buffers let go as idle since the start, and their bytes.
@@ -553,29 +593,16 @@ pub(crate) fn let_go() -> [u64; 2] {
 pub(crate) fn let_go_idle() {
     use std::sync::atomic::Ordering::Relaxed;
     const IDLE_FRAMES: u64 = 4;
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let Some(map) = map.as_mut() else {
-        return;
-    };
-    if map.is_empty() {
+    if owner::stats()[2] == 0 {
         return;
     }
     let idle_ms = crate::host::ram_idle_ms(crate::residency::headroom());
     // A list that recorded an upload or a check holds the staging until it
     // is reset: one only the table holds is named by no list, recorded or
-    // running.
-    let (mut went, mut bytes) = (0u64, 0u64);
-    map.retain(|_, s| {
-        let keep = Arc::strong_count(s) > 1
-            || !crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES);
-        if !keep {
-            LET_GO[0].fetch_add(1, Relaxed);
-            LET_GO[1].fetch_add(s.bytes, Relaxed);
-            went += 1;
-            bytes += s.bytes;
-        }
-        keep
-    });
+    // running (the C17 owner looks at its count under the table's lock).
+    let (went, bytes) = owner::sweep(|s| crate::host::long_ago(s.used.load(Relaxed), idle_ms, IDLE_FRAMES));
+    LET_GO[0].fetch_add(went, Relaxed);
+    LET_GO[1].fetch_add(bytes, Relaxed);
     if went > 0 {
         crate::host::trail(|| format!("sweep: {went} staging buffers of textures let go ({} KiB), held by no list", bytes >> 10));
     }
@@ -649,10 +676,9 @@ pub(crate) fn host_wrote(resource: usize) -> bool {
 pub(crate) fn forget(resource: usize) {
     #[cfg(feature = "diagnostics")]
     crate::capture::native::placed_gone(resource);
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&resource);
-    }
+    // The C17 owner takes the record out of its table, waits for a read of
+    // the memory under way (outside the table's lock), and no read follows.
+    owner::forget(resource);
     let mut through = THROUGH.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(through) = through.as_mut() {
         through.remove(&resource);
@@ -801,6 +827,8 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     if picking.is_none() {
         // A draw samples it through a table: kept and checked from here on.
         staging.once.store(false, Relaxed);
+        // Real demand for the native plan's prediction (P0.6).
+        ahead::demanded(resource as usize, copy.serial);
     }
     staging.used.store(crate::host::moment(), Relaxed);
     // Levels on demand: a view of the texture now starts at another
@@ -809,7 +837,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // this list's submission, and uploaded by this list.
     if staging.on_demand && staging.judgement() != staging.judged() {
         staging.forget();
-        staging.dirty.store(true, Relaxed);
+        staging.generation.mark_dirty();
     }
     // Levels on demand: the last upload left a held level without tiles
     // (the card had no room, or no heap could be had), and nothing else
@@ -822,7 +850,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         if since != 0 && crate::host::long_ago(since, 1000, 2) {
             if crate::resource::room_lately() {
                 staging.waiting.store(0, Relaxed);
-                staging.dirty.store(true, Relaxed);
+                staging.generation.mark_dirty();
                 crate::tiles::STATS[10].fetch_add(1, Relaxed);
             } else {
                 staging.waiting.store(crate::host::moment().max(1), Relaxed);
@@ -839,7 +867,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         let bytes = pitch * staging.rows[0] as usize;
         // Its memory is what it was when a list last recorded its upload:
         // the host copy holds these bytes.
-        if plane_same() && staging.uploaded.load(Relaxed) && staging.plane_unchanged() {
+        if plane_same() && staging.generation.uploaded() && staging.plane_unchanged() {
             let n = PLANES[1].fetch_add(1, Relaxed) + 1;
             PLANES[2].fetch_add(bytes as u64, Relaxed);
             if n == 1 || n.is_multiple_of(20_000) {
@@ -855,13 +883,13 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
         PLANES[0].fetch_add(1, Relaxed);
         let plane = staging.clone();
         let Some(source) = list.plane_upload(bytes as u64, (at, len), move |dst| {
-            fill_plane(&plane.layout, at, len, dst, bytes, pitch);
+            fill_plane(plane.native(), at, len, dst, bytes, pitch);
         }) else {
             once!("no upload buffer for a CPU-written movie plane");
             return;
         };
         record_upload(list, resource, texture, &staging, &source, 0);
-        staging.uploaded.store(true, Relaxed);
+        staging.generation.plane_uploaded();
         return;
     }
     // With `VICTORY_PRELUDE_UPLOADS=1`: whether to upload is decided when
@@ -888,9 +916,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     // An incomplete generation (a detile failed part-way) is never copied;
     // the check at submission refreshes the buffer, and a list that uses the
     // texture after a complete detile uploads it.
-    if staging.incomplete.load(std::sync::atomic::Ordering::Acquire)
-        || (!baking && staging.uploaded.load(Relaxed) && !staging.dirty.load(Relaxed))
-    {
+    if staging.generation.skip_record(baking) {
         #[cfg(feature = "diagnostics")]
         crate::copystat::add(crate::copystat::C::TexSkipped, 1);
         list.defer_texture(staging);
@@ -912,8 +938,7 @@ pub(crate) fn upload_from(list: &HostList, resource: This, first: u32) {
     {
         let staging = staging.clone();
         list.defer_host(move || {
-            staging.uploaded.store(true, Relaxed);
-            staging.dirty.store(false, Relaxed);
+            staging.generation.published();
         });
     }
     // A host copy that took the place of one with fewer levels: the slots
@@ -972,33 +997,6 @@ pub(crate) fn prelude_uploads() -> bool {
     *ON.get_or_init(|| wombatvi_formats::switch::on("VICTORY_PRELUDE_UPLOADS"))
 }
 
-/// Whether the prelude of the list being submitted records the upload into
-/// a host texture ([`PreludeUpload::finish_refresh`]): `Some(first upload)`
-/// when it was never uploaded or its staging buffer was detiled since the
-/// last upload; `None` when the host texture holds what the staging buffer
-/// holds. (Ported from Belobug/VIctory-Belobug-AMD 5d6bd84.)
-fn claim_upload(uploaded: &std::sync::atomic::AtomicBool, dirty: &std::sync::atomic::AtomicBool) -> Option<bool> {
-    use std::sync::atomic::Ordering::AcqRel;
-    let was_uploaded = uploaded.swap(true, AcqRel);
-    let was_dirty = dirty.swap(false, AcqRel);
-    (!was_uploaded || was_dirty).then_some(!was_uploaded)
-}
-
-/// TEXTURE.NUKE P0.5: [`claim_upload`], never for a staging buffer whose last
-/// detile failed part-way (`incomplete`): nothing is claimed or changed, so
-/// the host texture keeps its last complete generation and the first
-/// complete detile still counts as the first upload.
-fn claim_published(
-    uploaded: &std::sync::atomic::AtomicBool,
-    dirty: &std::sync::atomic::AtomicBool,
-    incomplete: &std::sync::atomic::AtomicBool,
-) -> Option<bool> {
-    if incomplete.load(std::sync::atomic::Ordering::Acquire) {
-        return None;
-    }
-    claim_upload(uploaded, dirty)
-}
-
 /// A title texture a list samples, its upload decided at the list's
 /// submission ([`prelude_uploads`]): its staging buffer, its host copy (both
 /// held by the list until it is reset), and its levels on demand. (Ported
@@ -1006,14 +1004,14 @@ fn claim_published(
 /// prefill, which this tree does not have.)
 #[derive(Clone)]
 pub(crate) struct PreludeUpload {
-    staging: Arc<Staging>,
+    staging: owner::Staged,
     pub(crate) copy: Arc<crate::resource::HostTexture>,
     on_demand: Option<crate::resource::OnDemand>,
 }
 
 impl PreludeUpload {
     /// The staging buffer, for the submission's check (`Step::Texture`).
-    pub(crate) fn staging(&self) -> Arc<Staging> {
+    pub(crate) fn staging(&self) -> owner::Staged {
         self.staging.clone()
     }
 
@@ -1024,11 +1022,12 @@ impl PreludeUpload {
     /// levels on demand given memory, what the host copy holds).
     pub(crate) fn finish_refresh(&self) -> Option<bool> {
         use std::sync::atomic::Ordering::Relaxed;
-        let Some(first_upload) = claim_published(&self.staging.uploaded, &self.staging.dirty, &self.staging.incomplete) else {
+        let Some(first_upload) = self.staging.generation.claim() else {
             #[cfg(feature = "diagnostics")]
             crate::copystat::add(crate::copystat::C::TexSkipped, 1);
             return None;
         };
+        note_publication(self.staging.ready_us.swap(0, Relaxed));
         #[cfg(feature = "hybrid-preload")]
         if !first_upload && crate::residency::texture_ram_stats_enabled() {
             RAM_UPLOAD_STATS[1].fetch_add(1, Relaxed);
@@ -1080,7 +1079,7 @@ impl PreludeUpload {
             };
             let from = D3D12_TEXTURE_COPY_LOCATION {
                 // SAFETY: as above.
-                pResource: unsafe { std::mem::transmute_copy(&self.staging.buffer) },
+                pResource: unsafe { std::mem::transmute_copy(&*self.staging.buffer) },
                 Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
                 Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
                     PlacedFootprint: D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
@@ -1103,12 +1102,11 @@ fn record_upload(
     source: &ID3D12Resource,
     base: u64,
 ) {
-    use std::sync::atomic::Ordering::Relaxed;
     const COPY_DEST: u32 = 0x400;
     // A texture cut from a block may lie where another did: what the card
     // holds of that one is done with before the first upload into this one.
     // (Not one in the PC's memory: `crate::host::in_card_heap`.)
-    if crate::pool::on() && !staging.uploaded.load(Relaxed) && crate::host::in_card_heap(texture) {
+    if crate::pool::on() && !staging.generation.uploaded() && crate::host::in_card_heap(texture) {
         let aliasing = D3D12_RESOURCE_BARRIER {
             Type: D3D12_RESOURCE_BARRIER_TYPE_ALIASING,
             Flags: D3D12_RESOURCE_BARRIER_FLAG_NONE,
@@ -1177,8 +1175,10 @@ fn record_upload(
     }
 }
 
+/// TEXTURE.NUKE P0.3: on the Fortran engine's layout (`None`: not
+/// addressable, refused as the Rust walk it replaced refused it).
 fn fill_plane(
-    layout: &wombatvi_formats::texture::Layout,
+    layout: Option<&wtl::WtlLayout>,
     at: usize,
     len: usize,
     dst: usize,
@@ -1187,7 +1187,13 @@ fn fill_plane(
 ) {
     // SAFETY: the list owns this full upload allocation until its GPU work completes.
     let out = unsafe { std::slice::from_raw_parts_mut(dst as *mut u8, bytes) };
-    let mip = &layout.mips[0];
+    let Some(layout) = layout else {
+        out.fill(0);
+        once!("could not copy the linear plane into the list's upload buffer: no addressable layout");
+        return;
+    };
+    let detile = |read: &[u8], out: &mut [u8]| wtl::detile(layout, read, 0, 0, out, pitch, bytes);
+    let mip = &layout.mip[0];
     let straight = mip.offset == 0 && mip.pitch as usize * layout.desc.element_bytes as usize == pitch && bytes <= len;
     // First without the runtime's lock on its mappings: a read that has
     // every page is the plane's bytes whether a mapping changes meanwhile
@@ -1202,7 +1208,7 @@ fn fill_plane(
         let read = if straight {
             crate::host::read_into(at as *const _, out)
         } else {
-            with_read(len, |read| crate::host::read_into(at as *const _, read) && layout.detile(read, 0, 0, out, pitch, bytes).is_ok())
+            with_read(len, |read| crate::host::read_into(at as *const _, read) && detile(read, out).is_ok())
         };
         if read {
             return;
@@ -1214,7 +1220,7 @@ fn fill_plane(
     }
     with_read(len, |read| {
         crate::host::copy_mapped(read.as_mut_ptr(), at as *const u8, len, false);
-        if let Err(error) = layout.detile(read, 0, 0, out, pitch, bytes) {
+        if let Err(error) = detile(read, out) {
             out.fill(0);
             once!("could not copy the linear plane into the list's upload buffer: {error:?}");
         }
@@ -1407,7 +1413,7 @@ impl Staging {
     /// `wombatvi_formats::texture::Layout`.) A texture this cannot tell
     /// the levels of holds them all.
     fn held_levels(&self, [first, limit]: [u64; 2]) -> u32 {
-        let mips = &self.layout.mips;
+        let mips = &self.layout.mip[..(self.layout.mips as usize).min(self.layout.mip.len())];
         if self.layout.slices != 1 || mips.is_empty() || mips.len() > 32 {
             return u32::MAX;
         }
@@ -1469,12 +1475,26 @@ impl Staging {
         preparing[3].fetch_add(read as u64, Relaxed);
     }
 
+    /// The engine layout when the engine addresses it (not XOR or MSAA).
+    fn native(&self) -> Option<&wtl::WtlLayout> {
+        (self.layout.pattern != wtl::PAT_NONE).then_some(&*self.layout)
+    }
+
+    /// The Rust layout of the same plane, made on first use (a traced
+    /// texture's reference walk); `None` if it refuses.
+    #[cfg(feature = "diagnostics")]
+    fn reference(&self) -> Option<&wombatvi_formats::texture::Layout> {
+        self.reference
+            .get_or_init(|| self.layout.desc.to_rust().and_then(|d| wombatvi_formats::texture::Layout::new(&d).ok()))
+            .as_ref()
+    }
+
     fn movie_plane(&self) -> bool {
         use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R8_UNORM;
         let desc = &self.layout.desc;
         !self.on_demand
-            && desc.dimension == wombatvi_formats::texture::Dimension::Tex2d
-            && desc.swizzle.0 == 0
+            && desc.dimension == 2
+            && desc.swizzle == 0
             && desc.depth == 1
             && desc.mips == 1
             && desc.samples == 1
@@ -1493,6 +1513,11 @@ impl Staging {
         const VIDEO: u32 = 4;
         const TRUST: u64 = 30;
         let frame = crate::frame::current();
+        // The release window (C17 owner): released, not read, nothing to
+        // upload; else the title's release waits for this read to end.
+        let Some(_reading) = self.read_gate() else {
+            return true;
+        };
         let mut last = self.last.lock().unwrap_or_else(|e| e.into_inner());
         if frame < last.plane_trust_until {
             return false;
@@ -1529,6 +1554,11 @@ impl Staging {
     fn refresh_timed(&self) -> usize {
         let size = self.read;
         let start = self.memory as usize;
+        // The release window (C17 owner) is entered just before the memory
+        // is read (below, twice): no read once the title released the
+        // texture, and its release waits for one under way to end. The
+        // answers without a read (unchanged) take no gate. It never blocks,
+        // so it may be taken under `last`.
         let mut last = waited(0, || self.last.lock().unwrap_or_else(|e| e.into_inner()));
         let last = &mut *last;
         let exact = self.exact.swap(false, std::sync::atomic::Ordering::Relaxed);
@@ -1540,6 +1570,9 @@ impl Staging {
             if !exact && last.asked != 0 && !changed {
                 return 0;
             }
+            let Some(_reading) = self.read_gate() else {
+                return 0;
+            };
             last.asked = now;
             // Read through the copy, which stands unmapped pages: memory of
             // big pools is too slow to ask page by page.
@@ -1589,6 +1622,9 @@ impl Staging {
             }
             blind = unwritten;
         }
+        let Some(_reading) = self.read_gate() else {
+            return 0;
+        };
         // A change the guard did not see: hashed at every check for a while.
         let found_blind = |last: &mut Last| {
             if blind && hot_textures() {
@@ -1801,21 +1837,47 @@ impl Staging {
     }
 
     fn detile_into_staging(&self, tiled: &[u8]) {
-        self.dirty.store(true, std::sync::atomic::Ordering::Relaxed);
         // Levels on demand: which levels are the title's is judged here,
         // once, for what the staging buffer holds from now on. The step
         // that gives levels their memory goes by this answer.
-        let held = if self.on_demand {
+        let judged = self.on_demand.then(|| self.judgement());
+        let held = judged.map_or(u32::MAX, |judged| self.held_levels(judged));
+        // TEXTURE.NUKE P0.4: every subresource is checked before any is
+        // written. A refusal leaves the buffer as it was (its last complete
+        // generation, or zeros), so no copy, not even one a list recorded
+        // already, uploads a mix of two generations; and none is claimed
+        // (`incomplete`) until a detile succeeds. P0.3: the check is the
+        // Fortran engine's (`wtl::detile_check`, the same function its
+        // detile runs first), not the Rust `Layout::detile_check`.
+        let native = self.native();
+        for (i, (footprint, &rows)) in self.footprints.iter().zip(&self.rows).enumerate() {
+            let (mip, slice) = self.part(i);
+            if mip < 32 && held & (1 << mip) == 0 {
+                continue;
+            }
+            let f = footprint.Footprint;
+            let pitch = f.RowPitch as usize;
+            let len = (pitch * rows as usize * f.Depth as usize).min(self.bytes.saturating_sub(footprint.Offset) as usize);
+            let checked = native.map_or(Err(wombatvi_formats::texture::Error::Unsupported), |native| {
+                wtl::detile_check(native, tiled.len(), mip, slice, len, pitch, pitch * rows as usize)
+            });
+            if let Err(e) = checked {
+                DETILE_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                tracing::warn!(
+                    ?e, mip, slice, tiled = tiled.len(), desc = ?self.layout.desc,
+                    "texture not detiled: this generation is not uploaded (the buffer is left as it was)"
+                );
+                self.generation.detile_failed();
+                return;
+            }
+        }
+        self.generation.mark_dirty();
+        if let Some(judged) = judged {
             use std::sync::atomic::Ordering::Relaxed;
-            let judged = self.judgement();
             self.judged[0].store(judged[0], Relaxed);
             self.judged[1].store(judged[1], Relaxed);
-            let held = self.held_levels(judged);
             self.detiled.store(held, Relaxed);
-            held
-        } else {
-            u32::MAX
-        };
+        }
         #[cfg(feature = "diagnostics")]
         if tiled.iter().all(|&b| b == 0) {
             tracing::debug!(
@@ -1835,10 +1897,12 @@ impl Staging {
         }
         #[cfg(feature = "hybrid-preload")]
         let plans = (!self.on_demand && wombatvi_formats::texture::DetilePlan::requested()).then(|| {
+            // TEXTURE.NUKE P0.8: the lists come from the Fortran engine
+            // (`wombatvi_wtl_detile_plan_v1`); no Rust layout is made here.
             self.detile_plans.get_or_init(|| {
                 self.footprints.iter().enumerate().map(|(i, footprint)| {
                     let (mip, slice) = self.part(i);
-                    self.layout.cached_detile_plan(mip, slice, footprint.Footprint.RowPitch as usize)
+                    plans::cached(&self.layout, mip, slice, footprint.Footprint.RowPitch as usize)
                 }).collect()
             })
         });
@@ -1876,66 +1940,108 @@ impl Staging {
                 #[cfg(feature = "diagnostics")]
                 if traced {
                     let mut reference = vec![0u8; linear.len()];
-                    let walked = self.layout.detile(tiled, mip, slice, &mut reference, pitch, pitch * rows as usize).is_ok();
+                    let walked = self.reference().is_some_and(|r| r.detile(tiled, mip, slice, &mut reference, pitch, pitch * rows as usize).is_ok());
                     trace(linear, walked.then_some(&reference[..]), "native plan");
                 }
                 continue;
             }
-            // TEXTURE.NUKE P0.2: the Fortran engine for every layout it
-            // addresses (byte-equal to the walk: layout_engine tests); the
-            // walk below for XOR/MSAA, or should the engine refuse.
-            if wtl::enabled()
-                && let Some(native) = self.native_layout.get_or_init(|| wtl::addressable_layout(&self.layout.desc))
-                && wtl::detile(native, tiled, mip, slice, linear, pitch, pitch * rows as usize).is_ok()
-            {
-                #[cfg(feature = "diagnostics")]
-                if traced {
-                    let mut reference = vec![0u8; linear.len()];
-                    let walked = self.layout.detile(tiled, mip, slice, &mut reference, pitch, pitch * rows as usize).is_ok();
-                    trace(linear, walked.then_some(&reference[..]), "fortran detile");
-                }
-                continue;
-            }
-            if let Err(e) =
-                self.layout
-                    .detile(tiled, mip, slice, linear, pitch, pitch * rows as usize)
-            {
-                // TEXTURE.NUKE P0.5: this generation is incomplete (this and
-                // the later subresources hold what the buffer held before:
-                // for a buffer fresh from the pool, another texture's
-                // bytes). It is not published: the host texture keeps its
-                // last complete generation until a detile succeeds.
+            // TEXTURE.NUKE P0.2: the Fortran engine is the only detile here
+            // (byte-equal to the Rust walk it replaced: layout_engine tests;
+            // that walk refuses the same layouts, XOR and MSAA, which the
+            // check above already turned away). The Rust fallback and its
+            // switch VICTORY_FORTRAN_DETILE were removed 2026-12-09 (owner).
+            let detiled = match native {
+                Some(native) => wtl::detile(native, tiled, mip, slice, linear, pitch, pitch * rows as usize),
+                None => Err(wombatvi_formats::texture::Error::Unsupported),
+            };
+            if let Err(e) = detiled {
+                // TEXTURE.NUKE P0.4: not expected (the same checks passed
+                // above, before any write). Should it happen, this and the
+                // later subresources hold the previous generation: not
+                // claimed again until a detile succeeds.
                 DETILE_FAILED.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 tracing::warn!(?e, mip, slice, desc = ?self.layout.desc, "texture not detiled: this generation is not uploaded");
-                self.incomplete.store(true, std::sync::atomic::Ordering::Release);
-                self.dirty.store(false, std::sync::atomic::Ordering::Release);
+                self.generation.detile_failed();
                 return;
             }
+            // The Rust walk over the same bytes as an independent reference,
+            // for a traced texture only (diagnostics).
             #[cfg(feature = "diagnostics")]
-            trace(linear, None, "rust walk");
+            if traced {
+                let mut reference = vec![0u8; linear.len()];
+                let walked = self.reference().is_some_and(|r| r.detile(tiled, mip, slice, &mut reference, pitch, pitch * rows as usize).is_ok());
+                trace(linear, walked.then_some(&reference[..]), "fortran detile");
+            }
         }
         // Complete: publishable again (`dirty` was set at the start).
-        self.incomplete.store(false, std::sync::atomic::Ordering::Release);
+        self.generation.detile_complete();
+        self.ready_us.store(publication_now_us(), std::sync::atomic::Ordering::Relaxed);
     }
 }
 
 /// Detiles that failed part-way (their generation was not uploaded).
 pub(crate) static DETILE_FAILED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 
+/// TEXTURE.NUKE P0.6: publication latency, from a complete detile into a
+/// staging buffer to the submission that claims it for the host texture
+/// ([`PreludeUpload::finish_refresh`]): [claims, sum µs, longest µs]. Only
+/// the latest detile before a claim is timed (a newer one replaces it).
+static PUBLICATION: [std::sync::atomic::AtomicU64; 3] = [const { std::sync::atomic::AtomicU64::new(0) }; 3];
+
+/// Microseconds since the first call, never 0.
+fn publication_now_us() -> u64 {
+    static EPOCH: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+    (EPOCH.get_or_init(std::time::Instant::now).elapsed().as_micros() as u64).max(1)
+}
+
+/// Records one claim whose detile finished at `ready_us` (0: not timed).
+fn note_publication(ready_us: u64) {
+    use std::sync::atomic::Ordering::Relaxed;
+    if ready_us == 0 {
+        return;
+    }
+    let us = publication_now_us().saturating_sub(ready_us);
+    let n = PUBLICATION[0].fetch_add(1, Relaxed) + 1;
+    let sum = PUBLICATION[1].fetch_add(us, Relaxed) + us;
+    let most = PUBLICATION[2].fetch_max(us, Relaxed).max(us);
+    if n == 1 || n.is_multiple_of(5000) {
+        tracing::info!(
+            published = n,
+            mean_ms = sum as f64 / n as f64 / 1e3,
+            longest_ms = most as f64 / 1e3,
+            detile_failed = DETILE_FAILED.load(Relaxed),
+            "texture publication latency (complete detile to upload recorded) since the start"
+        );
+        // TEXTURE.NUKE P0.8: the opt-in hybrid plans (Fortran lists, C++ executor).
+        #[cfg(feature = "hybrid-preload")]
+        if wombatvi_formats::texture::DetilePlan::requested() {
+            let [hits, misses, refused, evicted] = plans::stats();
+            tracing::info!(
+                hits, misses, refused, evicted,
+                plan_bytes = wombatvi_formats::texture::DetilePlan::live_bytes(),
+                "hybrid detile plans (Fortran lists) since the start"
+            );
+        }
+    }
+}
+
+/// [claims timed, sum µs, longest µs] since the start.
+#[cfg(test)]
+fn publication_latency() -> [u64; 3] {
+    use std::sync::atomic::Ordering::Relaxed;
+    PUBLICATION.each_ref().map(|a| a.load(Relaxed))
+}
+
 /// Lets go of a title texture's staging buffer (lists that recorded an
 /// upload from it hold it until they have run); the next upload makes one
 /// anew.
 pub(crate) fn unstage(resource: This) {
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(map) = map.as_mut() {
-        map.remove(&(resource as usize));
-    }
+    owner::unstage(resource as usize);
 }
 
 /// Where a staged title texture's memory is: address and bytes.
 pub(crate) fn staged_memory(resource: This) -> Option<(u64, u64)> {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let (at, len) = map.as_ref()?.get(&(resource as usize))?.memory();
+    let (at, len) = owner::find(resource as usize)?.memory();
     Some((at as u64, len as u64))
 }
 
@@ -1976,19 +2082,14 @@ pub(crate) fn fingerprint(at: u64, len: u64) -> u64 {
 /// buffer, and whether it was detiled since. None: it has none.
 #[cfg(feature = "diagnostics")]
 pub(crate) fn staged_state(resource: This) -> Option<(bool, bool)> {
-    use std::sync::atomic::Ordering::Relaxed;
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let staging = map.as_ref()?.get(&(resource as usize))?;
-    Some((staging.uploaded.load(Relaxed), staging.dirty.load(Relaxed)))
+    let staging = owner::find(resource as usize)?;
+    Some((staging.generation.uploaded(), staging.generation.dirty()))
 }
 
 /// The first level a title texture's staging buffer holds; `u32::MAX`
 /// without one.
 fn staged_from(resource: This) -> u32 {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref()
-        .and_then(|map| map.get(&(resource as usize)))
-        .map_or(u32::MAX, |s| s.first)
+    owner::find(resource as usize).map_or(u32::MAX, |s| s.first)
 }
 
 /// Whether the levels from `first` on of `resource`'s host copy were filled
@@ -2010,14 +2111,13 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
     let Some((memory, desc)) = crate::resource::texture_memory(resource) else {
         return false;
     };
-    let Some(layout) = crate::resource::texture_layout(&desc) else {
+    let Some((layout, _)) = crate::resource::native_layout(&desc) else {
         return false;
     };
-    let layout = &layout.planes[0].layout;
-    if from > crate::resource::read_from(layout, first).max(copy.base) {
+    if from > crate::resource::read_from(&layout, first).max(copy.base) {
         return false;
     }
-    let size = layout.bytes_from(from) as usize;
+    let size = wtl::bytes_from(&layout, from) as usize;
     with_read(size, |read| {
         if crate::host::read_there(memory, read) == 0 {
             return false;
@@ -2030,14 +2130,12 @@ pub(crate) fn unchanged(resource: This, first: u32) -> bool {
 /// bytes.
 pub(crate) fn title_span(resource: This, first: u32) -> Option<(u64, u64)> {
     let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let layout = crate::resource::texture_layout(&desc)?;
-    let layout = &layout.planes[0].layout;
-    Some((memory as u64, layout.bytes_from(crate::resource::read_from(layout, first))))
+    let (layout, _) = crate::resource::native_layout(&desc)?;
+    Some((memory as u64, wtl::bytes_from(&layout, crate::resource::read_from(&layout, first))))
 }
 
 pub(crate) fn is_staged(resource: This) -> bool {
-    let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    map.as_ref().is_some_and(|map| map.contains_key(&(resource as usize)))
+    owner::find(resource as usize).is_some()
 }
 
 /// The bytes of a title texture's memory, and whether all of it is mapped,
@@ -2058,10 +2156,7 @@ pub(crate) fn is_staged(resource: This) -> bool {
 /// texture, as before.
 pub(crate) fn staged(resource: This, ask: bool) -> Option<(u64, bool)> {
     static ALL: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    let s = {
-        let map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-        map.as_ref()?.get(&(resource as usize))?.clone()
-    };
+    let s = owner::find(resource as usize)?;
     let whole = !ask
         || if *ALL.get_or_init(|| wombatvi_formats::switch::on("VICTORY_STAGED_ASK_ALL")) {
             committed(s.memory, s.read)
@@ -2275,7 +2370,7 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
 }
 
 /// The staging state of a title texture, made on first use.
-fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<Arc<Staging>> {
+fn staging(resource: This, copy: &crate::resource::HostTexture, first: u32) -> Option<owner::Staged> {
     staging_with_budget(resource, copy, first, |_, _| true)
 }
 
@@ -2284,30 +2379,46 @@ fn staging_with_budget(
     copy: &crate::resource::HostTexture,
     first: u32,
     admit: impl FnOnce(u64, u64) -> bool,
-) -> Option<Arc<Staging>> {
+) -> Option<owner::Staged> {
     let texture = &copy.texture;
     // Asked before the table is locked: the sweep lets go of a staging
     // buffer with its texture's host side locked, in that order.
     let on_demand = crate::resource::host_tiled(resource).is_some();
-    let mut map = STAGING.lock().unwrap_or_else(|e| e.into_inner());
-    let map = map.get_or_insert_with(HashMap::new);
-    if let Some(s) = map.get(&(resource as usize))
+    // One maker at a time, as when the table's own lock was held across
+    // making (one staging buffer per texture, never two raced in); finds
+    // go to the C17 owner without it.
+    static MAKING: Mutex<()> = Mutex::new(());
+    let _making = MAKING.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(s) = owner::find(resource as usize)
         && s.first <= first.max(copy.base)
         && s.serial == copy.serial
     {
-        return admit(s.read as u64, s.bytes).then(|| s.clone());
+        return admit(s.read as u64, s.bytes).then_some(s);
     }
     let (memory, desc) = crate::resource::texture_memory(resource)?;
-    let Some(layout) = crate::resource::texture_layout(&desc).map(|t| t.planes[0].layout.clone())
-    else {
+    // TEXTURE.NUKE P0.3: the Fortran engine's layout of the first plane
+    // (`wtl::first_plane`) gives the levels read, the bytes read, the
+    // footprint check and the detile; it refuses what the Rust `Texture`
+    // refused (`read_from_equals_the_rust_rule`). The Rust layout is made
+    // only on demand (`Staging::reference`).
+    let Some((native, _)) = crate::resource::native_layout(&desc) else {
         once!(
             ?desc,
             "texture contents without a console layout not uploaded"
         );
         return None;
     };
-    if layout.desc.swizzle.xor() {
+    if wombatvi_formats::texture::Swizzle(native.desc.swizzle).xor() {
         once!(?desc, "texture contents in an XOR mode not uploaded");
+        return None;
+    }
+    // TEXTURE.NUKE P0.3, MSAA: neither engine addresses a multisampled
+    // layout (no sample pattern), and D3D12 copies no buffer into a
+    // multisampled texture: the recorded copy made the list fail to close
+    // (E_INVALIDARG), a host failure. Its host copy keeps what the host
+    // renders, as for XOR. (`sampled_tests` MSAA test.)
+    if native.desc.samples > 1 {
+        once!(?desc, "multisampled texture contents not uploaded (no console sample layout; D3D12 copies no buffer into MSAA)");
         return None;
     }
     let host = host()?;
@@ -2315,8 +2426,8 @@ fn staging_with_budget(
     let d = unsafe { texture.GetDesc() };
     let level0 = copy.base;
     let mips = level0 + u32::from(d.MipLevels);
-    let first = crate::resource::read_from(&layout, first).max(level0).min(mips - 1);
-    let read = layout.bytes_from(first) as usize;
+    let first = crate::resource::read_from(&native, first).max(level0).min(mips - 1);
+    let read = wtl::bytes_from(&native, first) as usize;
     let count = if d.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D {
         mips - first
     } else {
@@ -2342,10 +2453,7 @@ fn staging_with_budget(
     // subresources (the Fortran engine's layout; one batched check). A
     // misfit is counted and logged once per kind; the upload goes on as
     // before (evidence for SKIN/PHONE, not a correction).
-    let native = wtl::layout(&layout.desc);
-    if let Some(native) = native.as_deref()
-        && let Some((i, status)) = wtl::upload_check(native, first, mips - first, &footprints, &rows, total)
-    {
+    if let Some((i, status)) = wtl::upload_check(&native, first, mips - first, &footprints, &rows, total) {
         static LOGGED: [std::sync::Once; 9] = [const { std::sync::Once::new() }; 9];
         LOGGED[status.clamp(0, 8) as usize].call_once(|| {
             tracing::warn!(
@@ -2360,9 +2468,13 @@ fn staging_with_budget(
     if !admit(read as u64, total) {
         return None;
     }
-    let (piece, buffer, base, data) = match crate::pool::staging(host, total) {
+    let pooled = if staging_fails(1) { None } else { crate::pool::staging(host, total) };
+    let (piece, buffer, base, data) = match pooled {
         Some((piece, buffer, base, data)) => (Some(piece), buffer, base, data),
         None => {
+            if staging_fails(2) {
+                return None;
+            }
             let speculative = PICKING.get().is_some() && !BAKING.get();
             if crate::residency::upload_refused()
                 || (speculative && !crate::residency::allow_staging_growth(false))
@@ -2381,10 +2493,8 @@ fn staging_with_budget(
         }
     };
     tracing::debug!(?desc, total, "texture contents uploaded from title memory");
-    STAGED[0].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    STAGED[1].fetch_add(total, std::sync::atomic::Ordering::Relaxed);
-    let s = Arc::new(Staging {
-        buffer,
+    let s = owner::make(Staging {
+        buffer: crate::resource::NativeTexture::new(buffer),
         base,
         _piece: piece,
         #[cfg(feature = "diagnostics")]
@@ -2393,9 +2503,10 @@ fn staging_with_budget(
         footprints,
         #[cfg(feature = "hybrid-preload")]
         detile_plans: std::sync::OnceLock::new(),
-        native_layout: std::sync::OnceLock::from(native.filter(|l| l.pattern != wtl::PAT_NONE)),
+        #[cfg(feature = "diagnostics")]
+        reference: std::sync::OnceLock::new(),
         rows,
-        layout,
+        layout: native,
         mips,
         first,
         level0,
@@ -2406,9 +2517,8 @@ fn staging_with_budget(
         bytes: total,
         memory,
         last: Mutex::default(),
-        dirty: std::sync::atomic::AtomicBool::new(true),
-        uploaded: std::sync::atomic::AtomicBool::new(false),
-        incomplete: std::sync::atomic::AtomicBool::new(false),
+        generation: generation::Generation::new(),
+        ready_us: std::sync::atomic::AtomicU64::new(0),
         used: std::sync::atomic::AtomicU64::new(crate::host::moment()),
         expected: std::sync::atomic::AtomicU64::new(0),
         on_demand,
@@ -2416,8 +2526,11 @@ fn staging_with_budget(
         judged: [const { std::sync::atomic::AtomicU64::new(0) }; 2],
         waiting: std::sync::atomic::AtomicU64::new(0),
         exact: std::sync::atomic::AtomicBool::new(BAKING.get()),
-    });
-    map.insert(resource as usize, s.clone());
+        record: std::sync::atomic::AtomicPtr::new(std::ptr::null_mut()),
+    }, total)?;
+    if !owner::publish(resource as usize, &s) {
+        once!("staging: the native owner's table could not grow; the upload goes on unpublished");
+    }
     Some(s)
 }
 
@@ -2580,57 +2693,67 @@ mod title_memory_tests {
     }
 }
 
-/// [`claim_upload`] (ported from Belobug/VIctory-Belobug-AMD 5d6bd84).
+/// Claims through the C17 state machine ([`generation`]; ported from
+/// Belobug/VIctory-Belobug-AMD 5d6bd84's `claim_upload`).
 #[cfg(test)]
 mod prelude_upload_tests {
-    use super::{claim_published, claim_upload};
-    use std::sync::atomic::{AtomicBool, Ordering::Release};
+    use super::generation::Generation;
 
     /// The first upload is claimed, a second list of the submission skips,
     /// an unchanged texture skips, a changed one is claimed in the same
     /// submission, every time it changes.
     #[test]
     fn first_upload_clean_skip_and_immediate_same_frame_reupload() {
-        let uploaded = AtomicBool::new(false);
-        let dirty = AtomicBool::new(true);
-        assert_eq!(claim_upload(&uploaded, &dirty), Some(true));
-        assert_eq!(claim_upload(&uploaded, &dirty), None);
-        assert_eq!(claim_upload(&uploaded, &dirty), None);
-        dirty.store(true, Release);
-        assert_eq!(claim_upload(&uploaded, &dirty), Some(false));
-        dirty.store(true, Release);
-        assert_eq!(claim_upload(&uploaded, &dirty), Some(false));
+        let g = Generation::new();
+        assert_eq!(g.claim(), Some(true));
+        assert_eq!(g.claim(), None);
+        assert_eq!(g.claim(), None);
+        g.mark_dirty();
+        assert_eq!(g.claim(), Some(false));
+        g.mark_dirty();
+        assert_eq!(g.claim(), Some(false));
+    }
+
+    /// TEXTURE.NUKE P0.6: a claim is timed from its detile, an untimed one
+    /// (0) is not counted. (Totals are process-wide: compared, not equal.)
+    #[test]
+    fn publication_latency_is_timed_from_the_detile() {
+        let before = super::publication_latency();
+        let ready = super::publication_now_us();
+        std::thread::sleep(std::time::Duration::from_millis(3));
+        super::note_publication(ready);
+        let after = super::publication_latency();
+        assert!(after[0] > before[0]);
+        assert!(after[1] >= before[1] + 3000);
+        assert!(after[2] >= 3000);
     }
 
     /// TEXTURE.NUKE P0.5: a detile that fails part-way (`detile_into_staging`
-    /// sets `dirty`, then on failure `incomplete` and clears `dirty`) is never
-    /// claimed, neither as a first upload nor as a reupload; the next complete
-    /// detile is, and a first upload that never happened is still first.
+    /// marks dirty, then on failure `detile_failed`) is never claimed,
+    /// neither as a first upload nor as a reupload; the next complete detile
+    /// is, and a first upload that never happened is still first.
     #[test]
     fn an_incomplete_generation_is_never_published() {
-        let uploaded = AtomicBool::new(false);
-        let dirty = AtomicBool::new(false);
-        let incomplete = AtomicBool::new(false);
+        let g = Generation::new();
         let detile = |ok: bool| {
-            dirty.store(true, Release);
+            g.mark_dirty();
             if ok {
-                incomplete.store(false, Release);
+                g.detile_complete();
             } else {
-                incomplete.store(true, Release);
-                dirty.store(false, Release);
+                g.detile_failed();
             }
         };
         detile(false);
-        assert_eq!(claim_published(&uploaded, &dirty, &incomplete), None);
-        assert_eq!(claim_published(&uploaded, &dirty, &incomplete), None);
+        assert_eq!(g.claim(), None);
+        assert_eq!(g.claim(), None);
         detile(true);
-        assert_eq!(claim_published(&uploaded, &dirty, &incomplete), Some(true));
-        assert_eq!(claim_published(&uploaded, &dirty, &incomplete), None);
+        assert_eq!(g.claim(), Some(true));
+        assert_eq!(g.claim(), None);
         // A later failure keeps the last complete generation on the host.
         detile(false);
-        assert_eq!(claim_published(&uploaded, &dirty, &incomplete), None);
+        assert_eq!(g.claim(), None);
         detile(true);
-        assert_eq!(claim_published(&uploaded, &dirty, &incomplete), Some(false));
+        assert_eq!(g.claim(), Some(false));
     }
 
     /// A ring of three buffers written in turn (a video's) never shows a
@@ -2638,7 +2761,7 @@ mod prelude_upload_tests {
     /// included.
     #[test]
     fn three_buffer_ring_never_displays_stale_frame() {
-        let ring: [(AtomicBool, AtomicBool); 3] = std::array::from_fn(|_| (AtomicBool::new(false), AtomicBool::new(true)));
+        let ring: [Generation; 3] = std::array::from_fn(|_| Generation::new());
         let mut shown = [0u32; 3];
         let schedule = [
             (0, 1, true),
@@ -2655,11 +2778,11 @@ mod prelude_upload_tests {
             (1, 11, true),
         ];
         for (slot, picture, changed) in schedule {
-            let (uploaded, dirty) = &ring[slot];
+            let g = &ring[slot];
             if changed {
-                dirty.store(true, Release);
+                g.mark_dirty();
             }
-            if claim_upload(uploaded, dirty).is_some() {
+            if g.claim().is_some() {
                 shown[slot] = picture;
             }
             assert_eq!(shown[slot], picture, "slot {slot} shows picture {} instead of {picture}", shown[slot]);
@@ -2950,5 +3073,883 @@ mod allocation_costs {
             timed("texture placed in 64 MB heaps", N, 1, &place);
             timed("texture placed in 64 MB heaps", N, 8, &place);
         }
+    }
+}
+
+/// TEXTURE.NUKE P0.7: the production upload path on the card, not a
+/// fixture of its parts: a title texture made through the title's own
+/// `CreateCommittedResource`, its memory written in the console layout
+/// (SW_64KB_S), `upload_from` on a host list (host copy, `Staging`, pooled
+/// staging, generation claim, `record_upload`), submitted, and the host
+/// copy read back whole and compared byte for byte with the known texels.
+/// Also: a list that recorded the upload and was abandoned (closed, never
+/// submitted) must not leave a later list without the upload, and a new
+/// generation the title wrote must replace the old one on the card.
+/// TEXTURE.NUKE P0.5: a staging buffer's COM reference in the native owner
+/// (`Staging::buffer`): exactly one reference held, the same interface
+/// borrowed, and given back when the owner goes.
+#[cfg(test)]
+mod staging_com_tests {
+    use windows::core::{IUnknown_Vtbl, Interface};
+
+    /// The object's reference count (AddRef then Release).
+    pub(super) fn references(resource: &windows::Win32::Graphics::Direct3D12::ID3D12Resource) -> u32 {
+        let raw = resource.as_raw();
+        // SAFETY: a live COM object; the vtable's first entries are IUnknown's.
+        unsafe {
+            let vtable = *(raw as *const *const IUnknown_Vtbl);
+            ((*vtable).AddRef)(raw);
+            ((*vtable).Release)(raw)
+        }
+    }
+
+    #[test]
+    fn a_staging_buffer_reference_is_held_natively_and_given_back() {
+        let Some(host) = crate::host::host() else {
+            println!("no host GPU, skipped");
+            return;
+        };
+        let (buffer, _data) = host.upload_buffer(1 << 16).expect("an upload buffer");
+        let before = references(&buffer);
+        let owned = crate::resource::NativeTexture::new(buffer.clone());
+        assert_eq!(references(&buffer), before + 1, "the native owner holds one reference");
+        assert_eq!(owned.as_raw(), buffer.as_raw(), "the same interface is borrowed");
+        drop(owned);
+        assert_eq!(references(&buffer), before, "given back when the owner goes");
+    }
+}
+
+#[cfg(test)]
+mod production_upload_tests {
+    use super::*;
+
+    pub(crate) const SIDE: u32 = 64;
+    pub(crate) const MIPS: u16 = 3;
+    const COPY_SOURCE: u32 = 0x800;
+
+    pub(crate) fn known(seed: &mut u32) -> Vec<Vec<u8>> {
+        (0..u32::from(MIPS))
+            .map(|level| {
+                let side = (SIDE >> level) as usize;
+                (0..side * side * 4)
+                    .map(|_| {
+                        *seed ^= *seed << 13;
+                        *seed ^= *seed >> 17;
+                        *seed ^= *seed << 5;
+                        *seed as u8
+                    })
+                    .collect()
+            })
+            .collect()
+    }
+
+    /// Records `upload_from` and a read-back of every level of the host
+    /// copy, submits, and gives the levels' bytes (padding stripped).
+    pub(crate) fn upload_and_read(host: &crate::host::Host, this: This) -> Vec<Vec<u8>> {
+        let copy = crate::resource::host_copy(this).expect("the host copy");
+        // SAFETY: a live resource.
+        let d = unsafe { copy.texture.GetDesc() };
+        let parts = u32::from(d.MipLevels);
+        let mut footprints = vec![D3D12_PLACED_SUBRESOURCE_FOOTPRINT::default(); parts as usize];
+        let mut rows = vec![0u32; parts as usize];
+        let mut total = 0u64;
+        // SAFETY: outputs for `parts` subresources.
+        unsafe {
+            host.device.GetCopyableFootprints(&d, 0, parts, 0, Some(footprints.as_mut_ptr()), Some(rows.as_mut_ptr()), None, Some(&mut total));
+        }
+        // SAFETY: plain object creation; mapped for reading after the fence.
+        let back: (ID3D12Resource, *const u8) = unsafe {
+            let mut made: Option<ID3D12Resource> = None;
+            host.device
+                .CreateCommittedResource(
+                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_READBACK, ..Default::default() },
+                    D3D12_HEAP_FLAG_NONE,
+                    &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
+                        Width: total,
+                        Height: 1,
+                        DepthOrArraySize: 1,
+                        MipLevels: 1,
+                        SampleDesc: windows::Win32::Graphics::Dxgi::Common::DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
+                        ..Default::default()
+                    },
+                    D3D12_RESOURCE_STATE_COPY_DEST,
+                    None,
+                    &mut made,
+                )
+                .expect("a read-back buffer");
+            let made = made.expect("a read-back buffer");
+            let mut data = std::ptr::null_mut();
+            made.Map(0, None, Some(&mut data)).expect("mapped");
+            (made, data.cast::<u8>().cast_const())
+        };
+        let list = host.new_list().expect("a host list");
+        upload_from(&list, this, 0);
+        crate::list::ensure_state(&list, this, COPY_SOURCE);
+        for (i, f) in footprints.iter().enumerate() {
+            let to = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some(back.0.clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { PlacedFootprint: *f },
+            };
+            let from = D3D12_TEXTURE_COPY_LOCATION {
+                pResource: std::mem::ManuallyDrop::new(Some((*copy.texture).clone())),
+                Type: D3D12_TEXTURE_COPY_TYPE_SUBRESOURCE_INDEX,
+                Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: i as u32 },
+            };
+            // SAFETY: an open list; both resources outlive its run.
+            unsafe { list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None) };
+            std::mem::drop(std::mem::ManuallyDrop::into_inner(to.pResource));
+            std::mem::drop(std::mem::ManuallyDrop::into_inner(from.pResource));
+        }
+        list.close();
+        host.execute_sync_internal(&list);
+        footprints
+            .iter()
+            .zip(&rows)
+            .map(|(f, &rows)| {
+                let row = f.Footprint.Width as usize * 4;
+                (0..rows as usize)
+                    // SAFETY: the mapped read-back buffer, `total` bytes, after the fence.
+                    .flat_map(|r| unsafe { std::slice::from_raw_parts(back.1.add(f.Offset as usize + r * f.Footprint.RowPitch as usize), row) }.to_vec())
+                    .collect()
+            })
+            .collect()
+    }
+
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter"]
+    fn a_title_texture_reaches_the_card_through_the_production_upload_path() {
+        let host = crate::host::host().expect("hardware D3D12 host");
+        // DXGI 28 (R8G8B8A8_UNORM), SW_64KB_S (9).
+        let this = crate::resource::test_texture(SIDE, SIDE, MIPS, 28, 9);
+        let (memory, desc) = crate::resource::texture_memory(this).expect("title memory");
+        let layout = crate::resource::texture_layout(&desc).expect("a console layout").planes[0].layout.clone();
+        let write = |levels: &[Vec<u8>]| {
+            // SAFETY: the texture's own title memory, `layout.size` bytes.
+            let tiled = unsafe { std::slice::from_raw_parts_mut(memory.cast_mut(), layout.size as usize) };
+            for (level, packed) in levels.iter().enumerate() {
+                layout.tile(tiled, level as u32, 0, packed, (SIDE as usize >> level) * 4, 0).expect("tiling the known texels");
+            }
+        };
+        let mut seed = 0x5bd1_e995u32;
+        let first = known(&mut seed);
+        write(&first);
+
+        // An abandoned list: the upload recorded, the list closed and
+        // dropped, never submitted.
+        {
+            let abandoned = host.new_list().expect("a host list");
+            upload_from(&abandoned, this, 0);
+            abandoned.close();
+        }
+        let read = upload_and_read(host, this);
+        for (level, (got, want)) in read.iter().zip(&first).enumerate() {
+            if let Some(at) = got.iter().zip(want).position(|(g, w)| g != w) {
+                panic!("generation 1 level {level}: byte {at} on the card is {:#04x}, the title wrote {:#04x} (after an abandoned list)", got[at], want[at]);
+            }
+        }
+        let state = super::owner::find(this as usize).map(|s| s.generation.uploaded());
+        assert_eq!(state, Some(true), "generation 1 published");
+
+        // A new generation: the title writes the texture again.
+        let second = known(&mut seed);
+        write(&second);
+        let read = upload_and_read(host, this);
+        for (level, (got, want)) in read.iter().zip(&second).enumerate() {
+            if let Some(at) = got.iter().zip(want).position(|(g, w)| g != w) {
+                let old = first[level][at];
+                panic!("generation 2 level {level}: byte {at} on the card is {:#04x}, the title wrote {:#04x} (generation 1 had {old:#04x})", got[at], want[at]);
+            }
+        }
+        eprintln!(
+            "production upload path: {SIDE}x{SIDE} RGBA8, {MIPS} levels, SW_64KB_S title memory -> upload_from -> submitted -> read back byte-exact; abandoned list harmless; generation 2 replaced generation 1"
+        );
+        assert_eq!(crate::resource::release_test_texture(this), 0, "the title's last reference");
+    }
+
+    /// Writes `levels` into the title memory of `this` (SW_64KB_S).
+    pub(crate) fn write_levels(this: This, levels: &[Vec<u8>]) {
+        let (memory, desc) = crate::resource::texture_memory(this).expect("title memory");
+        let layout = crate::resource::texture_layout(&desc).expect("a console layout").planes[0].layout.clone();
+        // SAFETY: the texture's own title memory, `layout.size` bytes; one
+        // thread writes it, while no list of it runs.
+        let tiled = unsafe { std::slice::from_raw_parts_mut(memory.cast_mut(), layout.size as usize) };
+        for (level, packed) in levels.iter().enumerate() {
+            layout.tile(tiled, level as u32, 0, packed, (SIDE as usize >> level) * 4, 0).expect("tiling the known texels");
+        }
+    }
+
+    pub(crate) fn same(read: &[Vec<u8>], want: &[Vec<u8>], what: &str) {
+        for (level, (got, want)) in read.iter().zip(want).enumerate() {
+            if let Some(at) = got.iter().zip(want).position(|(g, w)| g != w) {
+                panic!("{what} level {level}: byte {at} on the card is {:#04x}, the title wrote {:#04x}", got[at], want[at]);
+            }
+        }
+    }
+
+    /// A probe of a texture: its host copy's COM object and its staging
+    /// buffer's (if it has one), each with a reference of the probe's own,
+    /// and whether the staging buffer is a pool block (the pool keeps one
+    /// reference to a block).
+    pub(crate) type Probe = (ID3D12Resource, Option<ID3D12Resource>, bool);
+
+    pub(crate) fn probe(this: This) -> Probe {
+        let copy = crate::resource::host_copy(this).expect("the host copy");
+        let host_copy = (*copy.texture).clone();
+        drop(copy);
+        let staging = super::owner::find(this as usize);
+        (host_copy, staging.as_ref().map(|s| (*s.buffer).clone()), staging.as_ref().is_some_and(|s| s._piece.is_some()))
+    }
+
+    /// The staging entry kept for the texture at `id`, as an address.
+    pub(crate) fn staging_at(id: usize) -> Option<usize> {
+        super::owner::find(id).map(|s| super::owner::Staged::as_ptr(&s) as usize)
+    }
+
+    /// Table entries in the C17 staging owner.
+    fn kept() -> usize {
+        super::owner::stats()[2] as usize
+    }
+
+    /// Staging records alive and their bytes (the C17 owner's counts).
+    fn staged() -> [u64; 2] {
+        let [alive, bytes, _] = super::owner::stats();
+        [alive, bytes]
+    }
+
+    /// The process's ownership counts before a test, with nothing waiting
+    /// for retirement.
+    pub(crate) struct Baseline {
+        staged: [u64; 2],
+        held: u64,
+        kept: usize,
+    }
+
+    pub(crate) fn baseline() -> Baseline {
+        crate::host::drain_retired();
+        Baseline { staged: staged(), held: crate::pool::held_bytes(), kept: kept() }
+    }
+
+    /// With every texture of the test released and the card idle: drains
+    /// retirement, then requires every count back at `before` and every
+    /// probed COM object held by the probes alone (and the pool, for a pool
+    /// block): nothing kept, nothing released twice (a second release would
+    /// take a probe's own reference away, or fault). Then the probes go,
+    /// and the host copies' pool pieces must be back. Gives the staging pool
+    /// blocks and the buffers of their own seen.
+    pub(crate) fn settle(before: &Baseline, probes: Vec<Probe>, what: &str) -> (usize, usize) {
+        use windows::core::Interface;
+        let raw = |r: &ID3D12Resource| r.as_raw() as usize;
+        crate::host::drain_retired();
+        assert_eq!(kept(), before.kept, "{what}: no released texture keeps a staging entry");
+        assert_eq!(staged(), before.staged, "{what}: every staging buffer given back");
+        let held_by_probes = crate::pool::held_bytes();
+        let mut copies: HashMap<usize, u32> = HashMap::new();
+        let mut buffers: HashMap<usize, u32> = HashMap::new();
+        for (copy, staging, _) in &probes {
+            *copies.entry(raw(copy)).or_default() += 1;
+            if let Some(staging) = staging {
+                *buffers.entry(raw(staging)).or_default() += 1;
+            }
+        }
+        // Textures other tests left alive may have pieces of the same pool
+        // block: each of their staging entries holds one reference too.
+        super::owner::each(|_, s| {
+            if let Some(n) = buffers.get_mut(&raw(&s.buffer)) {
+                *n += 1;
+            }
+        });
+        for (i, (copy, staging, pooled)) in probes.iter().enumerate() {
+            assert_eq!(super::staging_com_tests::references(copy), copies[&raw(copy)], "{what}, texture {i}: only the probes hold its host copy");
+            if let Some(staging) = staging {
+                let want = buffers[&raw(staging)] + u32::from(*pooled);
+                assert_eq!(super::staging_com_tests::references(staging), want, "{what}, texture {i}: only the probes (and its pool block) hold its staging buffer");
+            }
+        }
+        let blocks = probes.iter().filter(|p| p.2).filter_map(|p| p.1.as_ref().map(raw)).collect::<std::collections::HashSet<_>>().len();
+        let own = probes.iter().filter(|p| !p.2 && p.1.is_some()).count();
+        // The probes' references are the last: a placed host copy gives its
+        // pool piece back when they go.
+        drop(probes);
+        assert_eq!(crate::pool::held_bytes(), before.held, "{what}: every pool piece of the host copies given back (the probes' last references held {held_by_probes} bytes)");
+        (blocks, own)
+    }
+
+    /// TEXTURE.NUKE P0.5, the last item: concurrent allocation and release
+    /// across threads and lists, abandoned lists, a texture released while
+    /// a recorded list still names it, two lists recording one texture, and
+    /// the exact final ownership ([`settle`]).
+    /// Checks process-wide counts: run it alone, `--test-threads=1`.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter; run alone (process-wide counts)"]
+    fn concurrent_uploads_and_releases_give_every_reference_back_exactly_once() {
+        const THREADS: u32 = 4;
+        const ROUNDS: u32 = 16;
+        let host = crate::host::host().expect("hardware D3D12 host");
+        let before = baseline();
+
+        let probes: Vec<Probe> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    scope.spawn(move || {
+                        let mut seed = 0x9e37_79b9u32 ^ (t + 1).wrapping_mul(0x85eb_ca6b);
+                        let mut probes = Vec::new();
+                        for round in 0..ROUNDS {
+                            let this = crate::resource::test_texture(SIDE, SIDE, MIPS, 28, 9);
+                            let first = known(&mut seed);
+                            write_levels(this, &first);
+                            let what = format!("thread {t} round {round}");
+                            match round % 4 {
+                                // An abandoned list first.
+                                0 => {
+                                    let abandoned = host.new_list().expect("a host list");
+                                    upload_from(&abandoned, this, 0);
+                                    abandoned.close();
+                                    drop(abandoned);
+                                    same(&upload_and_read(host, this), &first, &what);
+                                }
+                                // Two generations.
+                                1 => {
+                                    same(&upload_and_read(host, this), &first, &what);
+                                    let second = known(&mut seed);
+                                    write_levels(this, &second);
+                                    same(&upload_and_read(host, this), &second, &format!("{what} generation 2"));
+                                }
+                                // Released by the title while a recorded list
+                                // still names it; the list then runs.
+                                2 => {
+                                    same(&upload_and_read(host, this), &first, &what);
+                                    let second = known(&mut seed);
+                                    write_levels(this, &second);
+                                    let list = host.new_list().expect("a host list");
+                                    upload_from(&list, this, 0);
+                                    list.close();
+                                    probes.push(probe(this));
+                                    assert_eq!(crate::resource::release_test_texture(this), 0, "{what}: the title's last reference");
+                                    host.execute_sync_internal(&list);
+                                    continue;
+                                }
+                                // Two lists record it; the later runs first.
+                                _ => {
+                                    let a = host.new_list().expect("a host list");
+                                    let b = host.new_list().expect("a host list");
+                                    upload_from(&a, this, 0);
+                                    upload_from(&b, this, 0);
+                                    a.close();
+                                    b.close();
+                                    host.execute_sync_internal(&b);
+                                    host.execute_sync_internal(&a);
+                                    same(&upload_and_read(host, this), &first, &what);
+                                }
+                            }
+                            probes.push(probe(this));
+                            assert_eq!(crate::resource::release_test_texture(this), 0, "{what}: the title's last reference");
+                        }
+                        probes
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().expect("a worker")).collect()
+        });
+        assert_eq!(probes.len(), (THREADS * ROUNDS) as usize);
+        let staged_before = before.staged;
+        let held_before = before.held;
+        let (blocks, own) = settle(&before, probes, "concurrency");
+        eprintln!(
+            "P0.5 concurrency: {THREADS} threads x {ROUNDS} textures ({SIDE}x{SIDE} RGBA8, {MIPS} levels, SW_64KB_S), abandoned lists, two generations, released while a recorded list names it, two lists per texture: \
+             read back byte-exact; staging in {blocks} pool block(s) and {own} buffer(s) of their own; staging buffers {staged_before:?} -> same, pool bytes held {held_before} -> same, every host copy and staging buffer COM reference given back exactly once"
+        );
+    }
+
+    /// TEXTURE.NUKE P0.5, stale handles: the registry, the staging table and
+    /// the lists know a texture by its address, which the next texture made
+    /// may take. A texture made where a released one was inherits nothing
+    /// of it: not its registry flags (it had been written by the host, which
+    /// would stop every upload of the new one), not its staging buffer, not
+    /// its host copy; and the released texture's recorded list, run after
+    /// the new texture is on the card, writes only the old host copy.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter; run alone (process-wide counts)"]
+    fn a_texture_made_where_a_released_one_was_inherits_nothing_of_it() {
+        const WANTED: u32 = 8;
+        let host = crate::host::host().expect("hardware D3D12 host");
+        let before = baseline();
+        let mut seed = 0x2545_f491u32;
+        let (mut attempts, mut reused) = (0u32, 0u32);
+        let mut probes = Vec::new();
+        while reused < WANTED && attempts < 4096 {
+            attempts += 1;
+            let old = crate::resource::test_texture(SIDE, SIDE, MIPS, 28, 9);
+            let old_data = known(&mut seed);
+            write_levels(old, &old_data);
+            same(&upload_and_read(host, old), &old_data, "the released texture, before");
+            // A new generation recorded on a list that has not run.
+            write_levels(old, &known(&mut seed));
+            let pending = host.new_list().expect("a host list");
+            upload_from(&pending, old, 0);
+            pending.close();
+            let old_serial = crate::resource::host_copy(old).expect("the host copy").serial;
+            let old_staging = staging_at(old as usize);
+            probes.push(probe(old));
+            // Then written by the host (a registry flag).
+            host_written(old);
+            let at = old as usize;
+            assert!(host_wrote(at));
+            assert_eq!(crate::resource::release_test_texture(old), 0, "the title's last reference");
+            assert_eq!(registry::flags(at), 0, "the released texture's registry record is gone");
+            assert_eq!(staging_at(at), None, "the released texture's staging entry is gone");
+            let new = crate::resource::test_texture(SIDE, SIDE, MIPS, 28, 9);
+            if new as usize != at {
+                host.execute_sync_internal(&pending);
+                assert_eq!(crate::resource::release_test_texture(new), 0);
+                continue;
+            }
+            reused += 1;
+            let what = format!("address {at:#x}, reuse {reused}");
+            assert!(!host_wrote(at), "{what}: the new texture inherited the released one's host-written flag");
+            assert_eq!(staging_at(at), None, "{what}: a staging entry before the new texture's first use");
+            let new_data = known(&mut seed);
+            write_levels(new, &new_data);
+            // Odd reuses: the released texture's list runs before the new
+            // texture's first upload; even: after it.
+            if reused % 2 == 1 {
+                host.execute_sync_internal(&pending);
+            }
+            same(&upload_and_read(host, new), &new_data, &format!("{what}: the new texture"));
+            let copy = crate::resource::host_copy(new).expect("the host copy");
+            assert_ne!(copy.serial, old_serial, "{what}: a host copy of its own");
+            drop(copy);
+            let new_staging = staging_at(at);
+            assert!(new_staging.is_some() && new_staging != old_staging, "{what}: a staging buffer of its own");
+            if reused % 2 == 0 {
+                host.execute_sync_internal(&pending);
+            }
+            same(&upload_and_read(host, new), &new_data, &format!("{what}: the new texture after the released one's list ran"));
+            probes.push(probe(new));
+            assert_eq!(crate::resource::release_test_texture(new), 0, "{what}: the title's last reference");
+        }
+        assert!(reused > 0, "no address was taken again in {attempts} attempts: stale handles NOT TESTED");
+        let (blocks, own) = settle(&before, probes, "stale handles");
+        eprintln!(
+            "P0.5 stale handles: {reused} textures made where a released one was ({attempts} made in all), host-written flag, staging entry, host copy and serial not inherited; \
+             the released texture's recorded list run before or after the new one's upload; read back byte-exact; staging in {blocks} pool block(s), {own} of their own; ownership counts back"
+        );
+    }
+
+    /// TEXTURE.NUKE P0.5, the release window: a read of a texture's title
+    /// memory under way (the C17 owner's read gate held, as `refresh` holds
+    /// it) when the title releases the texture. The release waits for
+    /// the read to end before the memory can go, and no later read (an
+    /// upload ahead's or a recorded list's refresh) touches the memory.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter; run alone (process-wide counts)"]
+    fn a_release_waits_for_a_read_under_way_and_no_read_follows() {
+        use std::sync::atomic::{AtomicBool, Ordering::Acquire, Ordering::Release};
+        let host = crate::host::host().expect("hardware D3D12 host");
+        let before = baseline();
+        let this = crate::resource::test_texture(SIDE, SIDE, MIPS, 28, 9);
+        let mut seed = 0x7f4a_7c15u32;
+        let data = known(&mut seed);
+        write_levels(this, &data);
+        same(&upload_and_read(host, this), &data, "before the release");
+        // A list recorded, to run after the release (its refresh at submission).
+        write_levels(this, &known(&mut seed));
+        let pending = host.new_list().expect("a host list");
+        upload_from(&pending, this, 0);
+        pending.close();
+        let staging = super::owner::find(this as usize).expect("its staging");
+        let probes = vec![probe(this)];
+        let reading = staging.read_gate().expect("a read may begin");
+        let refs = super::owner::Staged::refs(&staging);
+        let released = AtomicBool::new(false);
+        let id = this as usize;
+        std::thread::scope(|s| {
+            s.spawn(|| {
+                assert_eq!(crate::resource::release_test_texture(id as This), 0, "the title's last reference");
+                released.store(true, Release);
+            });
+            std::thread::sleep(std::time::Duration::from_millis(250));
+            assert!(!released.load(Acquire), "the release did not wait for the read under way");
+            // Marked released at once (it waits only for the read under way):
+            // a read beginning now is refused.
+            assert!(staging.gone() && staging.read_gate().is_none(), "a read began while the release waited");
+            drop(reading);
+        });
+        assert!(released.load(Acquire) && staging.gone(), "released once the read ended");
+        assert_eq!(super::owner::Staged::refs(&staging), refs - 1, "the release let go of the table's reference only");
+        assert!(super::owner::find(id).is_none(), "out of the owner's table");
+        assert_eq!(staging.refresh_now(), 0, "a read after the release");
+        host.execute_sync_internal(&pending);
+        drop(pending);
+        drop(staging);
+        settle(&before, probes, "release window");
+        eprintln!("P0.5 release window: the release waited 250 ms for a read under way; afterwards a refresh read nothing, and the recorded list's submission ran; ownership counts back");
+    }
+
+    /// TEXTURE.NUKE P0.5, in-flight pins: the native pin set
+    /// (`native/retire_queue/pin_set.c`) a host list keeps the objects its
+    /// commands name in (`HostList::keep`: alias copy buffers, large scratch).
+    /// Each pin holds one reference until the list is reset (and used again)
+    /// or dropped, on real lists and real COM objects, from four threads at
+    /// once, through submissions; in the end each object is back to its
+    /// owner's reference alone.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter; run alone (process-wide counts)"]
+    fn a_lists_pins_hold_one_reference_each_until_reset_or_drop() {
+        use super::staging_com_tests::references;
+        const OBJECTS: usize = 8;
+        const THREADS: u32 = 4;
+        const ROUNDS: u32 = 64;
+        let host = crate::host::host().expect("hardware D3D12 host");
+        let objects: Vec<ID3D12Resource> = (0..OBJECTS).map(|_| host.upload_buffer(1 << 16).expect("an upload buffer").0).collect();
+        let owned: Vec<u32> = objects.iter().map(references).collect();
+
+        // Exact, on one thread.
+        let list = host.new_list().expect("a host list");
+        for _ in 0..3 {
+            list.keep(&objects[0]);
+        }
+        assert_eq!(references(&objects[0]), owned[0] + 3, "three pins, three references");
+        list.close();
+        host.execute_sync_internal(&list);
+        assert_eq!(references(&objects[0]), owned[0] + 3, "held through the submission");
+        list.reset();
+        assert_eq!(references(&objects[0]), owned[0], "given back at the reset");
+        list.keep(&objects[0]);
+        list.keep(&objects[1]);
+        assert_eq!([references(&objects[0]), references(&objects[1])], [owned[0] + 1, owned[1] + 1], "pinned again after the reset");
+        list.close();
+        drop(list);
+        assert_eq!([references(&objects[0]), references(&objects[1])], [owned[0], owned[1]], "given back when the list goes");
+
+        // Four threads, lists reset and used again, submitted, or dropped.
+        let objects = &objects;
+        let pinned = std::sync::atomic::AtomicU64::new(0);
+        std::thread::scope(|scope| {
+            for t in 0..THREADS {
+                let pinned = &pinned;
+                scope.spawn(move || {
+                    let mut seed = 0x51ed_270bu32 ^ (t + 1).wrapping_mul(0x2c1b_3c6d);
+                    let mut next = move || {
+                        seed ^= seed << 13;
+                        seed ^= seed >> 17;
+                        seed ^= seed << 5;
+                        seed
+                    };
+                    let mut list = host.new_list().expect("a host list");
+                    for round in 0..ROUNDS {
+                        for _ in 0..1 + next() % 6 {
+                            list.keep(&objects[next() as usize % OBJECTS]);
+                            pinned.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                        }
+                        list.close();
+                        match round % 3 {
+                            0 => list.reset(),
+                            1 => {
+                                host.execute_sync_internal(&list);
+                                list.reset();
+                            }
+                            _ => list = host.new_list().expect("a host list"),
+                        }
+                    }
+                    list.close();
+                });
+            }
+        });
+        for (i, object) in objects.iter().enumerate() {
+            assert_eq!(references(object), owned[i], "object {i}: every pin given back exactly once");
+        }
+        eprintln!(
+            "P0.5 pins: exact +3 / reset / +1 / drop on one thread; then {THREADS} threads x {ROUNDS} lists, {} pins over {OBJECTS} shared buffers, lists reset and reused, submitted, or dropped: every reference given back exactly once",
+            pinned.into_inner()
+        );
+    }
+
+    /// TEXTURE.NUKE P0.5, the relay's line of flights: uploads sent as
+    /// flights (not waited for, landed with the others, as the title's
+    /// submissions are with the relay on), from two threads; half the
+    /// textures released by the title while their flight is in the air,
+    /// half read back after landing. Exact, and every count comes back.
+    #[test]
+    #[ignore = "wants VICTORY_RELAY=2 VICTORY_RELAY_COPY=1 and a process of its own"]
+    fn uploads_in_the_relays_flights_survive_releases_in_the_air_and_give_everything_back() {
+        const THREADS: u32 = 2;
+        const ROUNDS: u32 = 16;
+        let host = crate::host::host().expect("hardware D3D12 host");
+        let before = baseline();
+        let relayed = crate::host::relayed();
+        let flown = std::sync::atomic::AtomicU32::new(0);
+        let probes: Vec<Probe> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let flown = &flown;
+                    scope.spawn(move || {
+                        let mut seed = 0x0bad_5eedu32 ^ (t + 1).wrapping_mul(0x9e37_79b1);
+                        let mut probes = Vec::new();
+                        let mut lists = Vec::new();
+                        let mut later = Vec::new();
+                        for round in 0..ROUNDS {
+                            let this = crate::resource::test_texture(SIDE, SIDE, MIPS, 28, 9);
+                            let data = known(&mut seed);
+                            write_levels(this, &data);
+                            let list = host.new_list().expect("a host list");
+                            upload_from(&list, this, 0);
+                            list.close();
+                            if crate::host::execute_flight(host, &list) != 0 {
+                                flown.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            }
+                            lists.push(list);
+                            probes.push(probe(this));
+                            if round % 2 == 0 {
+                                // Released while its flight is in the air.
+                                assert_eq!(crate::resource::release_test_texture(this), 0, "thread {t} round {round}: the title's last reference");
+                            } else {
+                                later.push((this as usize, data));
+                            }
+                        }
+                        crate::host::settle_flights();
+                        drop(lists);
+                        for (i, (id, data)) in later.into_iter().enumerate() {
+                            same(&upload_and_read(host, id as This), &data, &format!("thread {t} texture {i} after its flight landed"));
+                            assert_eq!(crate::resource::release_test_texture(id as This), 0);
+                        }
+                        probes
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().expect("a worker")).collect()
+        });
+        crate::host::settle_flights();
+        let flown = flown.into_inner();
+        assert!(flown > 0, "no upload went as a flight (flights NOT TESTED)");
+        // The relay thread, not only a switch, landed them.
+        crate::host::relay_ran(relayed, false);
+        let (blocks, own) = settle(&before, probes, "relay flights");
+        eprintln!(
+            "P0.5 relay flights: {THREADS} threads x {ROUNDS} uploads, {flown} sent as flights not waited for; half released in the air, half read back byte-exact after landing; staging in {blocks} pool block(s), {own} of their own; ownership counts back"
+        );
+    }
+
+    /// TEXTURE.NUKE P0.5, host-copy failures (E_OUTOFMEMORY injected on one
+    /// thread): placing a host copy in a pool piece fails after the piece
+    /// was taken (the piece goes back; a committed copy is made and uploads
+    /// byte-exact), or that fails too (the texture is refused: nothing
+    /// recorded, nothing kept). No pool piece is left neither held nor
+    /// resting, and every count comes back.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter; run alone (process-wide counts)"]
+    fn a_host_copy_that_cannot_be_made_leaves_no_piece_and_nothing_behind() {
+        use crate::resource::HOST_COPY_FAILS;
+        const THREADS: u32 = 4;
+        const ROUNDS: u32 = 9;
+        let host = crate::host::host().expect("hardware D3D12 host");
+        let before = baseline();
+        let unaccounted = crate::pool::texture_bytes_unaccounted();
+        let counts = [const { std::sync::atomic::AtomicU32::new(0) }; 3];
+        let probes: Vec<Probe> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    let counts = &counts;
+                    scope.spawn(move || {
+                        let mut seed = 0x4f1b_bcdcu32 ^ (t + 1).wrapping_mul(0x1656_67b1);
+                        let mut probes = Vec::new();
+                        for round in 0..ROUNDS {
+                            let mode = round % 3;
+                            let what = format!("thread {t} round {round} mode {mode}");
+                            HOST_COPY_FAILS.set([0, 1, 3][mode as usize]);
+                            let this = crate::resource::test_texture(SIDE, SIDE, MIPS, 28, 9);
+                            // Made now if not when the texture was (lazily).
+                            let made = crate::resource::host_copy(this).is_some();
+                            HOST_COPY_FAILS.set(0);
+                            let data = known(&mut seed);
+                            write_levels(this, &data);
+                            if mode == 2 {
+                                assert!(!made && crate::resource::host_copy(this).is_none(), "{what}: no host copy could be made, nor later");
+                                let list = host.new_list().expect("a host list");
+                                upload_from(&list, this, 0);
+                                list.close();
+                                host.execute_sync_internal(&list);
+                                assert_eq!(staging_at(this as usize), None, "{what}: nothing staged for a refused texture");
+                            } else {
+                                let copy = crate::resource::host_copy(this).expect("a host copy");
+                                assert_eq!(crate::pool::fresh(&copy.texture), mode == 0, "{what}: in a pool block only when placing did not fail");
+                                drop(copy);
+                                same(&upload_and_read(host, this), &data, &what);
+                                probes.push(probe(this));
+                            }
+                            counts[mode as usize].fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+                            assert_eq!(crate::resource::release_test_texture(this), 0, "{what}: the title's last reference");
+                        }
+                        probes
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().expect("a worker")).collect()
+        });
+        let (blocks, own) = settle(&before, probes, "host-copy failures");
+        assert_eq!(crate::pool::texture_bytes_unaccounted(), unaccounted, "a pool piece neither held nor resting (taken for a host copy that failed, not given back)");
+        // The injected E_OUTOFMEMORY holds uploads back for 500 ms
+        // (`residency::allocation_error`): over before the next test.
+        std::thread::sleep(std::time::Duration::from_millis(600));
+        let counts = counts.map(|c| c.into_inner());
+        eprintln!(
+            "P0.5 host-copy failures: {THREADS} threads, {} control, {} placement failed (committed copy, byte-exact), {} refused (nothing staged); no pool piece unaccounted; staging in {blocks} pool block(s), {own} of their own; ownership counts back",
+            counts[0], counts[1], counts[2]
+        );
+    }
+
+    /// TEXTURE.NUKE P0.5, failures: staging buffers that cannot be had (the
+    /// pool's piece, or a buffer of its own, injected on one thread). The
+    /// upload is left out and nothing is kept; the next list uploads the
+    /// texture byte-exact; a pool that fails gives a buffer of its own; a
+    /// texture released after a failed upload was recorded leaves nothing.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter; run alone (process-wide counts)"]
+    fn a_staging_buffer_that_cannot_be_had_leaves_nothing_and_the_next_upload_is_exact() {
+        const THREADS: u32 = 4;
+        const ROUNDS: u32 = 12;
+        let host = crate::host::host().expect("hardware D3D12 host");
+        let before = baseline();
+        let probes: Vec<Probe> = std::thread::scope(|scope| {
+            let workers: Vec<_> = (0..THREADS)
+                .map(|t| {
+                    scope.spawn(move || {
+                        let mut seed = 0x6c07_8965u32 ^ (t + 1).wrapping_mul(0x27d4_eb2f);
+                        let mut probes = Vec::new();
+                        for round in 0..ROUNDS {
+                            let this = crate::resource::test_texture(SIDE, SIDE, MIPS, 28, 9);
+                            let data = known(&mut seed);
+                            write_levels(this, &data);
+                            let what = format!("thread {t} round {round}");
+                            let failed_list = || {
+                                STAGING_FAILS.set(3);
+                                let list = host.new_list().expect("a host list");
+                                upload_from(&list, this, 0);
+                                list.close();
+                                STAGING_FAILS.set(0);
+                                list
+                            };
+                            match round % 3 {
+                                // Nothing to be had: no upload, nothing kept;
+                                // the next list's upload is exact.
+                                0 => {
+                                    let list = failed_list();
+                                    host.execute_sync_internal(&list);
+                                    drop(list);
+                                    assert_eq!(staging_at(this as usize), None, "{what}: a failed staging buffer is not kept");
+                                    same(&upload_and_read(host, this), &data, &format!("{what}: after a failed upload"));
+                                }
+                                // The pool fails: a buffer of its own.
+                                1 => {
+                                    STAGING_FAILS.set(1);
+                                    let read = upload_and_read(host, this);
+                                    STAGING_FAILS.set(0);
+                                    same(&read, &data, &format!("{what}: in a buffer of its own"));
+                                    let p = probe(this);
+                                    assert!(p.1.is_some() && !p.2, "{what}: the pool failed, so a buffer of its own");
+                                    probes.push(p);
+                                    assert_eq!(crate::resource::release_test_texture(this), 0);
+                                    continue;
+                                }
+                                // Released after a failed upload was recorded.
+                                _ => {
+                                    let list = failed_list();
+                                    probes.push(probe(this));
+                                    assert_eq!(crate::resource::release_test_texture(this), 0);
+                                    host.execute_sync_internal(&list);
+                                    continue;
+                                }
+                            }
+                            probes.push(probe(this));
+                            assert_eq!(crate::resource::release_test_texture(this), 0);
+                        }
+                        probes
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().expect("a worker")).collect()
+        });
+        let (blocks, own) = settle(&before, probes, "failures");
+        assert!(own > 0, "no buffer of its own was made: the pool failure path NOT TESTED");
+        eprintln!(
+            "P0.5 failures: {THREADS} threads x {ROUNDS} textures; staging injected to fail (pool, own buffer, both) on its thread: upload left out, nothing kept, next upload byte-exact; \
+             {own} buffer(s) of their own after a pool failure, {blocks} pool block(s); released after a failed upload: nothing left; ownership counts back"
+        );
+    }
+
+    /// TEXTURE.NUKE P0.5, aliasing: two textures over one title memory (a
+    /// UNORM and an sRGB view of the same bytes, each a resource and a host
+    /// copy of its own), uploaded at once from two threads for three
+    /// generations, then one released while the other is still used.
+    #[test]
+    #[ignore = "requires a hardware D3D12 adapter; run alone (process-wide counts)"]
+    fn two_textures_over_one_title_memory_upload_at_once_and_give_everything_back() {
+        use windows_sys::Win32::System::Memory::{MEM_COMMIT, MEM_RELEASE, MEM_RESERVE, PAGE_READWRITE, VirtualAlloc, VirtualFree};
+        const REGIONS: u32 = 8;
+        let host = crate::host::host().expect("hardware D3D12 host");
+        let before = baseline();
+        // DXGI 28 (R8G8B8A8_UNORM) and 29 (its sRGB), SW_64KB_S.
+        let unorm = [3u32, 0, 0, 0, SIDE, 0, SIDE, (u32::from(MIPS) << 16) | 1, 28, 1, 0, 0x109, 0, 0];
+        let srgb = {
+            let mut d = unorm;
+            d[8] = 29;
+            d
+        };
+        let whole = crate::resource::placed_bytes(&unorm).expect("a placed size") as usize;
+        let regions: Vec<usize> = (0..REGIONS)
+            .map(|_| {
+                // SAFETY: a plain allocation, freed below once no texture is over it.
+                let at = unsafe { VirtualAlloc(std::ptr::null(), whole, MEM_RESERVE | MEM_COMMIT, PAGE_READWRITE) };
+                assert!(!at.is_null());
+                at as usize
+            })
+            .collect();
+        let probes: Vec<Probe> = std::thread::scope(|scope| {
+            let workers: Vec<_> = regions
+                .iter()
+                .enumerate()
+                .map(|(r, &at)| {
+                    scope.spawn(move || {
+                        let views = [unorm, srgb].map(|d| {
+                            let v = crate::resource::texture_at(at as u64, &d).expect("a placed texture");
+                            crate::resource::want_level(v, 0);
+                            v as usize
+                        });
+                        assert_ne!(views[0], views[1], "two resources over one memory");
+                        let mut seed = 0x1b87_3593u32 ^ (r as u32 + 1).wrapping_mul(0xcc9e_2d51);
+                        for generation in 0..3 {
+                            let data = known(&mut seed);
+                            write_levels(views[0] as This, &data);
+                            std::thread::scope(|inner| {
+                                for v in views {
+                                    let data = &data;
+                                    inner.spawn(move || same(&upload_and_read(host, v as This), data, &format!("region {r} generation {generation} view {v:#x}")));
+                                }
+                            });
+                        }
+                        let mut probes = vec![probe(views[0] as This)];
+                        assert_eq!(crate::resource::release_test_view(views[0] as This), 0, "region {r}: the cache's last reference");
+                        let data = known(&mut seed);
+                        write_levels(views[1] as This, &data);
+                        same(&upload_and_read(host, views[1] as This), &data, &format!("region {r}: the other view after one was released"));
+                        probes.push(probe(views[1] as This));
+                        assert_eq!(crate::resource::release_test_view(views[1] as This), 0, "region {r}: the cache's last reference");
+                        probes
+                    })
+                })
+                .collect();
+            workers.into_iter().flat_map(|w| w.join().expect("a worker")).collect()
+        });
+        let (blocks, own) = settle(&before, probes, "aliasing");
+        for at in regions {
+            // SAFETY: our allocation; no texture is over it any more.
+            unsafe { VirtualFree(at as *mut _, 0, MEM_RELEASE) };
+        }
+        eprintln!(
+            "P0.5 aliasing: {REGIONS} title memories, each with a UNORM and an sRGB texture ({SIDE}x{SIDE}, {MIPS} levels, SW_64KB_S) uploaded at once from two threads, 3 generations: byte-exact; \
+             one released while the other is used; staging in {blocks} pool block(s), {own} of their own; ownership counts back"
+        );
     }
 }

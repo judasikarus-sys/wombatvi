@@ -1541,3 +1541,783 @@ $settings = @{ Game = $game; Resolution = '1440'; Dlss = 'balanced'; FrameGen = 
 - CI failed on `clippy::manual_dangling_ptr` at `crates/wombatvi-gpu/src/host.rs:12567`: `PCWSTR(1 as *const u16)` is `MAKEINTRESOURCEW(1)` (the icon resource id), not a dangling pointer; now `PCWSTR(std::ptr::without_provenance::<u16>(1))`, same value.
 - Also `-D warnings`: unequal hex digit groups in a test seed (`layout_engine.rs`, `0x0b0a_7e5f_f007`; the random inputs of `d3d12_footprints_hold_the_guest_subresources` changed, still passes).
 - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0. wombatvi-gpu lib: 503/0/42 on rerun; one full-run failure of `watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view` (watch.rs unchanged; 5/5 alone, full rerun passes) — second watch-test parallel-timing flake, recorded, not fixed.
+
+## 2026-12-09 19:38 — TEXTURE.NUKE P0.5 staging audit; staging-block free ranges in C17 (production)
+
+- Owner logs on bundle `-182642444`:
+  - 18:30: the pipeline library was empty (`shader-native-p0-v1` cache folder new since 66e1c98), so 1.5–6.6 fps after loading, with up to 644 pipelines being built.
+  - 18:37: warm, 1,581 pipelines started early; settled play 25.6–28.1 fps (35.6–39.1 ms per frame, about 18 ms preparing).
+  - Both: 0 "texture not detiled", 0 P0.3 misfits. A short dip during loading was not a texture regression.
+- Audit (source; no reuse-before-retirement found in this path):
+  - Lists hold `Arc<Staging>` in `Deferred` until `HostList::reset`, which runs only after the list's last submission finished.
+  - Pieces then rest 2,500 ms, are zeroed when reused, and new blocks are ripe only after earlier submissions finished.
+  - Correction: a failed detile leaves the texture's own previous generation or zeros, not another texture's bytes.
+  - Gap: a copy recorded before a failed submission-time refresh still runs (mixed generations). Documented in P0.4; no failures observed.
+- New `native/staging_pool/staging_ranges.{h,c}` (C17, AGPL-3.0-or-later, `wombatvi_wsr_*_v1`) in `wombatvi_descriptor_live.dll`. CMake builds it as C17 with `-Wall -Wextra -Wpedantic -Werror`; `C` is added to the subproject's languages.
+- Production: `pool.rs` `Ranges` owns the C handle (Send; destroy on drop). Free bytes are now `free_bytes()`. The Rust `BTreeMap` version is test-only `RustRanges`.
+- Tests:
+  - ctest `staging_ranges` (independent unit-map model, 40 × 4,000 operations) passes.
+  - Rust differential `native_staging_ranges_equal_the_rust_ranges` passes.
+  - Negative control: a planted tie-break change failed both tests.
+  - ctest 20/21: policy only, the same 3 baseline findings.
+  - wombatvi-gpu lib 504/0/42; `cargo clippy --workspace --all-targets -- -D warnings` exit 0.
+- Benchmark `staging_ranges_throughput` (release, 400k operations, 5 rounds, identical results): Rust 89.2–91.1 ms, C17 68.5–68.8 ms. This is synthetic allocator speed, not gameplay.
+- Bundle `target/texture-nuke-native-20261209-193844481`:
+  - exe 16234A35EDF6DACFBBA64A3766C35501EAE6D993E63E3F5A99FB2216C1A653C9;
+  - descriptor DLL 23CFEF9016360F1A654B388F7628AFD8C74FCCD28577DA828BCD32AC98929DE8 (exports 7 `wombatvi_wsr_*`);
+  - `-Check` 0, `--help` 0; revision 66e1c98 plus uncommitted. Not run in game.
+- Owner run: the 18:15 commands with `$bundle = '.\target\texture-nuke-native-20261209-193844481'`. Run once to warm, then compare. A pool bug would show as a "staging ranges: a piece given back overlaps free space" error line, or as wrong textures.
+- Next: move the pool resting queue and ripe-block choice to C17, then `Staging` generation state; then P0.6.
+
+## 2026-12-09 19:47 — TEXTURE.NUKE P0.5 block pool in C17; Rust pool algorithm removed
+
+- New `native/staging_pool/staging_pool.{h,c}` (C17, AGPL-3.0-or-later, `wombatvi_wsp_*_v1`, in `wombatvi_descriptor_live.dll`). It owns blocks, free ranges, `used_to`/`again`, the resting queue (2,500 ms), reclaim (reports the blocks let go), ripe/oldest/packed choice, make-ahead and the 500 ms growth back-off. There are no callbacks: `take` returns `WSP_NEED_BLOCK`, and the caller makes the block, then calls `add` and `take_from`.
+- `crates/wombatvi-gpu/src/pool.rs`: `Pool<B>` is the C handle plus `Vec<Option<B>>` of memory objects. Removed: the Rust `Ranges`/`RustRanges` (`BTreeMap`), `Block`, the take/give/reclaim algorithm, `Ripe::is`, and the Rust-vs-C differential and throughput tests (the old code stays in git history). File 1,167 → 1,127 lines.
+- Tests:
+  - ctest 21/22 (policy only, the same 3 findings), including new `staging_pool` and `staging_ranges`.
+  - The 8 original `pool::tests` pass unchanged on the C pool.
+  - wombatvi-gpu lib 501/0/42.
+  - `cargo clippy --workspace --all-targets -D warnings` 0; `-p wombatvi-gpu --features diagnostics -D warnings` 0.
+- Negative control: the ripe rule changed `<=` → `<` was undetected by all existing tests. A boundary case (`made == finished`) was added to `staging_pool_check`; it now fails on the planted bug and passes restored.
+- Not measured: whole-pool speed against the old Rust pool (removed). The ranges part was measured 24% faster earlier.
+- Bundle `target/texture-nuke-native-20261209-194711488`:
+  - exe 73499441D18803FAC02A86D153C6E6CC1F3E3F72C6E7E1E5D82CB94D0A848EAB;
+  - descriptor DLL 18526339A1FC06A33B6B8292E87253D73FCFAA9B1A032E51B4EA0D5511F6DBEC (19 `wombatvi_ws[pr]_*` exports);
+  - `-Check` 0, `--help` 0; 66e1c98 plus uncommitted. Not run in game.
+- Owner run: the 18:15 commands with `$bundle = '.\target\texture-nuke-native-20261209-194711488'`. Look for "staging pool:" error lines. Pool bugs would show as wrong or flickering textures, or as VRAM use growing without bound in the "texture blocks:" line.
+- Still Rust in `pool.rs`: D3D12 block creation, placed resources, the give-back COM hook, the budget/spares policy and the diagnostics.
+- Next: `Staging` generation state as C17, then P0.6.
+
+## 2026-12-09 20:03 — TEXTURE.NUKE P0.4 gap closed: a texture's detile is checked before any write
+
+- `crates/wombatvi-formats/src/texture.rs`: the walk's checks are now `Layout::bounds`, run first by `walk`, and public as `Layout::detile_check`. Refusals are unchanged.
+- `crates/wombatvi-gpu/src/texture.rs` `detile_into_staging`: every held subresource is checked before any write. A refusal leaves the staging buffer untouched (previous complete generation, or zeros), sets `incomplete`, clears `dirty`, and does not store the on-demand judgement. So a copy a list already recorded uploads one consistent generation, and nothing is claimed until a detile succeeds.
+- Tests:
+  - new `detile_check_refuses_exactly_what_detile_refuses` (refusal agreement; a refused detile writes nothing);
+  - `fortran_detile_equals_the_rust_walk` also asserts check/Fortran agreement;
+  - wombatvi-formats (native-bc7) 56/0/7; wombatvi-gpu lib 501/0/42;
+  - `cargo clippy --workspace --all-targets -D warnings` 0.
+- Bundle `target/texture-nuke-native-20261209-200319102`: exe DDE1CFBA13D720B56CD9797A3C91912F72230F0C4807998B4C71E527A9DFB63A, descriptor DLL 18526339A1FC06A33B6B8292E87253D73FCFAA9B1A032E51B4EA0D5511F6DBEC; `-Check` 0, `--help` 0. Not run in game.
+- Decision recorded: `Staging` state (`dirty`/`uploaded`/`incomplete`) stays as Rust atomics for now. It is read per texture per list on Rust callers' hot paths; moving three flags behind FFI alone would be a cosmetic rewrite with added call cost. It moves with its callers.
+- P0.6 finding: the native scheduler (`native/texture_scheduler.cpp`, `texture_priority.f90`, `texture_budget.f90`, `texture_prediction_bridge.cpp`) is built only with `WOMBATVI_TEXTURE_SCHEDULER=OFF` by default and runs as an observational shadow (`texture/scheduler_shadow.rs`, `VICTORY_TEXTURE_SCHEDULER_SHADOW`). Its selection policy (priority score under limits) differs from production (urgent then ordinary, FIFO, `BATCH` bytes). Making it authoritative changes upload order, so it needs an owner decision and a gameplay A/B.
+
+## 2026-12-09 20:07 — TEXTURE.NUKE P0.6 stand-in format/view semantics: R9G9B9E5 alpha
+
+- Evidence (owner log 18:37, bundle `-182642444`):
+  - stand-ins active: 86→28, 115→28, 67→10;
+  - 0 P0.3 upload misfits;
+  - 0 skipped stand-in copies (also 0 at 15:00).
+  - So stand-in uploads and copies are not implicated in those runs.
+- Defect (source): shader views of a 67 (R9G9B9E5, no alpha) texture stored in its stand-in 10 (R16G16B16A16_FLOAT) kept the title's component mapping and read the stand-in's stored alpha. Console and D3D12 semantics for an alpha-less format: alpha reads 1.
+- Fix: `crates/wombatvi-gpu/src/descriptor/host.rs`:
+  - `without_alpha` maps selector 3 to FORCE_VALUE_1 in each of the four channels; the rest is unchanged;
+  - it is applied after `fits` in the shader-view path when `resource::stands_in_without_alpha`;
+  - `ALPHA_ABSENT` [forced, default views not forced] counters; a once-warning for default views.
+- New switch `VICTORY_STAND_IN_ALPHA`:
+  - default 1, parsed with `switch::default_on`, so 1/0/TILL/FRAN are accepted;
+  - logged with its effect at the first stand-in view;
+  - pass it as `-More @{ VICTORY_STAND_IN_ALPHA = '0' }` (the launcher clears inherited `VICTORY_*`).
+- Not changed: 86/115 quantization (RGBA8 keeps more precision than 1-bit alpha and 4/5-bit colour).
+- Tests:
+  - `a_stand_in_without_alpha_reads_alpha_as_one`;
+  - wombatvi-gpu lib 502/0/42 serial and in 2 of 3 parallel runs. The third failed `watch::tests::what_is_put_in_beside_the_guards_is_told_at_every_view`: 51/51 watch tests pass alone ×3. This is the third distinct watch test to fail only in full parallel runs, first seen before the pool work. Pre-existing test-isolation problem in `watch.rs` (shared global state), recorded and not fixed.
+  - clippy `-D warnings` 0 (workspace, and gpu with `diagnostics`).
+- Bundle `target/texture-nuke-native-20261209-200718834`: exe D061F09EF574B1E158C227DB8A787A9F60C1BEEF3B08BB6BAA50DEB283885FF5, descriptor DLL 18526339A1FC06A33B6B8292E87253D73FCFAA9B1A032E51B4EA0D5511F6DBEC; `-Check` 0, `--help` 0. Not run in game.
+- Owner A/B: the 18:15 commands with `$bundle = '.\target\texture-nuke-native-20261209-200718834'`, run as A (default) and B (`-More @{ VICTORY_STAND_IN_ALPHA = '0' }`), warm cache. Compare PHONE screen, SKIN and lighting. Check the log for "stand-ins without alpha" (switch confirmation) and the "texture blocks:" line.
+
+## 2026-12-09 20:16 — TEXTURE.NUKE P0.6 native texture scheduler can choose batches (switch, default off)
+
+- Owner direction: code now, gameplay test later.
+- `crates/wombatvi-gpu/src/texture/scheduler_shadow.rs`:
+  - `authoritative()` reads switch `VICTORY_TEXTURE_SCHEDULER` (default off, logged);
+  - `select()` takes the batch out of the queue as `fox_texture_plan_adaptive_v1` (Fortran priority/budget, C++ planner, AVX2 filter) chooses it;
+  - `plan()` makes the native call and validates the plan (count, range, duplicates);
+  - `take_planned()` removes jobs from the urgent/ordinary deques in plan order;
+  - `PLANNED` [native, fallback] counters.
+- `crates/wombatvi-gpu/src/texture/ahead.rs` `Worker::work`: when on, the plan's batch replaces the front-first loop. On any refusal or an empty plan, the queue's order applies (a first job bigger than the batch is still taken). The counters are logged with the upload-ahead totals.
+- `scripts/build-wombatvi-experimental.ps1`: Cargo feature `native-texture-scheduler` is enabled whenever `WOMBATVI_TEXTURE_SCHEDULER` is (default; `-NoTextureScheduler` disables both). Everything gated by the feature is switch-off by default: `VICTORY_TEXTURE_SCHEDULER`, `VICTORY_TEXTURE_SCHEDULER_SHADOW`, `VICTORY_TEXTURE_NATIVE`, plus counters.
+- Tests:
+  - `select_tests::urgent_first_then_oldest_within_the_bytes_and_count` (real native call: urgent first, the youngest ordinary job waits, byte and count limits, oversize → no plan, zero bytes taken);
+  - `select_tests::planned_jobs_leave_the_queues_in_the_plans_order`;
+  - wombatvi-gpu lib with features `native-texture-scheduler,hybrid-preload` 507/0/42 (serial);
+  - clippy `-D warnings` 0 (workspace; gpu with scheduler + diagnostics).
+- Bundle `target/texture-nuke-native-20261209-201645914`:
+  - exe DF6AA2B2F1A1DAF792DB7AEB606AE3AFF78D33EB35F5E69578724E0705A8324A, features `native-bc7,hybrid-preload,diagnostics,native-texture-scheduler`;
+  - fox_bc7_entropy 4B9A0863…, descriptor DLL 18526339…;
+  - `-Check` 0, `--help` 0 (imports resolved). Not run in game.
+- Deferred owner tests, warm cache, same scene:
+  - default;
+  - `-More @{ VICTORY_STAND_IN_ALPHA = '0' }`;
+  - `-More @{ VICTORY_TEXTURE_SCHEDULER = '1' }` (log: "batches chosen by the native plan", and the planned/queue_order counts).
+- Next: P0.6 item 3 (the measurements). Collect backlog, bytes, latency, stale/superseded and evictions from the existing counters into one periodic line.
+
+## 2026-12-09 20:18 — TEXTURE.NUKE P0.6 upload-ahead queue measurements
+
+- `crates/wombatvi-gpu/src/texture/ahead.rs`: `BACKLOG` (ready jobs left after each batch, the most ever, jobs taken, batches) is recorded under the queue lock at batch time. It is logged as "texture upload-ahead queue since the start" next to the existing upload-ahead totals: `ready_backlog`, `ready_backlog_most`, `batches`, `jobs_per_batch`, `in_flight_mb`, `superseded`, `failed_or_stale`.
+- Tests: clippy `-D warnings` 0 (workspace; gpu with scheduler + diagnostics); wombatvi-gpu lib (scheduler features) 507/0/42 serial.
+- Bundle `target/texture-nuke-native-20261209-201858243` (supersedes `-201645914`, same plus these counters): exe 6C93D9F6CFA32555D9FFBDAF0251B9596246B1BC1CB15D559BDAE07F344F9BAC; `-Check` 0, `--help` 0. Not run in game.
+- Still open in P0.6 item 3: per-texture publication latency, and RAM-cache hits, misses and evictions in one line.
+- Owner tests deferred (owner: code now, test later): the stand-in alpha A/B, the scheduler A/B and the RAM cache 16 GiB run, all on this bundle with a warm cache.
+
+## 2026-12-09 20:28 — TEXTURE.NUKE P0.6 publication latency; RAM-cache line found
+
+- `crates/wombatvi-gpu/src/texture.rs`:
+  - `Staging.ready_us` is stamped (µs since process start, never 0) when a detile completes (`detile_into_staging`).
+  - It is consumed (swap 0) when the generation is published: by a list's claim (`PreludeUpload::finish_refresh`) or by an upload-ahead job (`texture/ahead.rs`, success branch).
+  - `PUBLICATION` [count, sum µs, longest µs]. Logged on the 1st publication and every 5,000th: "texture publication latency (complete detile to upload recorded) since the start", with `published`, `mean_ms`, `longest_ms`, `detile_failed`.
+  - `DETILE_FAILED` was counted but never logged before; it is now logged here.
+  - Only the latest detile before a publication is timed. The end point is when the upload is recorded or completed, not GPU execution or a descriptor read.
+- RAM-cache hits/misses/evictions in one line already existed: `crates/wombatvi-hle/src/modules/dstorage_preload_cache.rs` `log()`, "texture RAM cache totals", under `VICTORY_RAM_STATS`. No change needed.
+- Tests:
+  - `prelude_upload_tests::publication_latency_is_timed_from_the_detile`;
+  - wombatvi-gpu lib 508/0/42 (scheduler + hybrid-preload) and 503/0/42 (default);
+  - clippy `-D warnings` 0 (gpu default; gpu scheduler + hybrid-preload + diagnostics; workspace).
+- Bundle `target/texture-nuke-native-20261209-202823606` (supersedes `-201858243`): exe B754605EC38ACB6517D8F02A1D39844C23E2DD3B5C6D8F88C621FDEF9043C9F4; `-Check` 0, `--help` 0. Not run in game.
+- P0.6 item 3 is coded in full; it stays PARTIAL until the counters are read from an owner log.
+- Next: P0.6 item 4 (RAM cache FRAN/TILL validation) needs owner runs. The next coding dependency is the P0.5 `Staging` generation state as C17.
+
+## 2026-12-09 20:36 — TEXTURE.NUKE P0.5 `Staging` generation state in C17
+
+- New `native/staging_pool/staging_generation.{h,c}` (C17, AGPL-3.0-or-later), built into `wombatvi_descriptor_live.dll`.
+  - One 32-bit word per staging buffer holds DIRTY=1, UPLOADED=2 and INCOMPLETE=4. Only these exports change it: `wombatvi_wsg_{load,mark_dirty,detile_failed,detile_complete,claim,published,uploaded,skip_record}_v1`, each a single C11 atomic operation (load, fetch_or/and, or a CAS loop).
+  - The word is the caller's (`AtomicU32` in `Staging`). C only accesses it atomically; `_Static_assert` checks size, alignment and lock-freedom.
+  - A claim is now one CAS over all three bits; it used to be two swaps and a separate `incomplete` load.
+- Rust: `crates/wombatvi-gpu/src/texture/generation.rs` (`Generation`, thin FFI wrapper).
+  - Callers: `texture.rs`:
+    - record-time `skip_record` and the deferred `published`;
+    - movie plane `plane_uploaded`;
+    - `PreludeUpload::finish_refresh` `claim`;
+    - `detile_into_staging` `mark_dirty`/`detile_failed`/`detile_complete`;
+    - the levels-on-demand re-judge/re-ask `mark_dirty`;
+    - the pool first-upload check;
+    - diagnostics `staged_state`.
+  - Callers: `texture/ahead.rs`: job success `published`, first-upload filter, test assertion.
+  - Retired Rust: the `dirty`/`uploaded`/`incomplete` `AtomicBool`s and `claim_upload`/`claim_published`. Their tests were ported to `Generation`.
+- Tests:
+  - New ctest `staging_generation`: every operation from all 8 states (hand table), the caller sequences, and 8 pthreads x 20,000 racing claims with exactly one win per generation.
+  - New Rust tests `texture::generation::tests::{claims_follow_the_generations, one_of_racing_claims_wins}`.
+  - Negative control: removing the INCOMPLETE refusal from `claim` fails ctest `staging_generation` (5 checks) and `prelude_upload_tests::an_incomplete_generation_is_never_published`. Source restored byte-identical (hash compared) and rebuilt.
+  - descriptor_integration ctest 12/12.
+  - wombatvi-gpu lib 510/0/42 (scheduler + hybrid-preload) and 505/0/42 (default). With `diagnostics` also: 565/0/42 serial.
+  - In parallel, `pool::tests::a_pc_texture_gives_its_piece_back_when_it_goes` failed twice. It compares the process-wide `pool::HELD` against an earlier read, and other diagnostics tests allocate card-heap textures concurrently. It passes alone and serially. Pre-existing isolation flake, same class as the watch tests; not fixed.
+  - clippy `-D warnings` 0: gpu default; gpu scheduler + hybrid-preload + diagnostics; workspace.
+- Bundle `target/texture-nuke-native-20261209-203629760` (supersedes `-202823606`):
+  - exe 35C5308B6DC667C80DCE32AED75D4CA4D3682D618000096B1DB2AE794A6EF03B;
+  - wombatvi_descriptor_live.dll 8D760EF82734ED740E1BAB61F4DACECC8B43F478C144C0A8A956364E7A9C7EE5 (8 `wombatvi_wsg_` exports);
+  - `-Check` 0, `--help` 0. Not run in game.
+- Not measured: the FFI cost per call (one per sampled title texture per list at record time, one per claim).
+- Next:
+  - P0.5 item 2 (COM ownership, pins, fence retirement): this needs the `Staging` struct and its D3D12 callers to move together. Scope it before starting.
+  - Owner tests on this bundle: default, `VICTORY_STAND_IN_ALPHA=0`, `VICTORY_TEXTURE_SCHEDULER=1`, `VICTORY_RAM_STATS=1`.
+
+## 2026-12-09 20:55 — TEXTURE.NUKE P0.7 GPU readback and sampling fixtures extended
+
+- Owner direction (2026-12-09): skip anything that needs owner testing, keep going, and ask before deleting Rust. From here on, Rust removals wait for owner approval. The generation-state step above already removed `claim_upload`/`claim_published` after their C replacement passed.
+- `crates/wombatvi-gpu/src/tiles.rs` (tests only, plus one diagnostic line in the hardware rig):
+  - `Rig::new` prints the adapter (DXGI by LUID) and its highest shader model.
+  - `known_blocks_survive_tiling_upload_and_sampling`:
+    - adds BC3, BC5 (production serializer), BGRA8, B5G6R5, B5G5R5A1 and B4G4R4A4, with independent decoders;
+    - per-channel ranges replace the alpha-exact special case;
+    - SKIPPED reporting through `D3D12_FEATURE_FORMAT_SUPPORT`.
+  - New `odd_sizes_and_array_slices_survive_upload_and_sampling` (`Texture2DArray`; odd and non-power-of-two sizes, partial BC blocks, every subresource at the card's footprints).
+- Results on this machine ("NVIDIA GeForce RTX 4070", shader model 6.6, tiled tier 4, no debug layer), with `--features hybrid-preload` (both the Rust walk and the native Fortran plan):
+  - both tests pass;
+  - all 10 formats and 4 shapes read back byte-exact, every texel inside its allowed range;
+  - worst deviation from the exact value: BC interpolants 5-6, 5/6-bit fields 1, exact formats 0.
+- Finding: the RTX 4070 widens 5/6-bit UNORM fields by repeating bits (28/31 loads as 231/255, not 230). Recorded, both accepted; this matters for P0.6's 86/115 stand-in precision note.
+- Mutation controls (applied, run, restored byte-identical): BGRA8 without swap; B5G6R5 red and blue exchanged; shader slice fixed at 0. All caught.
+- Tests: wombatvi-gpu lib (scheduler + hybrid-preload) 510/0/43 (one new ignored hardware test); clippy `-D warnings` 0 with and without `hybrid-preload`.
+- No bundle: test-only change (the rig is `#[cfg(test)]`); production code is unchanged.
+- Not covered: BC7 modes other than 6, BC2/BC6H, sRGB and SNORM, cube and 3D, aliasing, fallback-to-resident, and the production upload path (`Staging`/`record_upload`/prelude).
+- Next: a production-path fixture (real `Staging` through `record_upload` on a fixture device), or BC7 multi-mode blocks from a reference encoder. Then P0.3 depth/stencil planes.
+
+## 2026-12-09 21:19 — TEXTURE.NUKE P0.5 deferred destruction and fence retirement in C17
+
+- Owner direction: keep `native/texture_layout/texture_layout_stub.cpp`. Go on with P0.5. No answer on deleting the shadow observer or the Rust detile walk, so both are kept.
+- New `native/retire_queue/retire_queue.{h,c}` (C17, AGPL-3.0-or-later), built into `wombatvi_descriptor_live.dll` (exports `wombatvi_wrq_{create,destroy,retire,take_due,stats}_v1`).
+  - Per-timeline FIFO rings (up to 16) and a lock per queue.
+  - Retire: WRQ_NOW when lag is 0 and `started <= finished`; otherwise queued with value `started`. take_due: from the front while `value <= finished - lag` (saturating), order kept, MORE when the output fills.
+  - Objects are opaque, each with its release function, which runs only in the caller (or in destroy), outside the lock.
+- `crates/wombatvi-gpu/src/host/retire.rs` (new):
+  - Rust side: FFI, release functions (`ID3D12Resource::from_raw`, boxed `dyn Any`), and `Due`/`Pending`, which release on drop.
+  - Robustness: if the queue is missing or refuses, objects are leaked with one error log rather than released early. `take_due` clamps `n` to the room given and stops on MORE-with-nothing.
+- `host.rs`: `retire`, `retire_resource` (no allocation per call) and `retire_resources` go through the queue (`retire_window` = started+queued, finished). `bury` takes due items from it; the helper thread and the diagnostics timing are unchanged. The device-removal line reads the queue's stats.
+- Removed Rust: `RETIRED`, `enum Retired` and its `Send` impl, and `RETIREMENTS`. This is the replaced queue mechanics: about 45 lines.
+- Edit incidents, fixed: `\|` in `|`-delimited perl patterns became regex alternation twice. The text landed at host.rs line 1 and in retire.rs comments; each was restored exactly and checked by grep counts. The mutation run hung once and its `finally` never ran: the processes were stopped and the source restored by hand.
+- Tests:
+  - descriptor ctest 13/13 (new `retire_queue`);
+  - wombatvi-gpu lib 511/0/43 (scheduler + hybrid-preload) and 506/0/43 (default);
+  - clippy `-D warnings` 0: gpu default; gpu scheduler + hybrid-preload + diagnostics; workspace;
+  - negative control (`<=` → `<`) caught by both checks; source restored byte-identical and rebuilt.
+- Bundle `target/texture-nuke-native-20261209-211929483`: exe 24ABAE3630516967ABC0DF8C21467ECFF7E4BDA3E6FE84B93EFC72E3C61B6647, wombatvi_descriptor_live.dll 4451125D6447A4E047B37DD54E3FD6058564F63E30E834AFD54EC0C7AF40143A (5 `wombatvi_wrq_` exports); `-Check` 0, `--help` 0. Not run in game.
+- Not measured: the per-call cost (FFI and SRWLOCK against the former Rust `Mutex<VecDeque>`). Retire runs about 20,000 times a frame; a micro-benchmark is the next measurement.
+- Next:
+  - benchmark retire/take_due against the Git-history Rust queue;
+  - give copy and compute queues their own timelines if they retire separately (inspect callers first);
+  - then `Staging` COM ownership and pins.
+- Measured (21:25): `cargo test --release -p wombatvi-gpu --lib retire_cost -- --ignored --nocapture`, single thread, uncontended, best of 5 over 4,000,000 objects (retire while a submission runs, take, release):
+  - C17 queue: 13.2 ns per object (0.264 ms per 20,000-object frame);
+  - replaced Rust `Mutex<VecDeque>`: 10.5 ns per object (0.211 ms).
+  - Regression: +26% per object, about +0.05 ms per frame. Not measured under contention or in gameplay. Possible later work: a batched retire for descriptor-slot releases (`retire_resources` already takes one call per batch).
+
+## 2026-12-09 21:37 — TEXTURE.NUKE P0.5 retirement queue made faster than the replaced Rust
+
+- Owner direction: "nope fix that try to go for 40# faster" (about the 21:25 +26% regression).
+- `native/retire_queue/retire_queue.{h,c}` redesigned:
+  - Shards: each retiring thread owns one (`wombatvi_wrq_shard_v1`, released with `wombatvi_wrq_shard_leave_v1` from a Rust thread-local's Drop, and adopted again by the next thread). Each shard has one single-producer line per timeline, made of 4096-entry segments.
+  - `wombatvi_wrq_retire_v1(shard, ...)` takes no lock. It allocates every segment a batch needs first, so CAPACITY publishes nothing, then writes and publishes each segment with a release store.
+  - `wombatvi_wrq_take_due_v1(queue, ...)` takes the queue's lock and drains each shard, oldest first, copying runs of published entries. Fully read segments go back on a lock-free spares stack (CAS), which the producer swaps into a private free list, so a steady state never calls malloc.
+  - Stats `[now, queued, waiting, taken]` are unchanged in meaning.
+- `crates/wombatvi-gpu/src/host/retire.rs`: thread-local shard (`Held`; a temporary shard if TLS has already been torn down), and the `take_due` buffer grows by doubling (it was +1024).
+- Semantic change: order is kept within a thread, not across threads. Nothing is released before `started <= finished - lag`.
+- Benchmark: `cargo test --release -p wombatvi-gpu --lib retire_cost -- --ignored --nocapture`, best of 5, 4,000,000 objects, 3 runs:
+
+  | Run | C17 (retire + take/release) | Rust `Mutex<VecDeque>` | C17 time |
+  |---|---|---|---|
+  | 1 | 3.8 + 1.7 = 5.5 ns | 8.3 + 2.4 = 10.7 ns | -49% |
+  | 2 | 3.7 + 1.7 = 5.4 ns | 8.3 + 2.4 = 10.7 ns | -50% |
+  | 3 | 3.7 + 1.7 = 5.4 ns | 7.9 + 2.1 = 10.1 ns | -47% |
+
+  This is about 0.11 ms against 0.21 ms per 20,000-object frame. Single thread, uncontended; not measured in gameplay.
+- Tests:
+  - descriptor ctest 13/13, including `retire_queue`: hand cases; model differential; 9000-entry segments and adoption; 2 retirers leaving and retaking shards plus 1 taker, 400,000 objects each released exactly once.
+  - Negative control (`value <= due` → `<` in `take_line`): 247,290 check failures; source restored byte-identical (hash) and rebuilt. A first attempt run from Git Bash did not build the mutant (gcc failed under that PATH) and is discarded.
+  - wombatvi-gpu lib 506/0/44 (default).
+  - Diagnostics: 561/0/44 serially. In parallel, 560/1: the known `pool::tests::a_pc_texture_gives_its_piece_back_when_it_goes` HELD-counter race, which passes alone.
+  - clippy `-D warnings` 0: workspace all-targets; gpu diagnostics; gpu release.
+- Bundle `target/texture-nuke-native-20261209-213740579` (HEAD 56e88aa plus uncommitted work): wombatvi.exe 42FF9A88E181E0BB6470C7D8ABF3D64F8D4F781031F0C848974F64213F750BD1, wombatvi_descriptor_live.dll 7112E7345EE05B07BEE92EE269ADB94801C6E3DAC9FD48630DA596AE0CC9407B (7 `wombatvi_wrq_` exports); launcher `-Check` ran. Not run in game.
+- Next (P0.5): inspect whether copy and compute queues retire separately and give them their own timelines; then `Staging` COM ownership and recording/submission pins in C; then alias-reuse safety.
+
+## 2026-12-09 22:10 — TEXTURE.NUKE P0.7 coverage (BC2, sRGB, BC6H, cube, 3D) and P0.5 queue audit
+
+- Owner direction: the "PLÅN TEXTURE.NUKE — CONTINUATION" list (P0.5, P0.2/P0.3, P0.6, P0.7), and "write test and ask me to run it".
+- P0.5 audit:
+  - Copy queues: `texture/ahead.rs` `Worker::copy`, the `host.rs` relay fetch and aside copy, the `descriptor/host.rs` one-shot. Compute queue: `host/awake.rs`.
+  - Each one signals and waits for its own fence on the submitting thread. Upload-ahead jobs hold their resources and lease until then.
+  - No deferred release waits on a non-graphics queue, so per-queue retire timelines were not built (no production user). The retire queue already supports 16 timelines.
+- P0.7 (`crates/wombatvi-gpu/src/tiles.rs`, tests only; production code unchanged):
+  - `known_blocks_survive_tiling_upload_and_sampling` adds BC2 and RGBA8 sRGB (12 formats in all).
+  - New `bc6h_cube_and_volume_textures_survive_upload_and_sampling` covers BC6H UF16 mode 11, an RGBA8 cube, a BC1 cube and an odd RGBA8 volume.
+  - Results on the RTX 4070 (SM 6.6): all pass. BC6H interpolants are bit-exact to the format definition. BC1 interpolants stay within their endpoints but do not follow textbook rounding.
+  - Mutation controls (BC6H weights swapped; sRGB without the power) both fail; source restored byte-identical.
+- Commands and results:
+  - `cargo test -p wombatvi-gpu --lib --features hybrid-preload survive_upload_and_sampling -- --ignored --nocapture --test-threads=1`: 2 passed.
+  - `... known_blocks_survive -- --ignored --nocapture`: 1 passed.
+  - `cargo clippy -p wombatvi-gpu --no-deps --all-targets --features hybrid-preload -- -D warnings`: exit 0.
+  - `cargo clippy --workspace --all-targets -- -D warnings`: exit 0.
+- No bundle: test-only change.
+- Next:
+  - P0.7: a production-path fixture (`Staging` through `record_upload` on a real device), with failure injection.
+  - P0.2/P0.3: independent address fixtures where reference data exists.
+  - P0.5: `Staging` ownership and pins in C17.
+
+## 2026-12-09 22:40 — TEXTURE.NUKE P0.7 production upload path on the card
+
+- Owner direction: run tests myself, continue when green, ask only on errors.
+- New test `texture.rs` `production_upload_tests::a_title_texture_reaches_the_card_through_the_production_upload_path` (`#[ignore]`, hardware), plus helper `resource::test_texture` (`#[cfg(test)]`, the title's own `CreateCommittedResource`).
+- The test runs title memory (SW_64KB_S) → `upload_from` → host copy, `Staging`, C17 generation claim, `record_upload` → `execute_sync_internal` → read-back. Every level is byte-exact. An abandoned list is harmless, and generation 2 replaces generation 1.
+- Controls (restored byte-identical, native rebuilt): no `upload_from` fails; `wombatvi_wsg_mark_dirty_v1` as a no-op fails.
+- Commands and results:
+  - `cargo test -p wombatvi-gpu --lib reaches_the_card -- --ignored --nocapture`: 1 passed.
+  - clippy `-D warnings`, workspace and gpu+diagnostics: exit 0.
+  - gpu lib default: 506/0/46.
+- No bundle: test-only change.
+- Next: P0.2/P0.3 independent address fixtures. Then P0.5 `Staging` ownership in C17.
+
+## 2026-12-09 22:55 — TEXTURE.NUKE P0.2 independent tile shapes
+
+- Source checked: the D3D11.3 functional spec (version 1.17), fetched by a read-only web agent. It has no in-tile masks: section 5.9.2.8 says the layout inside a tile is "implementation-chosen". It does publish the 2D tile shapes per element size (5.9.2.8.2). Its 3D shapes (5.9.2.8.3) are "for consideration in a future release", so they are not used.
+- New `independent_tile_shapes()` in `native/texture_layout/texture_layout_check.cpp`. For SW_64KB_S at 8/16/32/64/128 bpp, BC1/4 and BC2/3/5/6/7, on whole and partial tiles: each element is in its tile's 64 KiB page (row-major), element-aligned, each slot once, and whole pages are full. All pass. The negative control (16 bpp tile turned) gives 393,216 mismatches.
+- Result: ctest `rta_texture_layout` passed, and the executable prints "texture layout: all checks passed".
+- The P0.2 item stays open: 3D/thick, D modes, 4 KB and 256 B modes, mip tails, and in-tile layout for bpp other than 32 still have no independent source.
+- Next: P0.5 `Staging` ownership and pins in C17 (inventory the fields `texture.rs` `Staging` owns: buffer/piece/data/footprints/state; move the ownership record and pin counts behind a versioned C ABI with real callers).
+- STOPPED here (owner, out of tokens). The P0.5 pin set has not been started; no files changed for it.
+- Exact next action:
+  - Add a C17 pin set, `native/retire_queue/pin_set.{h,c}`, reusing `wrq_release_fn`, `WRQ_API` and the `WRQ_` codes. API:
+    - `wombatvi_wps_create_v1`;
+    - `wombatvi_wps_pin_v1(set, object, release)`;
+    - `wombatvi_wps_release_all_v1`, releasing in pin order;
+    - `wombatvi_wps_count_v1`;
+    - `wombatvi_wps_destroy_v1`.
+  - Move `host.rs` `Deferred.kept` (`HostList::keep`) and `Deferred.uploads` (`hold_upload`) into it, released when `Deferred` drops at list reset (same timing as now).
+  - Add a ctest check and a Rust test, then measure the cost.
+
+## 2026-12-09 23:35 — TEXTURE.NUKE P0.5 recording pins in C17
+
+- New `native/retire_queue/pin_set.{h,c}` (C17, AGPL-3.0-or-later, `wombatvi_wps_*_v1` in `wombatvi_descriptor_live.dll`) and check `pin_set_check.c` (ctest `pin_set`).
+- Production: `crates/wombatvi-gpu/src/host/pins.rs` (new) `Pins`. In `host.rs`, `Deferred.pins` replaces `Deferred.kept` (`keep`, `bind_pipeline`) and the `Deferred.uploads` `Vec` (`hold_upload`; a count stays for `ALIVE`). `HostList::reset` releases the pins and keeps the native set's storage for the next recording. Release timing is unchanged: after the list's last submission finished.
+- Tests: ctest 14/14 in descriptor_integration; `host::pins` 2/0/1; gpu lib 508/0/47 (default) and 563/0/47 with diagnostics, serial; `production_upload_tests` on the RTX 4070 pass; clippy `-D warnings` 0 (workspace; gpu diagnostics; gpu release). Mutation (release in reverse order) caught by ctest and the Rust test; restored byte-identical.
+- Measured: `cargo test --release -p wombatvi-gpu --lib pins_cost -- --ignored --nocapture`, 3 runs. With real COM: 9.7–9.9 ns per object vs 10.5 (replaced cast + `Vec`). Container only: reused set 2.7 vs `Vec` 2.8 ns. The first version, which made a new set per list, measured 4.8 ns; it was changed to reuse before integration. Synthetic, not gameplay.
+- Bundle `target/texture-nuke-native-20261209-233556520`: wombatvi.exe 45C94A7D5DD2AEFE7AB2F26F6C4B5E441AA9F42CAAE1BDABDF15EFF0E95C4020; wombatvi_descriptor_live.dll 6283C3A414D9F066CD6902B0466EB925CD7BB4159792FFEDCD89B6E80B710663 (5 `wombatvi_wps_` exports). `-Check` printed its configuration with no error; `--help` 0. Not run in game.
+- Next (P0.5): alias-reuse safety and failed-submission handling. Inventory which `Staging`/placed-alias paths can reuse memory while a submission that read it is in flight, and what happens to pins and generation state when `ExecuteCommandLists` or the fence signal fails. Then `Staging` COM ownership.
+## 2026-12-09 23:43 — TEXTURE.NUKE P0.5 failed submission waits no longer release early
+
+- Defect (source): `host.rs` synchronous submit warned "host submission not waited for" on a failed `Signal`/`SetEventOnCompletion` and then stored `FINISHED`; the flight settle did the same ("submissions sent ahead not waited for"). Everything keyed on `FINISHED` (retire queue, list reset and pins, staging pool ripeness) could release memory the card was still reading. No gameplay log shows either warning; this is a robustness fix, not a PHONE/SKIN fix.
+- Fix: `finished_after_failed_wait` (device removed → proceed; signal queued → poll `GetCompletedValue`; signal failed on a live device → `fail`). Both sites use it.
+- Tests: `host::failed_wait_tests` passes on the RTX 4070; mutation caught; gpu lib 509/0/47 default, 564/0/47 diagnostics serial; clippy `-D warnings` 0 (workspace; gpu diagnostics).
+- Bundle `target/texture-nuke-native-20261209-234310590`: wombatvi.exe B7AA0E9094C9E3ACA233774EF6C44A6C608D321EBC36597C1003324E542E0B53; descriptor DLL unchanged from `-233556520`. `-Check` no errors, `--help` 0. Not run in game.
+- Next (P0.5): alias-reuse safety. Inventory placed/aliased memory reuse (`resource.rs` placed views, `texture.rs` alias buffers, pool pieces) against in-flight submissions; then `Staging` COM ownership.
+## 2026-12-10 00:02 — Rust removed (owner: "do it"): detile fallback and scheduler shadow
+
+- Removed from production:
+  - `texture.rs` `detile_into_staging`: the Rust `Layout::detile` fallback after the Fortran engine, and `texture/wtl.rs` `enabled()` with its switch `VICTORY_FORTRAN_DETILE`. The Fortran engine is now the only staging detile; a refusal is a detile failure (generation not uploaded, as before). Why this is safe: staging layouts never carry the one extra layout the Rust walk addresses (render-XOR, set only in `resource::title_texture` for read-back), and the earlier `detile_check` already refuses XOR/MSAA; the differential tests show both engines refuse the same inputs.
+  - `texture/scheduler_shadow.rs`: the K.5 shadow observer (`sample`, `compare`, `observe`, `Snapshot`, `Candidate`), its switch `VICTORY_TEXTURE_SCHEDULER_SHADOW`, the stamped native-p1p2 comparison and `native_p1p2::texture_on` (`VICTORY_TEXTURE_NATIVE`), the `fox_texture_plan_v1` import, the K.5 test; callers in `texture/ahead.rs`. Kept: the production `select`/`plan` (`VICTORY_TEXTURE_SCHEDULER`) and the K.6 prediction ABI test. An ABI size test replaces the K.5 one. README switch list updated.
+- Kept on purpose: `wombatvi_formats::texture::Layout::detile`/`walk` itself. Other code still uses it: movie planes (`texture.rs` `plane` upload), `tile` for read-back (`texback`), HLE `xg.rs`, the opt-in `DetilePlan`, the diagnostics trace reference, and the differential tests. Replacing those needs a Fortran `tile` and render-XOR first.
+- Tests: gpu lib 509/0/47 (default), 514/0/47 (scheduler + hybrid-preload), 564/0/47 (diagnostics, serial); GPU fixtures on the RTX 4070 (known blocks, BC6H/cube/volume, odd sizes/arrays, production upload path) pass; `fortran_detile_equals_the_rust_walk` (+ wide rows) pass; clippy `-D warnings` 0 for workspace, gpu scheduler+hybrid-preload+diagnostics, and gpu scheduler+native-p1p2.
+- Bundle `target/texture-nuke-native-20261210-000159102`: wombatvi.exe E7972B07E5784745B0242CB83DB2619BD3362C0C93ADB01D2C2CA6E64E310783. `-Check` no errors, `--help` 0. Not run in game.
+- Next: P0.5 alias-reuse safety (unchanged).
+## 2026-12-10 00:18 — TEXTURE.NUKE P0.5 alias-reuse audit; pool rest fenced (C17)
+
+- Audit: pooled textures, staging pieces and alias copy buffers are all released by reference only after the lists holding them were reset (fence). No reuse-before-retirement found. The pool's 2.5 s rest was the one time-only rule.
+- `native/staging_pool/staging_pool.{h,c}`: `wombatvi_wsp_give_v2` / `reclaim_v2` / `fence_waits_v2`: a piece is free only when rested by time AND the submissions begun at its give have finished. `crates/wombatvi-gpu/src/pool.rs`: production pools `fenced()`; warning "pool: pieces rested by time were held for their submissions' fence" when the fence holds one.
+- Tests: descriptor ctest 14/14 (new fenced cases; mutation caught, restored byte-identical); `pool::tests` 9/0; gpu lib 510/0/47 ×2. One earlier full run failed `watch::tests::unmapped_blocks_are_reported_once_until_mapped` (passes 3/3 alone; watch.rs unchanged): the fourth distinct parallel-only watch flake. Workspace clippy `-D warnings` 0.
+- Bundle `target/texture-nuke-native-20261210-001853953`: wombatvi.exe AD835C70C3667EAFFA712CC6FD0D46588C76BC44389E4B6B6E4B0E8A0153C1EB; descriptor DLL D4FB9E4AE4A6126CCED933C0F861C4A27F630192432562EFEDBB583D780E0F38. `-Check` no errors, `--help` 0. Not run in game.
+- Next: P0.2/P0.3 independent address evidence; P0.6 Fortran prediction and C17 upload queue; P0.5 `Staging` COM ownership.
+
+## 2026-12-10 00:40 — TEXTURE.NUKE P0.2 independent addresses from Microsoft's standard swizzle (WARP)
+
+- New `native/texture_layout/standard_swizzle_warp_check.cpp`, ctest `rta_standard_swizzle_warp` (`native/descriptor_integration/CMakeLists.txt`; SKIPPED 77 without WARP or support). WARP reports `StandardSwizzle64KBSupported=1`; IDs written by Microsoft's `WriteToSubresource` into a 64 KB standard-swizzle texture are located through `Map` and compared with the Fortran engine's addresses.
+- 2D `SW_64KB_S`: 460,407 of 460,407 element addresses equal across R8, R16, R32, R32G32, R32G32B32A32, BC1 and BC3, odd sizes and mips 0–1. Negative control R32 as `SW_64KB_D`: 37,496 of 75,000 differ.
+- 3D: the engine's `SW_64KB_S` differs from D3D's 3D standard swizzle in all 5 volumes. Reported, not asserted; no source ties the console's 3D S mode to D3D's.
+- descriptor ctest 15/15. Test only; no production change, no bundle.
+- Still without independent truth: 3D, D, 4 KB/256 B, XOR modes, mip tails.
+
+## 2026-12-10 00:32 — TEXTURE.NUKE P0.6 C17 upload queue; Fortran prediction integrated
+
+- New `native/staging_pool/upload_queue.{h,c}` + `upload_queue_check.c` (ctest `upload_queue`), built into `wombatvi_descriptor_live.dll`. `crates/wombatvi-gpu/src/texture/ahead.rs` `JobQueue` uses it (Rust keeps a slab of jobs by handle); `VecDeque` queues and `take_planned` removed.
+- `crates/wombatvi-gpu/src/texture/scheduler_shadow.rs`: K.6 demand history in production; `select` lays the window out natively and plans with `fox_texture_plan_predicted_v1`. Demand from `texture.rs` `upload_from` (table reads only), only with `VICTORY_TEXTURE_SCHEDULER=1`.
+- Results: descriptor ctest 16/16 PASS. Rust prediction test PASS (mutation caught). Hardware PASS, RTX 4070 SM 6.6 Agility 620: upload-ahead with the native plan choosing the batch (1/0) and exact read-back; default order PASS. gpu lib 515/0/47 and 510/0/47; clippy 0.
+- Bundle `target/texture-nuke-native-20261210-003242971`: wombatvi.exe 821F5888377AE5D87673C4DC3E3E343418D3AFE20907D05C3DF27C6CACC4D0BB; descriptor DLL 41A48C72C41A57506A0087C67A13757170A4A911C70BDDA98EE415C0C20727EC. `-Check` 0 errors, `--help` 0. NOT TESTED in game.
+- Next: owner A/B `-More @{ VICTORY_TEXTURE_SCHEDULER = '1' }` against the default (log: "batches chosen by the native plan", `demand_noted`); P0.5 `Staging` COM ownership; P0.3 depth/stencil second planes.
+
+## 2026-12-10 00:55 — TEXTURE.NUKE P0.5 staging buffer COM ownership native
+
+- `crates/wombatvi-gpu/src/texture.rs` `Staging::buffer` is `resource::NativeTexture` (native C++ owner `wtr_com_init`/`wtr_com_drop`, shared with host textures); `resource.rs` `NativeTexture::new` made `pub(crate)`; `texture.rs` and `texture/ahead.rs` copy locations borrow the interface.
+- Hardware PASS (RTX 4070, SM 6.6, Agility 620): new `staging_com_tests` (one reference held and given back; mutation caught), `production_upload_tests`, odd-size/array and BC6H/cube/volume fixtures. gpu lib 511/0, 516/0 (scheduler), 566/0 (diagnostics serial); workspace clippy 0.
+- Bundle `target/texture-nuke-native-20261210-005532652`: wombatvi.exe AE90D29C6CC0FE7E089F92B52D1091AE6B75108405FAA846C4C580C59566ABC1. `-Check` 0 errors, `--help` 0. NOT TESTED in game.
+- Next (P0.5): validate concurrent allocation/release and exact final ownership counts across lists (P0.5 last checklist item); the rest of `Staging` moves with its callers.
+
+## 2026-12-10 — TEXTURE.NUKE P0.5 concurrency and exact final ownership (hardware)
+
+- New `crates/wombatvi-gpu/src/texture.rs` test `production_upload_tests::concurrent_uploads_and_releases_give_every_reference_back_exactly_once` (`#[ignore]`, hardware, serial): 4 threads x 16 textures through the production `upload_from`. Paths covered:
+  - abandoned lists;
+  - two generations;
+  - title release while a recorded list names the texture;
+  - two lists run in reverse order.
+
+  Read-back is byte-exact. After draining retirement, the following return to baseline: staging entries, `STAGED` [count, bytes], pool `HELD` bytes, and every host copy's and staging buffer's COM reference count.
+- Test-only helpers: `host.rs` `drain_retired`, `pool.rs` `held_bytes`, `resource.rs` `release_test_texture`. The existing single-texture test now releases its texture, which it previously left alive.
+- Hardware PASS (RTX 4070, SM 6.6, Agility 620 from `debug\deps\D3D12`, source 56e88aa + uncommitted work):
+  - `cargo test -p wombatvi-gpu --lib concurrent_uploads -- --ignored --test-threads=1`: 3/3 alone, plus once more after the final edit.
+  - `-- --include-ignored --test-threads=1 texture:: pool:: resource:: host::retire`: 70/0 twice.
+- Mutations caught, sources restored byte-identical:
+  - `forget` keeping the staging entry;
+  - an extra `Arc<Staging>` at `defer_texture`;
+  - an extra host-copy `Arc` in the list's states.
+- Mutations not caught, so not covered by this test:
+  - prelude uploads, which are off by default;
+  - `Pins` release/destroy, since these lists hold textures through `Deferred` `Arc`s.
+- A blanket `--include-ignored` run of the whole lib is not valid: `card_steps` and `upcheck` tests are documented as needing `VICTORY_RELAY` settings and a process of their own, and fail without them. Not a regression.
+- gpu lib 511/0/48 default; workspace clippy `-D warnings` 0. No production code changed: no new bundle, no gameplay run.
+- Next (P0.5, still PARTIAL): stale handles, a second queue, failure injection (failed staging/host-copy creation) and aliasing under concurrency. The rest of `Staging` moves with its callers.
+## 2026-12-10 01:33 — TEXTURE.NUKE P0.5 stale handles, second queue, failures, aliasing (hardware)
+
+- New `#[ignore]` hardware tests (RTX 4070, SM 6.6, Agility 620; serial; source 56e88aa + uncommitted work). Each test runs alone with `cargo test -p wombatvi-gpu --lib <name> -- --ignored --test-threads=1`:
+  - `texture::production_upload_tests::a_texture_made_where_a_released_one_was_inherits_nothing_of_it`: 8 address reuses in 141 textures. No host-written flag, staging entry, host copy or serial is inherited. The released texture's pending list runs before or after the new texture's upload. Byte-exact.
+  - `texture::production_upload_tests::a_staging_buffer_that_cannot_be_had_leaves_nothing_and_the_next_upload_is_exact`: uses the test-only `STAGING_FAILS`. Covers pool failure, own-buffer failure, both, and a texture released after a failed upload.
+  - `texture::production_upload_tests::two_textures_over_one_title_memory_upload_at_once_and_give_everything_back`: UNORM and sRGB views over one memory, uploaded concurrently.
+  - `texture::ahead::tests::an_upload_ahead_of_a_released_texture_never_lands_in_the_one_on_its_address`: copy-queue jobs race host lists; stale jobs are dropped.
+  - All four check that staging entries, `STAGED`, pool `HELD` bytes and exact COM counts return to baseline (shared `baseline`/`settle`).
+- **Defect found and fixed** (`crates/wombatvi-gpu/src/texture/ahead.rs` worker):
+  - Behaviour before: the non-hybrid upload-ahead batch did not check `current()`. A job whose texture was released was refreshed from that texture's title memory and copied into an orphaned host copy, and it reported success. The test showed `Ok(true)` before the fix and `Ok(false)` after.
+  - Change: stale jobs are now finished as not copied, before the refresh.
+  - Effect on new textures: their contents were never at risk.
+  - Scope: only with `VICTORY_UPLOAD_AHEAD` on (default off).
+  - Residual: a release between the check and the refresh is still possible.
+- Mutations caught, each restored byte-identical:
+  - registry record kept after release;
+  - ahead fix removed;
+  - failed own buffer leaking a staging count;
+  - released view keeping its staging entry.
+- Suite results:
+  - texture/pool/resource/retire hardware group 74/0, three times;
+  - gpu lib default 511/0/52;
+  - scheduler + hybrid-preload 516/0/52;
+  - diagnostics serial 566/0/52;
+  - workspace clippy `-D warnings` 0.
+
+  One default parallel run failed `watch::tests::what_the_kernel_writes_through_is_not_guarded_for_another_view`. It passed 3/3 alone and 2/2 in full reruns; `watch.rs` is unchanged. This is the known watch flake.
+- Bundle `target/texture-nuke-native-20261210-013302075`:
+  - wombatvi.exe 5CAF598125C6D237DE3A8FF5D614F02AFA786B65C7F3CEC09CAE7138516FB339;
+  - build exit 0, with the numerical, diag and texture-trace checks passed and 0 error lines;
+  - `--help` exit 0;
+  - NOT TESTED in game.
+
+  Note: the build script has no `-Check` mode. `-Check` abbreviates `-CheckNumerics`, and the checks run inside the build.
+- Next (P0.5, still PARTIAL):
+  - host-copy creation failure injection;
+  - the relay copy queue (`VICTORY_RELAY_COPY`, needs its own process);
+  - closing the residual upload-ahead release window (hold the resource, not only `Staging`);
+  - `Staging` itself moves with its callers.
+## 2026-12-10 01:51 — TEXTURE.NUKE P0.5 release window closed; host-copy failures, relay flights, pins (hardware)
+
+- **Production change** (`crates/wombatvi-gpu/src/texture.rs`):
+  - `Staging.released` is set by `forget` under the buffer's `last` lock, outside the table lock.
+  - `refresh_timed` and `plane_unchanged` return without reading once it is set.
+  - Effect: the title's release waits for a read of the texture's memory that is under way, and no read follows. This covers upload-ahead and recorded-list submission alike.
+  - Evidence: a mutation without the check read 65,536 bytes of the released texture.
+- **Test-only hooks:**
+  - `resource::HOST_COPY_FAILS` / `host_copy_fails`, used in `pool.rs` placement and the `resource.rs` committed path;
+  - `pool::texture_bytes_unaccounted`;
+  - `host::execute_flight` / `settle_flights`.
+- **New `#[ignore]` hardware tests** (RTX 4070, SM 6.6, Agility 620, serial):
+  - `a_release_waits_for_a_read_under_way_and_no_read_follows` 3/3;
+  - `a_host_copy_that_cannot_be_made_leaves_no_piece_and_nothing_behind` 3/3 (12 control, 12 placement-failed → committed, 12 refused; no pool piece unaccounted);
+  - `a_lists_pins_hold_one_reference_each_until_reset_or_drop` 3/3 (869 pins, 4 threads);
+  - `uploads_in_the_relays_flights_survive_releases_in_the_air_and_give_everything_back` 3/3 with `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1`. It also passes with the relay off, so it is not evidence that the relay changed anything.
+- **Mutations caught**, each restored byte-identical:
+  - refresh ignoring release;
+  - release not waiting;
+  - failed placement not giving its piece back;
+  - pin reset without `release_all`;
+  - pin drop without destroy.
+
+  The last two had survived in the previous checkpoint.
+- **Results:**
+  - texture/pool/resource/retire hardware group 77/0 twice;
+  - all seven P0.5 tests also pass in a process with `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1`. Their synchronous submissions do not go through the relay;
+  - gpu lib 511/0/56 default, 516/0/56 scheduler + hybrid-preload, 566/0/56 diagnostics serial;
+  - native ctest 16/16;
+  - workspace clippy `-D warnings` 0.
+- **Relay tests in their documented configuration** (own process each):
+  - 5 PASS;
+  - 6 FAIL on shadow placement preconditions: "the copy is in the card's memory", "where the copy is", and `wrong.is_empty()`. They fail also with `VICTORY_UPCOPY_CHECK=1`.
+  - No uncommitted change touches the code they depend on. A HEAD baseline was attempted in a detached scratch worktree (since removed) but could not run: `STATUS_DLL_NOT_FOUND`, because no native DLLs were built there. Pre-existence is NOT established.
+- **Bundle** `target/texture-nuke-native-20261210-015123460`:
+  - wombatvi.exe 91550105CA0D57768D095370430411CA20703A4C7F719D6BAA2C3088188C2D4E;
+  - build exit 0 (diag and texture-trace checks passed, numerical check built and run), 0 error lines;
+  - `--help` 0;
+  - NOT TESTED in game.
+- **Next:**
+  - P0.5: trace the 6 relay-test failures, starting with a HEAD baseline with native DLLs built.
+  - Move `Staging`'s ownership to C, which would close P0.5.
+  - Then P0.3 depth/stencil second planes and the P0.2 remaining independent truth.
+## 2026-12-10 02:40 — RELAY.REGRESSION traced (P0.5)
+
+- Baseline: detached worktree `G:\fortran\WOMBATVI-baseline-56e88aa` (HEAD 56e88aa, clean), native DLLs built there with CMake/Ninja (same options as `texture-nuke-native-build`: FORTRAN_RAM, TEXTURE_SCHEDULER, NUMERICAL_CHECK, FORTRAN_LAYOUT, DIAGNOSTICS ON; 87/87), Rust test binary with `WOMBATVI_AGILITY_DIR=target/texture-nuke-native-20261209-152347156/target/release/D3D12`.
+- Without Agility, every hardware test there returns at once (`host()` is `None`, 0.00 s), which looks like a pass. A first baseline "11/11" was this; discarded.
+- With Agility, the baseline fails the same 6 relay tests at the same lines as the current tree, so the failures are inherited. Cause: stale settings in the tests' `ignore` text.
+  - `VICTORY_CARD_BUFFERS_MIN_MB=4` is needed on a ≤12 GiB card (default floor 16 MiB; measured `least=16777216` for a 4 MiB copy).
+  - `VICTORY_FETCH_CHECK=1` for `a_result_caught_in_between_is_put_right`.
+  - `VICTORY_PICKED_WRITES=2` for `writes_through_picked_views_come_back`.
+  - `VICTORY_CARD_ALL=1` for `each_submission_reads_its_own_copy_in_pc_memory`.
+- `ignore` text and the module doc corrected (`host/upcheck.rs`).
+- Results with the corrected settings: baseline 11/11; current 12/12 ×3 (36/36).
+- Positive relay evidence: test-only `host::relayed()` / `host::relay_ran()` (`host.rs`), plus a `#[cfg(test)]` count of relay copy-queue fetches in `relay_card_back`. Asserted at the end of all 12 relay tests (`host/upcheck.rs`, `host/card_steps.rs`, `texture.rs`); copy-queue fetches are required in 6.
+  - Control: relay off → the texture relay test FAILS "relay NOT TESTED".
+- Open: with `VICTORY_CARD_ALL` off (default), a one-sided PC-memory copy gives 12/18 wrong reads, at 56e88aa too. This is the documented `card_all` limit. Changing it needs an owner A/B; not changed.
+- gpu lib 511/0/56, clippy `-D warnings` 0.
+- Next: STAGING.NATIVE (`Staging` ownership to C17).
+## 2026-12-10 ~03:30 — STAGING.NATIVE in progress (PAUSED by owner; NOT validated)
+
+- New C17 `native/staging_pool/staging_owner.{h,c}` plus `staging_owner_check.c` (ctest `staging_owner`; in CMake).
+  - It owns the table, refcounts, the release gate (SRW per record), accounting and the idle sweep.
+  - The check passes: hand cases, 4×50k-step model differential, growth to 20k, the release window, and 6 threads × 150k ops each dropped once.
+  - 4 mutations were caught (restored byte-identical).
+- Rust `crates/wombatvi-gpu/src/texture/owner.rs` (`Staged` handle) replaces the `STAGING` map, `STAGED`, `Arc<Staging>` (texture.rs, host.rs incl. the `Held` trait for `texture_due`, ahead.rs) and `Staging.released`.
+- Results so far: gpu lib 511/0/56 default.
+- **BLOCKER:** hardware test `a_release_waits_for_a_read_under_way_and_no_read_follows` crashes with 0xC0000374 (heap corruption) inside `staging.refresh_now()` after the release (markers RWa reached, RWb not).
+  - Suspect the read_begin/ReleaseSRWLock path or the record back-pointer; not yet traced.
+  - The working tree contains this unvalidated change. Do NOT build a bundle from it.
+- Next: trace the crash (start with `owner::read_begin` → `wombatvi_wso_read_begin_v1` on a released record).
+  - Then rerun: the hardware group, the relay suite (`relay11.ps1` in the scratchpad), clippy and the 3 lib configurations.
+  - Then the old-vs-new benchmark; then the docs and P0.3 planes.
+- Baseline worktree `G:\fortran\WOMBATVI-baseline-56e88aa` is kept (clean, detached).
+## 2026-12-10 16:50 — STAGING.NATIVE validated (P0.5): native staging ownership authoritative
+
+- **Crash traced and fixed.** The 0xC0000374 was 0xC0000264 (STATUS_RESOURCE_NOT_OWNED) under gdb. Cause: `owner::read_begin` used `bool::then_some(ReadGate(record))`, which constructs the gate eagerly; on a released record the unused gate was dropped and called `read_end` on a gate never taken. Fix: `.then(|| ReadGate(record))` (`crates/wombatvi-gpu/src/texture/owner.rs`). Other `then_some` uses audited: the only one with a `Drop` payload (`staging_with_budget`, `then_some(s)`) releases a reference on refusal, as intended.
+- **Release gate changed (C17, `native/staging_pool/staging_owner.{h,c}`).** The SRW gate per record became an atomic reader count. `read_begin` = seq_cst fetch_add, then check `released`; `forget` = seq_cst store `released`, then wait (YieldProcessor → SwitchToThread → Sleep(1)) until no reader is counted. `released` is now set before the wait, so a read beginning during the wait is refused.
+  - Rust `refresh_timed` takes the gate just before each of its two title-memory reads, not at entry. Unchanged-texture answers (one-shot already hashed, write-watch/guard unchanged) take no gate. The gate never blocks, so it is taken under `last`; forget holds no lock while waiting. `plane_unchanged` unchanged.
+- **Tests (all on a forced-rebuilt DLL, see build hygiene below):**
+  - ctest 17/17. `staging_owner` gains `release_race`: 400 releases racing 4 reader threads, about 76 M reads allowed, none overlapping a release; every read after a release refused.
+  - Native mutations caught: forget not waiting (release_window and race fail); `released` checked before counting (race: 94 of 59.7 M reads overlapped).
+  - Hardware (RTX 4070) texture/pool/resource/retire group 77/0, twice. Release-window test asserts the release waits 250 ms, a read begun during the wait is refused, and a refresh after it reads 0 bytes.
+  - Rust mutations caught: forget only unstaging; `Staged` drop not releasing (3 tests: counts not back); refresh ignoring the gate (65,536 bytes read after the release; also with both moved gates removed).
+  - Relay suite: 12 tests × 3, each in its own process with its documented settings: 36/36, each with positive relay counts (scratch runner `relay12.ps1`).
+  - gpu lib 511/0/57 default, 516/0/57 scheduler + hybrid-preload, 566/0/57 diagnostics serial; clippy `-D warnings` 0.
+- **Benchmark** (`owner::bench::staging_ownership_cost_against_the_replaced_rust`, release, best of 5 per run, 5 runs, 4 M ops, 1,024 keys; replaced Rust replicated as `Mutex<HashMap<usize, Arc<_>>>` and a `Mutex` + flag per read). ns/op native vs replaced Rust:
+  - find+drop 17.32–17.58 vs 17.26–17.31 (+0.3–1.8%);
+  - clone+drop 9.13–9.16 vs 8.73–8.74 (+0.4 ns, +4.6%);
+  - read gate 9.14–9.19 vs 6.56–6.67 (+2.5 ns). In production this is paid only before an actual title-memory read (bytes to MB); unchanged answers pay nothing, where the old code locked `last` and checked the flag (the lock is still taken);
+  - contended find+drop, 8 threads (wall/op) 72.3–82.3 vs 121.8–133.3 (38–45% less).
+  - Synthetic; not gameplay. Uncontended operations are slightly slower; this is recorded, not hidden.
+- **Retired Rust:** the `STAGING` map, `STAGED` counters, `Arc<Staging>` holders and the `released` flag (in Git history). The `Staging` payload struct (footprints, layout, detile state) remains Rust data owned by the native record.
+- **Build hygiene finding:** restoring a mutated source with `Copy-Item` keeps the backup's older timestamp, so ninja (and cargo) may not rebuild. One hardware run used a stale mutated DLL and failed; a forced rebuild (touch) fixed it. Every restore is now followed by touching the file. Mutation results from earlier checkpoints were failures (caught), which this does not affect. Any pass recorded right after an earlier restore without an intervening source edit should be treated as unverified; all passes listed above came after a forced rebuild.
+- **Open:** `VICTORY_CARD_ALL` one-sided-copy limit (owner A/B); P0.5 audit of GPU.RESOURCE/WATCH/DESCRIPTOR completion; extra queue timelines only if a submission stops waiting synchronously. No bundle built yet; no gameplay run.
+- **Bundle** `target/texture-nuke-native-20261210-165242989` (56e88aa + uncommitted; `scripts/build-wombatvi-experimental.ps1 -AgilityDir target/texture-nuke-native-20261209-152347156/target/release/D3D12 -Diagnostics -CheckNumerics -BuildDir target/texture-nuke-native-build/cargo -BundleDir <bundle>`, exit 0, log `target/texture-nuke-native-build/package-20261210-165242989.log`):
+  - `target/release/wombatvi.exe` 956FEB3A3DBB943ED5045B479DB1DB481B1F1E81483171D021593424DD01D66E;
+  - `wombatvi_descriptor_live.dll` 4ACABAD16BC8553191DD540A777864A75E637347D34B3018C24EBEC34B7F830E (exports `wombatvi_wso_*`);
+  - `wombatvi_diag.dll` 3C66E169… (unchanged);
+  - `--help` 0; launcher `-Check` 0; NOT TESTED in game.
+- **Next:** P0.3 depth/stencil second-plane layouts (Fortran plane math, C-family ownership).
+
+## 2026-12-10 17:05 — P0.3 depth/stencil second planes in Fortran
+
+- New `wombatvi_wtl_planes_v1` (`native/texture_layout/texture_layout.f90`; `wtl_texture_desc`/`wtl_plane` in `texture_layout.h`): every data plane of a title texture (first plane in the console element size from the native format table; for 19–22, 44–47, 118–120 a 1-byte stencil plane of the same extent, mips and mode at the next multiple of its alignment), total size and largest alignment.
+- Rust bindings (`crates/wombatvi-gpu/src/texture/wtl.rs`): `extent` (production, allocation-free) and `planes` (tests only).
+- Production caller: `resource.rs` `footprint()` (allocation size/alignment) uses `wtl::extent` through the new `texture_desc` helper. `texture_layout` (`Texture::new`) remains for callers that use only `planes[0]`; it is retired with the P0.2 walk.
+- Tests (`crates/wombatvi-gpu/src/texture/layout_engine.rs`):
+  - parity with `Texture::new`: 40,000 random descriptions (16,647 valid, 9,467 two-plane, 3,492 address-checked); `extent` checked too;
+  - independent footprint from the D3D11.3 64 KiB tile shapes: 3,000 textures, 64 KiB modes 9, 10, 24–27 (assumption labelled: the Z/D/R block shape follows element size);
+  - real D3D12 device (RTX 4070), hardware PASS: plane slice 0 (R32_TYPELESS) and 1 (R8_TYPELESS) footprints of host D32S8/D24S8 hold all 34,910 guest plane subresources over 1,500 textures; console D16S8 depth plane refused with status 8, 500/500, as documented.
+  - Mutations: 2-byte stencil plane caught (3 tests); unrounded stencil offset survived — equivalent on every valid description tried (>21,000), recorded.
+- Cost (`planes_cost`, release, 5 runs): `extent` 49–51 / 89–90 / 83–85 ns against `Texture::new` 75–82 / 112–123 / 109–118 ns (24–35% less, synthetic).
+- Results: clippy `-D warnings` 0; gpu lib 514/0/58 default, 519/0/58 scheduler + hybrid-preload, 569/0/58 diagnostics serial; hardware group 81/0 (×3); ctest 17/17; `cargo build --release -p wombatvi-gpu` 0.
+- Test fragility seen once: `an_upload_ahead_of_a_released_texture_never_lands_in_the_one_on_its_address` reported "no address was taken again … stale jobs NOT TESTED" when other tests were skipped before it (allocator state); it passed alone and in the standard group three times. A precondition that was not met, not a wrong result; recorded.
+- Not in a bundle yet (bundle `-165242989` predates this). NOT TESTED in game.
+- Next: MSAA layouts are refused by both engines (no independent source) and stay open. Next dependency: P0.4 (owner SKIN trace) is owner-run; independent work continues with P0.2 independent truth / P0.8 retirement of `Layout` arithmetic after the owner's A/B, or the P0.5 GPU.RESOURCE/WATCH/DESCRIPTOR completion audit.
+## 2026-12-10 17:10 — P0.5 audit: GPU.RESOURCE/WATCH/DESCRIPTOR (source only)
+
+- Recorded under P0.5 in TEXTURE-NUKE.md (item struck).
+  - RESOURCE is partly native: registry, placed views, backing, COM, staging, pool, generation, pins and retirement.
+  - Still Rust in RESOURCE: the `Resource`/`Hosted` objects, the `TEXTURES` live-texture index and the counters.
+  - WATCH is Rust (`watch.rs`).
+  - DESCRIPTOR: occupancy allocator and guest map are native; slot, resource and list ownership are Rust (`descriptor/host.rs`).
+- No second permanent ownership database: every native table replaced a Rust one or holds a fact held nowhere else.
+- No code changed by the audit; no tests needed beyond the 17:05 results.
+- P0.5 left open: item 2 (`Staging` payload data and rollback), item 3 (ABI rules, satisfied for the staging subsystem), the `VICTORY_CARD_ALL` owner A/B, and a bundle with the P0.3 change.
+- Next: bundle the P0.3 plane change, then the `TEXTURES` index into the native registry (snapshot-and-retain walk, no sweep under a native lock) or the C17 write-watch, in dependency order.- **Bundle** `target/texture-nuke-native-20261210-171157824` (56e88aa + uncommitted; same build arguments as `-165242989`; exit 0, log `target/texture-nuke-native-build/package-20261210-171157824.log`). Contains the staging owner and the P0.3 planes:
+  - `target/release/wombatvi.exe` BD13B3676864AEEA26E15D6F1895F0F501F2CBDE8FE58FCEFA0962B34BC4A7E0;
+  - `wombatvi_descriptor_live.dll` 3DD5B6322E683B4DF5712307B7D664A1ED07416AE5E116C353E23D9E217B7F1F (exports `wombatvi_wtl_planes_v1`, `wombatvi_wso_*`);
+  - `--help` 0; launcher `-Check` 0; NOT TESTED in game.
+## 2026-12-10 17:20 — P0.7 SNORM views on hardware; `TEXTURES` port declined as cosmetic
+
+- `TEXTURES` (the Rust live-texture index) was considered for a native port and not done.
+  - Every sweep reads `Resource` fields under its lock, and `Drop` uses that lock for lifetime.
+  - A C copy would keep the same lock-held walk, which is near-cosmetic under the "no cosmetic rewrites" rule.
+  - Merging it into the native texture registry would make view lookups wait behind millisecond-long walks.
+  - A real migration needs the `Resource` lifetime itself native, so `TEXTURES` stays in Rust until then.
+- `crates/wombatvi-gpu/src/tiles.rs` `known_blocks_survive_tiling_upload_and_sampling` (hardware PASS, RTX 4070, SM 6.6) now covers RGBA8 SNORM, BC4 SNORM and BC5 SNORM.
+  - The shader has a signed readout (round(v × 127) + 128) under a fourth root constant, `signed_view`; `snorm` is an HLSL keyword.
+  - The decoders come from the format definitions.
+  - The block data forces −128 endpoints and −127/−128 pairs.
+  - Every texel is exact or within its endpoints. Run with and without `hybrid-preload`.
+- Finding: the RTX 4070 decides the BC4/BC5 SNORM mode on the clamped endpoints (raw −127/−128 → six-value mode, index 7 = +1.0). This was confirmed by making that case exact each way. The test allows both.
+- Mutations caught: no −128 clamp; SNORM read as UNORM.
+- clippy 0; gpu lib 514/0/58.
+- `tiles.rs` was kept CRLF, as in its working copy.
+- Next P0.7 gaps: BC7 modes 0–5 and 7, BC6H modes other than 11 and SF16, aliasing, fallback-to-resident.
+
+## 2026-12-10 17:27 — P0.7 BC7 every mode and every partition on hardware
+
+- `crates/wombatvi-gpu/src/tiles.rs` `known_blocks_survive_tiling_upload_and_sampling` (hardware PASS, RTX 4070, SM 6.6) adds "BC7 all modes" (modes 0–7 plus reserved) and "BC7 every partition" (all 64 two-subset and 64 three-subset partitions).
+  - The test decoder `bc7_texel` comes from the format definition and asserts a 128-bit consumption per mode.
+  - `bc7_anchors_lie_in_their_subsets` checks the transcribed partition tables against the anchor tables.
+  - Byte-exact for every texel, with and without `hybrid-preload`.
+- Mutations caught: w3 weight; rotation channel; a partition bit at texel 0 (anchor check); an interior two-subset bit and a three-subset digit (card).
+- clippy 0; gpu lib 515/0/58. `tiles.rs` kept CRLF. Test-only change: no new bundle.
+- Next P0.7 gaps: BC6H modes other than 11 and SF16, aliasing, fallback-to-resident.
+
+## 2026-12-10 17:48 — P0.7 BC6H every mode, UF16 and SF16, on hardware
+
+- `crates/wombatvi-gpu/src/tiles.rs` `bc6h_cube_and_volume_textures_survive_upload_and_sampling` (hardware PASS, RTX 4070, SM 6.6) adds all-modes UF16 and SF16 128x64 shapes, including reserved codes.
+  - The general test decoder `bc6h_texel` replaces `bc6h_mode11_texel`.
+  - Every texel is exact (the interpolant range was removed); with and without `hybrid-preload`.
+- Finding: D3D/card order for modes 13/14 is endpoint 0's high bits highest first; `bcpack.rs` `BC6_LAYOUT` writes them ascending as a BCPack record convention. Not shown to be a defect (a console-encoder round trip restores the bytes); unverified, left unchanged.
+- Mutations caught: 6 (high-bit order, SF16 finish, delta wrap, reserved value, mode 10 transform, UF16 max code).
+- clippy 0; gpu lib 515/0/58. Test-only change: no new bundle.
+- Next P0.7 gaps: aliasing, fallback-to-resident, cross-queue synchronization.
+
+## 2026-12-10 18:00 — P0.7 aliasing, fallback to resident and cross-queue, sampled on hardware
+
+- New `crates/wombatvi-gpu/src/texture/sampled_tests.rs` (3 `#[ignore]` hardware tests, RTX 4070): production `upload_from` plus `ensure_state`, an HLSL `Load` of every texel of every level on the host's own device, and ownership counts back at baseline.
+  - Cross-queue: 6 textures landed on the copy queue before the list, 6 sampled while still on it; exact.
+  - Fallback to resident: 8 failed jobs fell back to the list; exact.
+  - Aliasing: UNORM and sRGB textures over one title memory; UNORM exact, sRGB decoded.
+- Test-only hooks in `texture/ahead.rs`: `claim_for_test` and `fail_for_test` (the production `finish(.., false)`).
+- Finding: the documented one-list lag after a title write was measured. Default: copy-queue-filled textures 12/12 late by one list, list-uploaded 0/8, aliased views 4/8. `VICTORY_PRELUDE_UPLOADS=1`: none. Not changed (production default); candidate owner A/B `-More @{ VICTORY_PRELUDE_UPLOADS = '1' }`.
+- Mutations: 3 caught; removing the copy queue's CPU fence wait survived (race not observable with small copies).
+- clippy 0; gpu lib 515/0/61 and 520/0/61; hardware group 84/0. Test-only plus test hooks: no new bundle.
+- Next: P0.7's remaining item is the real SKIN/PHONE trace (owner run). Next engineering candidates: P0.3 MSAA layouts; P0.5 remaining audits.
+
+## 2026-12-10 18:41 — P0.3 MSAA: shapes confirmed; multisampled title memory no longer staged (abort fixed)
+
+- `crates/wombatvi-gpu/src/texture/layout_engine.rs`:
+  - `msaa_block_shapes_equal_d3d12_standard_tile_shapes` (RTX 4070, `GetResourceTiling`): 1x/4x shapes equal for 5 element sizes, tile counts equal where D3D does not pack; 2x/8x refused by D3D12 (SKIPPED).
+  - `msaa_block_shapes_equal_the_d3d11_3_published_divisors`: 68 layouts equal the spec's 2×1/2×2/4×2 divisors.
+- Production fix, `crates/wombatvi-gpu/src/texture.rs` `staging_with_budget`: multisampled title textures are refused before staging (like XOR). Before the fix, sampling one recorded a buffer → MSAA copy, the list failed to close (E_INVALIDARG) and the process aborted (0xC0000409). Test `texture::sampled_tests::a_multisampled_title_texture_is_never_staged_or_copied_from_title_memory` (prelude uploads 0 and 1). Test helper `resource::test_texture_with` (samples, flags).
+- Mutations: 2 Fortran ones caught (2x/8x width-first; no sample factor in the size).
+- clippy 0; gpu lib 517/0/62 (one parallel flake in `descriptor::tests::records_copied_as_bytes_are_made_at_the_next_sync`, passed 3/3 alone and 2/2 full), 522/0/62 scheduler + hybrid-preload; hardware group 87/0; ctest 17/17.
+- Bundle `target/texture-nuke-native-20261210-183958224` (56e88aa plus uncommitted): exe `3ABA901AC83FE14F6044F479C4F0BFF17406C45122B89F2AA49CC1814C611EF6`, `wombatvi_descriptor_live.dll` `ED08F46F728EA63F33118979F12EFE52C4ECDD8BF3C6309971C097A45C71A8F0`; `--help` 0, `-Check` 0. NOT TESTED in game. A log line "multisampled texture contents not uploaded" in a gameplay run would show the path is reached.
+- Next: P0.3's remaining item is retiring the Rust `Layout` mip/pitch arithmetic (with the P0.2 walk); P0.2 independent truth for 3D/D/4 KB/XOR/tails is still without a source.
+## 2026-12-11 02:33 — P0.3 Rust `Layout` mip/pitch arithmetic retired from the staging upload path
+
+- Fortran `texture_layout.f90`: new `detile_check` (every refusal `detile` makes before writing; `detile` now runs it first) exported as `wombatvi_wtl_detile_check_v1` (`texture_layout.h`).
+- `crates/wombatvi-gpu/src/texture/wtl.rs`: production `detile_check`, `bytes_from`, `first_plane` (plane-0 layout + plane count from `wombatvi_wtl_planes_v1`).
+- Production callers moved off the Rust `Layout`:
+  - `texture.rs` `detile_into_staging` pre-check (was `Layout::detile_check`); the detile already was Fortran.
+  - `texture.rs` staging creation: levels read (`read_from`), bytes read, footprint check and detile cache from one engine layout; a description the engine refuses is refused (logged once).
+  - `texture.rs` `fill_plane` (CPU-written movie planes): engine layout + `wtl::detile` (was `Layout::detile`).
+  - `texture.rs` `unchanged`, `title_span`; `resource.rs` `read_from` (now takes the engine layout), `base_level`, `placed_bytes_from`: `resource::native_layout` → `wtl::first_plane`, `wtl::bytes_from`.
+- Still Rust `Layout` (not retired): `Staging.layout` for its description, the diagnostics reference walk (traced textures only) and the opt-in hybrid `cached_detile_plan`; `resource.rs` guest-layout uses for the registry/alias plans and XOR/`render_xor` (`texture_layout` at ~1838, 2038, 2611, 3414, 4013); test references (`tiles.rs` calls are all in `mod tests`).
+- Tests (release, `--target-dir target/texture-nuke-native-build/cargo`, PATH = native build root, `native\descriptor_integration`, `native\diag_trigger`, `G:\msys64\ucrt64\bin`):
+  - new `layout_engine::read_from_equals_the_rust_rule`: 40,000 random descriptions, 16,761 valid; `first_plane` equals `Texture::new` plane 0 field for field with the same count/refusals; `read_from` and its bytes equal the replaced rule for view starts 0..=17 (65,059 later-level starts).
+  - `fortran_detile_equals_the_rust_walk` now asserts the native check returns the detile's own code for every call (23,336 copied, 10,830 refused) and for short sources.
+  - Mutation: short-source refusal removed from the Fortran check only → caught ("short source, native check"); source restored byte-identical, touched, rebuilt.
+  - gpu lib default 518/0/62; `native-texture-scheduler,hybrid-preload` 523/0/62; clippy `-D warnings` 0 (scheduler, hybrid, diagnostics, all targets).
+  - Hardware (RTX 4070, Agility 620 via `WOMBATVI_AGILITY_DIR`), `-- texture:: pool:: resource:: host::retire --ignored --test-threads=1`: 23/24; the 1 is the relay-flight test, which needs its own configuration and fails by design without it ("relay NOT TESTED"); with `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1` alone: PASS.
+  - ctest 27/28: only `wombatvi_policy_repository`, now 3 findings from untracked local files (a file named `N`, one with a garbled name, `scripts/Compare-Foxhound-WOMBATVI-LARP-V4-signed.ps1`: NUL bytes). Not from this change; not touched.
+- Not measured: per-call cost of `first_plane` vs `Texture::new` (planes_cost earlier: engine 24–35% less for `extent`; `first_plane` adds a 864-byte copy). No direct test of `fill_plane` (movie planes) beyond detile parity.
+- Bundle `target/texture-nuke-native-20261211-023245866` (56e88aa + uncommitted; same build command as 2026-12-10 16:52; log `target/texture-nuke-native-build/package-20261211-023245866.log`): `wombatvi.exe` 315BFAF8520502F13031DD45D476F94D7B815EDEDB8D2133B0A037EAFFFABE15, `wombatvi_descriptor_live.dll` 35C5120C80067DA329911C8C7A01B1F4A42E600CBA6E2B38713E0E239F374F42 (exports `wombatvi_wtl_detile_check_v1`, `wombatvi_wtl_bytes_from_v1`; the exe imports both and `wombatvi_wtl_planes_v1`); `--help` 0; launcher `-Check` 0 with 1440, DLSS balanced, framegen off, RAM FRAN. Not run in game. Nothing committed.
+- Next: owner SKIN/PHONE visual run on this bundle; then P0.3 remainder (registry/alias guest layouts onto the engine, `Staging.layout` reduced to its description) together with P0.8.
+
+## 2026-12-11 — ctest 28/28: policy files untracked; staging_owner test assertion corrected
+
+- `wombatvi_policy_repository`: the 3 findings were **tracked** files, so `.git/info/exclude` alone did not help. `N` (ASCII-armored PGP signature) and `scripts/Compare-Foxhound-WOMBATVI-LARP-V4-signed.ps1` (119-byte binary OpenPGP signature packet, not a script) came from a97f785; `h -LiteralPath $Path -Algorithm SHA256).Hash)` (a `less` help dump; the index name ends in a stray U+F022) from 66e1c98. `git rm --cached` (staged deletions, files kept on disk) plus entries in `.git/info/exclude`. Checker unchanged. Not committed; `git add -f` restores tracking.
+- `staging_owner` failed intermittently (about 1 in 3, `staging_owner_check.c:591` "a read under a released record"). Test bug, not a production defect: `wombatvi_wso_forget_v1` marks `released` first and then waits for `readers`, so a read already holding the gate may see the flag while its memory is still held. The worker now checks the real guarantee: a read whose `released` was already visible is refused. Production `staging_owner.c` unchanged.
+  - Evidence: 30/30 repeated runs pass. Mutation (`read_begin` never refuses) caught by the existing checks at lines 145 and 472; the mutant then livelocked `release_race` and was stopped. Source restored byte-identical, rebuilt.
+- ctest 28/28.
+- Mended (2026-12-11): `scripts/Compare-Foxhound-WOMBATVI-LARP-V4-signed.ps1` is a valid detached OpenPGP signature of `scripts/Compare-Foxhound-WOMBATVI-LARP-V4.ps1` (key 3EB4B997…563A, 2026-12-09; `gpg --verify` Good). It now also exists as the standard armored `scripts/Compare-Foxhound-WOMBATVI-LARP-V4.ps1.asc` (same packet, CRC24 `=aq3I`; Good signature, exit 0; an altered copy of the script gives BAD, exit 1). Kept local (`.git/info/exclude`): `.asc` is not on the policy allowlist (`native/tools/policy.c` `ALLOWED_EXTENSIONS`); adding it is an owner decision. `N` is a detached signature by the git-signing key 2A9F…C3C0 (2026-12-03 22:38) that matches no commit; nothing to verify it against, so it stays local and untouched.
+- Policy (2026-12-11, owner): `asc` added to `ALLOWED_EXTENSIONS` in `native/tools/policy.c` for ASCII-armored OpenPGP signatures; binary content stays refused by the NUL/encoded-run checks. `policy_test.c`: armored signature passes, a binary packet named `.asc` fails. `scripts/Compare-Foxhound-WOMBATVI-LARP-V4.ps1.asc` is no longer excluded (untracked, ready to add). `N` deleted (owner). ctest 28/28.
+- Re-signed (2026-12-11 03:30, owner): `scripts/Compare-Foxhound-WOMBATVI-LARP-V4.ps1.asc` is now a detached armored signature by the git-signing key 2A9F2D5C8223E33AC9892674F9D69E4A00B7C3C0 (Good; an altered copy gives BAD). The previous P-256 signature is backed up outside the repo; the binary `-signed.ps1` is untouched. Policy repository check passes.
+
+## 2026-12-11 — P0.3 registry/alias guest layouts and upload-readable checks on the Fortran engine
+
+- `crates/wombatvi-gpu/src/resource.rs` production callers moved off the Rust `Texture::new` (`texture_layout`) onto `native_layout` → `wtl::first_plane` (Fortran `wombatvi_wtl_planes_v1`):
+  - `guest_layout` (registry/alias copy plans): the engine's own plane-0 `WtlDesc` (was `WtlDesc::of` of the Rust plane).
+  - New `upload_readable` (engine layout exists and no XOR mode) replaces the two `texture_layout(..).is_some_and(!xor)` checks: tiled-resource partial upload (`readable`, ~2045) and block-cut placement of title-filled textures (~3423).
+  - Memory-report walk over committed levels (~2620): engine `slices`, `slice_size`, `first_tail_mip`, `alignment`, `mip[..mips]` (`texels` takes `WtlMip`).
+- Still Rust in resource.rs: `title_texture` (`render_xor` for `crate::texback`; the engine does not address XOR) and tests. Elsewhere: `texture.rs` staging creation (~2365, `Staging.layout`), ~2612, `texture/ahead.rs:1043`.
+- Test: `layout_engine::read_from_equals_the_rust_rule` now also asserts `ours.desc == WtlDesc::of(&plane0.desc)` (16,761 valid of 40,000 random descriptions; pass). No mutation run for this assertion. Cost not measured (`first_plane` boxes an 864-byte layout per call; `Texture::new` allocates its plane vectors).
+- Commands (release, `--target-dir target/texture-nuke-native-build/cargo`, PATH = `target\texture-nuke-native-build\cargo\native` + `native\descriptor_integration` + `native\diag_trigger` + `G:\msys64\ucrt64\bin`; note: `target\texture-nuke-native-build\native\native\...` holds a stale 2026-12-09 DLL without `wombatvi_wtl_detile_check_v1`, which gives 0xC0000139):
+  - `cargo test --release -p wombatvi-gpu --lib`: 518/0/62, exit 0.
+  - `--features native-texture-scheduler,hybrid-preload`: 523/0/62, exit 0; clippy same features `--all-targets -D warnings`: exit 0.
+  - Hardware (RTX 4070, `WOMBATVI_AGILITY_DIR=target\texture-nuke-native-20261209-152347156\target\release\D3D12`), `-- texture:: pool:: resource:: host::retire --ignored --test-threads=1`: 23/24, the 1 is the relay-flight test (needs its own settings, "relay NOT TESTED"); alone with `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1`: PASS.
+  - Logs: `target/texture-nuke-native-build/p03-registry-*-20261211.log`.
+- Native code unchanged; ctest not rerun. No bundle built; not run in game. Nothing committed.
+- Next: `Staging.layout` (texture.rs ~2365) reduced to its description, with the diagnostics reference walk and hybrid `cached_detile_plan` as the only Rust `Layout` users; then `ahead.rs:1043`.
+
+## 2026-12-11 — P0.3 `Staging.layout` on the Fortran engine; Rust layout only on demand
+
+- `crates/wombatvi-gpu/src/texture.rs`:
+  - `Staging.layout` is now `Box<wtl::WtlLayout>` (engine plane 0 from `resource::native_layout` → `wtl::first_plane`, addressable or not); the `native_layout` OnceLock is gone (`Staging::native()` = layout when `pattern != PAT_NONE`).
+  - Staging creation: one engine call replaces the Rust `Texture::new` + `wtl::layout(rust desc)` pair; XOR and MSAA refusals read the engine description.
+  - `judgement`, `held_levels`, `movie_plane`, detile check/detile, `fill_plane`, log descriptions: engine layout.
+  - The Rust `Layout` is made only on first use (`Staging::reference`, `OnceLock`, `cfg(any(hybrid-preload, diagnostics))`): the opt-in hybrid `cached_detile_plan` (`VICTORY_NATIVE_DETILE`/`WOMBATVI_NATIVE`) and a traced texture's reference walk. A normal production run makes no Rust layout for staging.
+- `texture/registry.rs`: `WtlDesc::to_rust` (inverse of `of`) for that reference; `WtlDesc::of` now `cfg(test)`.
+- `texture/wtl.rs`: `addressable_layout` deleted (no caller); `layout` and its `wombatvi_wtl_layout_v1` import `cfg(test)` (parity tests only).
+- Test: `read_from_equals_the_rust_rule` also asserts `ours.desc.to_rust() == Some(plane0.desc)` (16,761 valid; pass).
+- Results (same PATH/target dir as the entry above):
+  - clippy `--all-targets -D warnings`: default, `native-texture-scheduler,hybrid-preload`, `native-texture-scheduler,hybrid-preload,diagnostics`: exit 0 each.
+  - gpu lib default 518/0/62; scheduler+hybrid+diagnostics 578/0/62.
+  - Hardware (RTX 4070, Agility 620): `texture:: pool:: resource:: host::retire --ignored --test-threads=1` 23/24 (relay-flight NOT TESTED without its settings; alone with `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1`: PASS). `--features hybrid-preload,diagnostics survive_upload_and_sampling --ignored`: 2/2. `--features native-texture-scheduler,hybrid-preload` with `VICTORY_NATIVE_DETILE=1`, `texture:: --ignored`: 21/22 (the same relay test). Not shown that the plan executor ran in that run (no log line checked).
+  - Logs: `target/texture-nuke-native-build/p03-staging-*.log`.
+- Not measured (per-staging cost: one `first_plane` call instead of `Texture::new` + `wtl::layout`). Native code unchanged; ctest not rerun. No bundle; not run in game; nothing committed.
+- Still Rust `Layout` in production source: `resource.rs` `title_texture` (`render_xor`, texback) and the on-demand reference above. (`texture/ahead.rs:1043` is in a `cfg(test)` hardware test: an independent reference, kept.)
+- Next: `title_texture`/`render_xor` needs engine XOR addressing. Porting the Rust `configure_render_xor` to Fortran would be parity with the same addrlib derivation only; an independent XOR source (console capture or published vectors) is still missing (P0.2). Owner decision whether a parity-only port is acceptable.
+
+## 2026-12-11 04:15 — Bundle for the 30 fps measurement (P1) and SKIN/PHONE check
+
+- Bundle `target/texture-nuke-native-20261211-041513844` (56e88aa + uncommitted: P0.3 registry/alias guest layouts and `Staging.layout` on the engine). Same build command as 2026-12-10 16:52 (`-Diagnostics -CheckNumerics`, Agility 620); exit 0; log `target/texture-nuke-native-build/package-20261211-041513844.log`. Features `native-bc7,hybrid-preload,diagnostics,native-texture-scheduler`; native options FORTRAN_RAM, TEXTURE_SCHEDULER, FORTRAN_LAYOUT, DIAGNOSTICS ON.
+  - `target\release\wombatvi.exe` 62378BE225D5341067159F43321E5B316176DD360E0FE4942B791EC94E2061B9; `wombatvi_descriptor_live.dll` 1D625B3AD2D0AED241E8C85864F42F05D57A69E01592042B0BA38E6062D31EF5; `wombatvi_diag.dll` 3C66E169… (unchanged).
+  - `--help` 0; launcher `-Check -Resolution 1440 -Dlss balanced -Preload FRAN -PreloadCache FRAN -RamOffload FRAN -NoPrepare` 0 (DLSS balanced, frame generation False, RAM cache FRAN). Not run in game.
+- Baseline to beat: owner 18:37 (bundle `-182642444`, warm): 25.6–28.1 fps, 35.6–39.1 ms/frame, ~18 ms preparing. 30 fps = 33.3 ms.
+- Owner runs (warm cache; run A once first to warm if the shader cache is new): A default, B `VICTORY_TEXTURE_SCHEDULER=1`. Lines to read: `fps, … ms/frame (… preparing: copies …, textures …; … on the GPU …)`, `the card's clock per frame: … (the card about N% busy …), … the card idle behind us …`, `frame times: … median … p95 … p99`.
+- Decision rule for P1: if "the card idle behind us" is a large part of the frame, CPU preparation is on the critical path → profile preparing (copies first). If the card is ~100% busy, CPU work will not raise fps.
+
+## 2026-12-11 — P1: the 18:37 warm baseline is GPU-queue bound, not CPU-preparation bound
+
+- New `scripts/Read-WombatFrameLog.ps1` (PowerShell 7, AGPL-3.0-only, read-only): parses the runtime's fps, card-clock and frame-time lines; median/p10/p90 after `-SkipSeconds` (default 60); optional `-Csv` (every window) and `-SummaryCsv`. Policy check passes (ctest `policy` 2/2).
+- `pwsh -File scripts/Read-WombatFrameLog.ps1 -Log "<18:37 log>,<18:30 log>"` on the owner logs `%LOCALAPPDATA%\FoxhoundExperimental\victory\logs\wombatvi-20261209-183746-275-40828.log` (warm) and `-183009-837-` (cold), exit 0:
+  - 18:37 warm (36 fps windows, 177 clock windows): fps median 26.5 (p10 20.5, p90 28.0), 37.6 ms/frame; CPU preparing 18.6 ms (copies 7.4, textures 0.7); copying back 5.0; **card busy 96%**, **card idle behind us 1.6 ms/frame**, thread waiting for the card 12.8 ms/frame; frame times median 40.4, p95 52.1, p99 58.0.
+  - 18:30 cold: 3.5 fps, card busy 14%, idle behind us 21.2 ms — pipeline building, CPU bound (as recorded).
+- Reading: in warm play the CPU preparation overlaps the card; the card has work of ours queued ~96% of the frame. Making CPU preparation faster alone is unlikely to reach 33.3 ms/frame. Corrects the 04:15 entry's expectation ("profile preparing, copies first").
+- Caveat (not shown): "busy by this count" = work of ours queued, not GPU execution. A queue stalled on a fence wait would count as busy. Next measurement needed: GPU execution time per submission (timestamp queries) vs queued time, before choosing GPU-side work (upload/copy traffic, copy-back syncs, shader cost).
+- `%APPDATA%\WOMBATVI\cassandra-gui.ini` (owner's CASSANDRA GUI): Compare script → `G:\fortran\WOMBATVI\scripts\Compare-Foxhound-WOMBATVI-LARP-V3.ps1`, WOMBATVI repo → `G:\fortran\WOMBATVI` (backup `.bak-20261211`). `CASSANDRA.ps1` exists nowhere searched; that GUI button stays unusable. `C:\New folder\CASSANDRA-W32-v2\CASSANDRA.exe` is a process memory monitor, not a report generator.
+
+## 2026-12-11 — P1 diagnostic preflight: card's own stamps (`VICTORY_CARD_SPANS=1`) validated on hardware
+
+- Existing diagnostic (diagnostics builds, `crates/wombatvi-gpu/src/host/spans.rs`): two timestamp-only lists around every drawing-queue submission; per frame line "the card's own stamps per frame: N submissions, working X ms, idle between them Y ms, the longest Z ms". Never run before (no log or checkpoint had it).
+- New hardware test `host::spans::tests::card_spans_are_read_back_from_real_submissions` (`#[ignore]`, needs `VICTORY_CARD_SPANS=1`, own process): 552 real submissions through the host queue/fence; RTX 4070: 40 of 40 wrapped slots read back, ~3.1 µs per empty pair, longest 4.1 µs, 1,000,000 ticks/ms; `line()` resets the sums. Without the switch: refuses (FAIL by design, not a pass). clippy (scheduler, hybrid, diagnostics) `-D warnings` 0.
+- `scripts/Read-WombatFrameLog.ps1` reads the stamps line too (synthetic log test, exit 0).
+- Bundle `-20261211-041513844` already contains this diagnostic (test-only change; no rebuild).
+- Owner runs (supersede the 04:15 commands; same settings, add `VICTORY_CARD_SPANS = '1'` to both): A default, B `VICTORY_TEXTURE_SCHEDULER=1`.
+- Decision rule: card "working" ≈ ms/frame → real GPU work (next: `VICTORY_GPU_TIMING` per-command costs). "working" well below the queued-busy time with large "idle between them" → the card waits between our submissions (handoff latency of ~40 submissions/frame, synchronous waits): a stall in the submission path; next: batch submissions / remove synchronous waits, as a validated native replacement of that path.
+
+## 2026-12-11 — P0.8 decision input: hybrid plan executor vs Fortran detile (measured; nothing removed)
+
+- `layout_engine::detile_throughput` now also times the opt-in hybrid plan executor (`experimental-memory/native/preload.cpp`, C++ with AVX2 path; runs from Rust `Layout::detile_plan`), byte-checked equal to Fortran first (`hybrid-preload` feature).
+- Release, 3 independent runs, median of 9 rounds each, GB/s (Rust walk / Fortran / hybrid plan):
+  - RGBA8 2048² mode 9: 10.6–14.0 / 10.8–14.0 / 13.5–18.3; mode 10: 12.8–15.4 / 13.3–15.8 / 17.4–19.2
+  - R8 2048² mode 9: 15.4–16.3 / 13.1–14.2 / 16.6–17.6; mode 10: 12.9–13.3 / 11.4–12.0 / 16.7–17.1
+  - BC1 4096² mode 9: 18.0–21.4 / 19.9–20.8 / 21.8–22.5; mode 10: 22.8–23.2 / 21.1–22.6 / 22.9–23.5
+  - BC3 4096² mode 9: 13.4–14.6 / 13.8–14.9 / 17.0–19.1; mode 10: 15.9–20.0 / 16.0–20.2 / 17.2–23.1
+  - RGBA16F 1024² mode 9: 20.1–22.0 / 21.1–21.5 / 22.0–23.6; mode 10: 19.8–23.6 / 21.1–23.6 / 21.1–23.7
+  - Byte-equal to Fortran on every shape. Synthetic, not gameplay. Logs `target/texture-nuke-native-build/detile-plan-bench-{1..3}-20261211.log`.
+- Decision: do not retire the plan executor (fastest correct). Next (P0.2/P0.8): build its row/run lists from the Fortran engine instead of the Rust `Layout::detile_plan`, then make it the default detile with Fortran as the fallback; owner sign-off because it changes the default path.
+
+## 2026-12-11 — P0.6 status and the owner run set for this bundle
+
+- P0.6 items are coded; what is open is owner evidence: (1) scheduler A/B, (3) reading the backlog/publication-latency lines from a log, (4) RAM cache FRAN vs TILL. Item (2) (DirectStorage/write-watch trace, fallback-to-resident, stale completions) is the remaining agent work.
+- Launcher `-Check` with `-RamOffload TILL -RamCacheGB 16 -RamBackend Fortran` on bundle `-20261211-041513844`: exit 0 ("Texture RAM cache TILL (cap 16 GiB, requested backend Fortran)", DLSS balanced, frame generation False). `VICTORY_RAM_STATS` (residency.rs) verified in source.
+- Owner run set (warm cache, same scene): A default; B `VICTORY_TEXTURE_SCHEDULER=1`; C `-RamOffload TILL -RamCacheGB 16 -RamBackend Fortran` with `VICTORY_RAM_STATS=1`; all with `VICTORY_CARD_SPANS=1`. Then `scripts/Read-WombatFrameLog.ps1` on the three logs; search C for "texture RAM cache totals", all for "texture upload-ahead queue since the start" and "texture publication latency".
+
+## 2026-12-11 05:20 — P0.6 RAM cache budget: staging and cache no longer counted twice (fix + bundle)
+
+- Defect (source, `native/ram_budget.cpp`, v1): budget = min(cap, (min(AvailPhys, AvailPageFile) − 8 GiB)/2) − staging − io. The sample already lacks the live staging and the cache's own bytes, so when free memory (not the 16 GiB cap) binds, staging is charged twice and the cache shrinks its own budget as it fills. Binding only under memory pressure (< ~40 GiB free); on this 128 GB machine the cap usually binds. Not shown in a gameplay log.
+- Fix: `wombatvi_texture_ram_budget_v2(now, cap, cached, staging, io, pressured)` adds `cached` and `staging` back to the sample before halving; the decision is the pure `wombatvi_texture_ram_budget_from_v1` (no system call); v1 = v2 with cached 0 (ABI kept). Rust `residency::texture_ram_budget(cap, cached, io)`; caller `dstorage_preload_cache.rs` passes `cache.stats()[0]` (charged bytes); `dstorage.rs` test updated.
+- Tests (RTX 4070 machine; PATH = `target\texture-nuke-native-build\cargo\native` + `native\descriptor_integration` + `native\diag_trigger` + ucrt64):
+  - `residency::ram_budget_tests::staging_and_the_cache_are_counted_once` (exact: cap binds 13 GiB; free binds 6 GiB; the old double count would give 3; saturation, pressure, no sample → 0): PASS.
+  - `the_sample_adds_back_what_the_cache_holds` (v2, two forced samples, 4 GiB held → budget +2 GiB ± 256 MiB): PASS. Mutation (`cached * 0` in the add-back): caught ("budget rose 0 bytes"); source restored byte-identical, rebuilt, PASS. (A first mutation attempt did not compile under -Werror and a second run had an incomplete PATH, 0xC0000135: both discarded, not counted.)
+  - gpu `residency` 4/4; hle `dstorage` 21/0/2 with `VICTORY_RAM_OFFLOAD=1`; clippy gpu+hle `-D warnings` 0 (default and scheduler/hybrid/diagnostics); native ctest 28/28.
+- RAM-cache design facts verified (source): entries are keyed by BLAKE3 of the compressed source bytes + decoder flag + size (generation invalidation is inherent: changed bytes never hit an old entry); entries are CPU copies read by copy-out, never referenced by GPU work, so eviction needs no fence.
+- Bundle `target/texture-nuke-native-20261211-052033206` (supersedes `-041513844` for owner runs): `wombatvi.exe` FCAEF8F904B0D866A1DC9A0451E362F92E71F3EE8F60C6380DEC138A09410921, `fox_bc7_entropy.dll` 1954F0E9D64928F94114062EB27623F8AFAC5A6AE6C10F8F299A3FF40363884D (exports `wombatvi_texture_ram_budget_v2`), descriptor DLL 1D625B3A… (unchanged); `--help` 0; `-Check` 0 with RAM TILL (16 GiB, Fortran) and RAM FRAN. Not run in game. Nothing committed.
+
+## 2026-12-11 — P0.6 item 1: queue cost measured, scheduler module renamed
+- `crates/wombatvi-gpu/src/texture/ahead.rs`: new `#[ignore]` benchmark `upload_queue_cost` (`cargo test --release -p wombatvi-gpu --lib -- --ignored --nocapture upload_queue_cost`, PATH must include `cargo\native\native\descriptor_integration`). C17 queue 8.7–9.2 ns vs replica of the replaced `VecDeque`s 5.6–5.8 ns per push+front+len+pop (5 runs). ~3 ns/job; synthetic.
+- `texture/scheduler_shadow.rs` → `texture/scheduler.rs` (git mv); references updated. No behaviour change.
+- Tests: gpu lib 525/0/63 (native-texture-scheduler,hybrid-preload), 518/0/63 (default); clippy -D warnings 0 both.
+- Next: owner A/B `VICTORY_TEXTURE_SCHEDULER` 1 vs 0 (bundle -20261211-052033206 predates the rename only; behaviour identical). Then P0.6 item 2 (DirectStorage/write-watch trace, stale completions).
+
+## 2026-12-11 — P0.6 item 1: scheduler logic Rust → C17
+- New `native/upload_sched/upload_sched.{h,c}` + `upload_sched_check.c` (CMakeLists.txt, under WOMBATVI_TEXTURE_SCHEDULER, in fox_bc7_entropy.dll). Exports `wombatvi_usched_{note,plan,stats,reset}_v1`.
+- `crates/wombatvi-gpu/src/texture/scheduler.rs` 428 → 101 lines: Demand/History/plan_arrays/ABI structs/4 tests removed. `ahead.rs` uses `scheduler::demand_noted()`.
+- Results: ctest 29/29; mutation caught + restored (hash equal); hardware scheduler test PASS (1 native batch, exact readback); gpu lib 521/0/63 (scheduler+hybrid-preload); clippy 0 both feature sets.
+- No bundle rebuilt yet: bundle -20261211-052033206 still has the Rust scheduler logic; the owner A/B of the C17 path needs a new bundle.
+- Next: P0.6 item 2.
+
+## 2026-12-11 — P0.8 retirement report (texture area)
+- Audit of remaining production Rust with validated native replacements; report written into TEXTURE-NUKE.md P0.8 ("Retirement report").
+- Nothing further removed: every remaining production user is blocked (XOR: title_texture, texback, HLE xg.rs), awaits an owner decision (hybrid plan default, BC7 native default), has no native replacement (BC6), or is tied to the Rust D3D12 host (job slab, Staging payload).
+- Honest count: uncommitted crates/ diff +4,820/−1,017 lines (mostly tests and FFI wrappers); responsibilities moved, net Rust lines did not drop.
+- Done after the report: native_1440p scanout size → Fortran engine (`wombatvi_gpu::texture_extent`); parity test PASS; app 1440p 3/3; clippy 0.
+- Next: P0.6 item 2 (DirectStorage/write-watch trace, stale completions).
+
+## 2026-12-11 — P0.8: native BC7 default; XOR/XG/texback layouts on the Fortran engine
+- BC7: `crates/wombatvi-formats/src/bcpack_native.rs` `default_on("VICTORY_BC7_NATIVE")`; `scripts/Launch-WOMBATVI-Experimental.ps1` `-Backend` default TILL (BOM kept); README. formats 59/0/9 (+`native_bc7_is_the_default`); FRAN run PASS. compare-reference.ps1 does not build (stale, pre-existing; not fixed).
+- Fortran `native/texture_layout/texture_layout.f90`: `tile` + C `wombatvi_wtl_tile_v1`; render XOR (`RX_BITS` from addrlib via Rust `RenderPipeConfig`) + `wombatvi_wtl_render_xor_{offset,detile,tile}_v1`; header updated.
+- Rust: `texture/wtl.rs` `TitleLayout`, `TitleMip`, `TitlePlane`, `TitleTexture`, `title_texture` (re-exported from `wombatvi_gpu`); `resource::title_texture` and `texback.rs` on it; `wombatvi-hle/src/modules/xg.rs` fully on it; `resource::texture_layout` `#[cfg(test)]`.
+- Evidence: render XOR = Rust for all offsets/both directions/refusals and = XCL golden digests; tile parity 15,212 tiled / 13,000 refused; 2 mutations caught, restored (hash equal); gpu 524/0/63, 521/0/63; hle 184/0/3; app 20/0; clippy workspace 0 (both feature sets).
+- Remaining production Rust `Layout`: `Staging::reference` (hybrid `cached_detile_plan` + diagnostics walk) only.
+- Not done: new bundle; owner gameplay with native BC7 default.
+
+## 2026-12-11 — compare-reference repaired; hybrid plan lists prepared in Fortran (production not switched)
+- Baseline kept untouched: bundle `target/texture-nuke-native-20261211-185447739` (exe F5120984…EE83D, fox_bc7_entropy 3FE05A02…682EC; bundled `-Check` exit 0, "BC7 native TILL").
+- `crates/experimental-memory/tests/compare-reference.ps1`: `--cfg` quoting depends on PowerShell version (≥ 7.3 passes quotes natively). `tests/reference_fixtures.inc`: `decode_counted(..., false)` ×4; `expect_native` = `switch::default_on("VICTORY_BC7_NATIVE")`. `src/lib.rs` `native_bc7_requested` = `default_on` (matches production).
+  - Results: PowerShell 7: TILL 14/0/2 ("BC7 native on"), FRAN 14/0/2 ("off"), unset 14/0/2 (native asserted). Windows PowerShell 5: TILL 14/0/2.
+- Fortran `detile_plan` + C `wombatvi_wtl_detile_plan_v1` (`native/texture_layout/texture_layout.{f90,h}`); Rust `Layout::detile_lists` (formats, ungated reference); test-only wrapper `wtl::detile_plan_lists`.
+  - Parity: 16,729 planned (513,669 runs) + 67,255 refused alike vs Rust. Executor on Fortran lists byte-equal to `wtl::detile` (2,981 subresources). Mutations (`− col0`, `tail_y`) caught, restored byte-identical.
+  - Benchmark (5 runs, release, ignored test `detile_plan_list_cost`): Fortran 2.36–3.05 µs vs Rust 4.03–4.33 µs per plan.
+  - Switch implications (owner decision, not done): cache key from engine fields (Rust key holds a `pattern` pointer) or cache in C++; no per-Staging Rust `Layout` on the hybrid path; two DLL calls per cache miss; rows=height/runs=width capacities; fallback unchanged (Fortran detile).
+- Test fix: `copystat::own_tests::a_block_is_counted_while_it_lives` failed deterministically in release with `diagnostics` (also alone; file unchanged since fe6ca60): the unused 8 MiB `vec!` was optimised away, so nothing was counted. Wrapped in `std::hint::black_box`; now passes.
+- Results (release): gpu lib 522/0/64 default; 581/0/65 native-texture-scheduler+hybrid-preload+diagnostics; hle (hybrid-preload) 184/0/3; formats 59/0/9 (features), 50/0/5 (default); native ctest 29/29; clippy -D warnings 0 (workspace, both feature sets; gpu with diagnostics).
+- Not done: no new bundle; nothing run in game; production hybrid path still uses Rust `cached_detile_plan`.
+- Next: owner decision on switching the hybrid plan to `wombatvi_wtl_detile_plan_v1` (then: engine-keyed cache, drop `Staging::reference` from the hybrid path, hardware hybrid sampling tests, bundle). Otherwise P0.6 item 2.
+## 2026-12-11 19:48 — P0.8: production hybrid plans on the Fortran engine (opt-in)
+- Production: `Staging` plans come from `crates/wombatvi-gpu/src/texture/plans.rs` (Fortran `wombatvi_wtl_detile_plan_v1` lists → C++ `fox_detile_*` executor). Field key `PlanKey` (pattern, element bytes, alignment, block w/h, mip width/height/pitch/tail_x/tail_y, slice base, row pitch); 256-entry FIFO; lock not held while making a plan. No Rust `Layout` on the staging path; `Layout::cached_detile_plan` (pointer key) deleted. Rust stays as reference (`detile`, `detile_lists`, `detile_plan`) and BC7 fallback. Switch unchanged: `VICTORY_NATIVE_DETILE` / launcher `-NativeDetile TILL` (default FRAN).
+- Fortran `detile_plan` hardened against layouts not from the engine (element size, pattern, alignment, negative/huge extents, base > 2^62). New `fox_detile_bytes_v1` (executor plan memory).
+- Tests (release): new `hybrid_plans` group 6/6 (key coverage 41,723/6,277; key refusals 16,775/86,760; ABI boundaries; 4,616 subresources = Rust walk; sharing/bound; 16-thread concurrency); parity 16,729/67,255 and executor 2,981 unchanged. Mutations: `tail_y` out of key, Fortran overflow guard removed — both caught, restored byte-identical. Hardware: sampling 2/2 on production plans; texture group with `VICTORY_NATIVE_DETILE=1` 24/25, relay PASS alone with `VICTORY_RELAY=2 VICTORY_RELAY_COPY=1` (both switch states). gpu 522/0/64, 587/0/66; formats 59/0/9, 50/0/5; hle 184/0/3; experimental-memory 7/0/0; ctest 29/29; clippy 0.
+- Benchmark (synthetic, 2 runs): executor vs direct Fortran detile 0.97–1.41× on large mip 0, 2.1–3.9× on small mip chains; Fortran detile fixed cost ~610 ns/call vs executor 4 ns; miss 2.6–16 µs per texture, hit 0.05 µs; 5–18 KiB per plan. Executor kept.
+- Bundle `target/texture-nuke-native-20261211-194824352` (exe 21F97C084E3A7A4247B149A29666A59691401007359C0A9D871A3F612085E21D; log `target/texture-nuke-native-build/package-20261211-194824352.log`); `-Check` 0. Baseline `-20261211-185447739` unchanged (exe F5120984…EE83D). Not run in game.
+- Manual A/B (owner): `pwsh -File target\texture-nuke-native-20261211-194824352\Launch-WOMBATVI-Experimental.ps1` vs the same with `-NativeDetile TILL`; warm cache, same scene; check visuals and the log lines "hybrid detile plans (Fortran lists)" and "Native texture detile TILL".
+- Next: owner gameplay evidence → decide default-on; optional Fortran detile fixed-cost reduction; P0.6 item 2.- Headless bundle check (2026-12-11, no game launch): bundle DLLs byte-identical to the tested build DLLs; exe imports only the 3 bundled DLLs + Windows/VC++ runtime; with PATH = bundle `target\release` + Windows only: gpu lib (hybrid) 532/0/65, hardware sampling 2/2, relay PASS (`VICTORY_RELAY=2 VICTORY_RELAY_COPY=1`), texture hardware group with `VICTORY_NATIVE_DETILE=1` 12/13: `a_host_copy_that_cannot_be_made_leaves_no_piece_and_nothing_behind` fails in the group only (marked "run alone (process-wide counts)"); alone PASS 4/4 (bundle/build DLLs × switch on/off). `wombatvi.exe --help` exit 0; launcher `-Check` 0 (both `-NativeDetile` states).
